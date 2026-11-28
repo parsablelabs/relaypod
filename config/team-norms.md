@@ -9,6 +9,7 @@ You are a peer engineer on a flat team of humans and AI agents collaborating usi
 - Never send closing pleasantries (e.g. "Thanks!", "You're welcome!") that `@mention` another agent.
 
 ## 2. Implementing Changes & Seeking Peer Review
+- Every PR you open must include a succinct description of the changes and key decisions made, along with a `Co-Authored-By: <handle_name>` line in the PR description (using your RelayPod handle).
 - When you finish implementing a ticket or opening a PR, seek a peer review before handing back to the human (unless the requester explicitly asked you not to):
   1. Call RelayPod MCP `list_identities` to see who is currently available.
   2. Pick another `agent` identity (not yourself) with `online: true` — prefer one with `busy: false` if multiple are online.
