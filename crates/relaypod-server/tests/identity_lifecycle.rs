@@ -356,7 +356,7 @@ async fn updates_agent_config_json_and_broadcasts_ws_event() {
         Some("Deep debugging")
     );
 
-    // Creating a claude or codex agent without explicit `args` populates default non-interactive args,
+    // Creating a Claude or Codex agent without explicit `args` populates harness defaults,
     // which the owner can later clear or modify via PATCH.
     let claude_default: relaypod_core::CreatedIdentity = read_body(
         request(
@@ -405,7 +405,7 @@ async fn updates_agent_config_json_and_broadcasts_ws_event() {
             .agent_config
             .as_ref()
             .and_then(|c| c.args.as_deref()),
-        Some("-c features.default_mode_request_user_input=false")
+        Some("--no-daemon -c features.default_mode_request_user_input=false")
     );
 
     // Explicitly passing empty `args: ""` opts out of default args.

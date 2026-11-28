@@ -79,12 +79,14 @@ impl AgentConfig {
             && self.description.is_none()
     }
 
-    /// Returns sensible default CLI flags for a harness when registering a new agent
-    /// without explicit `args` (disabling interactive questionnaire tools that would block a TUI).
+    /// Returns default CLI flags for a new agent registered without explicit `args`.
+    ///
+    /// These defaults disable interactive questionnaires and let Codex MCP use the
+    /// agent pane's environment by running without the shared daemon.
     pub fn default_args_for_harness(harness: &str) -> Option<&'static str> {
         match harness.trim().to_lowercase().as_str() {
             "claude" | "claude-code" => Some("--disallowedTools AskUserQuestion"),
-            "codex" => Some("-c features.default_mode_request_user_input=false"),
+            "codex" => Some("--no-daemon -c features.default_mode_request_user_input=false"),
             _ => None,
         }
     }
