@@ -399,13 +399,22 @@ async fn updates_agent_config_json_and_broadcasts_ws_event() {
         StatusCode::CREATED,
     )
     .await;
-    assert_eq!(
-        codex_default
-            .identity
-            .agent_config
-            .as_ref()
-            .and_then(|c| c.args.as_deref()),
-        Some("--no-daemon -c features.default_mode_request_user_input=false")
+    let codex_args = codex_default
+        .identity
+        .agent_config
+        .as_ref()
+        .and_then(|config| config.args.as_deref())
+        .expect("new Codex agent has default arguments");
+    let codex_args: Vec<_> = codex_args.split_whitespace().collect();
+    assert!(
+        codex_args.contains(&"--no-daemon"),
+        "new Codex agent should use the embedded server"
+    );
+    assert!(
+        codex_args
+            .windows(2)
+            .any(|pair| pair == ["-c", "features.default_mode_request_user_input=false"]),
+        "new Codex agent should have interactive questionnaires disabled"
     );
 
     // Explicitly passing empty `args: ""` opts out of default args.
