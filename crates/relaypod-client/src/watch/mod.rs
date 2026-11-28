@@ -442,19 +442,6 @@ pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>
         cfg.agent_tokens.into_iter().collect()
     };
 
-    let default_instructions_file = cfg
-        .instructions_file
-        .as_deref()
-        .map(|p| PathBuf::from(expand_tilde(p)));
-    if let Some(ref p) = default_instructions_file {
-        if !p.exists() {
-            return Err(anyhow!(
-                "watcher instructions_file not found: {}",
-                p.display()
-            ));
-        }
-    }
-
     let url = root_url.unwrap_or_else(|| opts.default_url.clone());
     let mut targets = Vec::new();
     for (name, token) in selected {
@@ -474,7 +461,7 @@ pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>
             exec,
             args: None,
             prompt: None,
-            instructions_file: default_instructions_file.clone(),
+            instructions_file: None,
             cwd: Some(expand_tilde(
                 opts.cwd_override.as_deref().unwrap_or(DEFAULT_AGENT_CWD),
             )),
@@ -1131,6 +1118,56 @@ pub(crate) fn apply_common_env(
     }
 }
 
+/// Checks whether the server currently has non-empty shared instructions configured
+/// (via `server.yaml` `instructions_file`).
+pub(crate) async fn server_has_instructions(client: &RelayPodClient) -> bool {
+    match client.get_instructions().await {
+        Ok(resp) => resp
+            .instructions
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "Failed to check server instructions; continuing without server instructions directive"
+            );
+            false
+        }
+    }
+}
+
+/// Builds the single-line, `@`-free turn-1 instructions directive shared by both `herdr` and `exec`.
+///
+/// Server instructions (from `server.yaml` `instructions_file`) are fetched via RelayPod MCP
+/// `get_instructions`. Per-agent `instructions_file` is additive and read after server instructions.
+pub(crate) fn format_turn1_instructions_directive(
+    has_server_instructions: bool,
+    agent_instructions_file: Option<&std::path::Path>,
+) -> String {
+    let agent_path = agent_instructions_file
+        .map(|p| {
+            p.display()
+                .to_string()
+                .replace(['\r', '\n'], " ")
+                .replace('@', "")
+                .trim()
+                .to_string()
+        })
+        .filter(|p| !p.is_empty());
+
+    match (has_server_instructions, agent_path) {
+        (true, Some(path)) => format!(
+            "First call RelayPod MCP get_instructions to read the server team instructions, then also read your agent instructions file at {path} (both apply additively). "
+        ),
+        (true, None) => {
+            "First call RelayPod MCP get_instructions to read the server team instructions. "
+                .to_string()
+        }
+        (false, Some(path)) => format!("First read your instructions file at {path}. "),
+        (false, None) => String::new(),
+    }
+}
+
 pub(crate) async fn build_agent_prompt_with_context(
     ctx: &DispatchContext<'_>,
     is_resume: bool,
@@ -1143,11 +1180,13 @@ pub(crate) async fn build_agent_prompt_with_context(
         is_resume,
         || ctx.client.list_channels_including_archived(),
         || ctx.client.get_thread(ctx.thread_id),
+        || async { server_has_instructions(ctx.client).await },
     )
     .await
 }
 
-async fn build_agent_prompt_with_fetchers<FC, FCFut, FT, FTFut>(
+#[allow(clippy::too_many_arguments)]
+async fn build_agent_prompt_with_fetchers<FC, FCFut, FT, FTFut, FI, FIFut>(
     target: &ResolvedTarget,
     handle: &str,
     item: &UnreadItem,
@@ -1155,12 +1194,15 @@ async fn build_agent_prompt_with_fetchers<FC, FCFut, FT, FTFut>(
     is_resume: bool,
     fetch_channels: FC,
     fetch_thread: FT,
+    fetch_has_server_instructions: FI,
 ) -> String
 where
     FC: FnOnce() -> FCFut,
     FCFut: std::future::Future<Output = Result<Vec<Channel>>>,
     FT: FnOnce() -> FTFut,
     FTFut: std::future::Future<Output = Result<relaypod_core::ThreadView>>,
+    FI: FnOnce() -> FIFut,
+    FIFut: std::future::Future<Output = bool>,
 {
     let needs_channel = (!is_resume && target.prompt.is_none())
         || target
@@ -1168,6 +1210,7 @@ where
             .as_deref()
             .is_some_and(|p| p.contains("{{channel_description}}"));
     let needs_prior_thread = !is_resume && target.prompt.is_none() && item.parent_id.is_some();
+    let needs_server_instructions = !is_resume;
 
     let resolve_channel = |res: Result<Vec<Channel>>| match res {
         Ok(channels) => channels.into_iter().find(|ch| ch.id == item.channel_id),
@@ -1194,15 +1237,30 @@ where
         }
     };
 
-    let (channel_info, prior_thread) = match (needs_channel, needs_prior_thread) {
-        (true, true) => {
-            let (ch_res, th_res) = tokio::join!(fetch_channels(), fetch_thread());
-            (resolve_channel(ch_res), resolve_thread(th_res))
+    let ch_fut = async {
+        if needs_channel {
+            resolve_channel(fetch_channels().await)
+        } else {
+            None
         }
-        (true, false) => (resolve_channel(fetch_channels().await), None),
-        (false, true) => (None, resolve_thread(fetch_thread().await)),
-        (false, false) => (None, None),
     };
+    let th_fut = async {
+        if needs_prior_thread {
+            resolve_thread(fetch_thread().await)
+        } else {
+            None
+        }
+    };
+    let instr_fut = async {
+        if needs_server_instructions {
+            fetch_has_server_instructions().await
+        } else {
+            false
+        }
+    };
+
+    let (channel_info, prior_thread, has_server_instructions) =
+        tokio::join!(ch_fut, th_fut, instr_fut);
 
     build_agent_prompt(
         target,
@@ -1212,6 +1270,7 @@ where
         is_resume,
         channel_info.as_ref(),
         prior_thread.as_deref(),
+        has_server_instructions,
     )
 }
 
@@ -1249,6 +1308,7 @@ pub(crate) fn format_prior_thread_context(
     Some(lines.join("\n\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_agent_prompt(
     target: &ResolvedTarget,
     handle: &str,
@@ -1257,6 +1317,7 @@ pub(crate) fn build_agent_prompt(
     is_resume: bool,
     channel_info: Option<&Channel>,
     prior_thread_context: Option<&str>,
+    has_server_instructions: bool,
 ) -> String {
     let channel_name = channel_info
         .map(|ch| ch.name.as_str())
@@ -1293,16 +1354,12 @@ pub(crate) fn build_agent_prompt(
     };
 
     if !is_resume {
-        if let Some(ref path) = target.instructions_file {
-            match std::fs::read_to_string(path) {
-                Ok(instructions) if !instructions.trim().is_empty() => {
-                    return format!("{}\n\n---\n\n{}", instructions.trim(), base);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "failed to read instructions_file");
-                }
-            }
+        let directive = format_turn1_instructions_directive(
+            has_server_instructions,
+            target.instructions_file.as_deref(),
+        );
+        if !directive.is_empty() {
+            return format!("{}\n\n{}", directive.trim_end(), base);
         }
     }
 
@@ -1588,7 +1645,16 @@ mod tests {
         let item = sample_unread_item(None);
         let channel = sample_channel("backend", "  API & auth service (repo: ~/projects/api)  ");
 
-        let prompt = build_agent_prompt(&target, "codex", &item, "m2", false, Some(&channel), None);
+        let prompt = build_agent_prompt(
+            &target,
+            "codex",
+            &item,
+            "m2",
+            false,
+            Some(&channel),
+            None,
+            false,
+        );
         assert!(prompt.contains(
             "Channel: #backend\nChannel description: API & auth service (repo: ~/projects/api)"
         ));
@@ -1605,6 +1671,7 @@ mod tests {
             false,
             Some(&channel),
             Some("@alice (thread root): Let's audit auth"),
+            false,
         );
         assert!(prompt_with_history.contains(
             "Channel: #backend\nChannel description: API & auth service (repo: ~/projects/api)"
@@ -1613,6 +1680,72 @@ mod tests {
             .contains("Prior messages in RelayPod channel #backend (thread m1):"));
         assert!(prompt_with_history.contains("@alice (thread root): Let's audit auth"));
         assert!(prompt_with_history.contains("Latest message (unread u1) from @alice:"));
+    }
+
+    #[test]
+    fn new_session_prompt_layers_server_and_agent_instructions_additively() {
+        let item = sample_unread_item(None);
+        let channel = sample_channel("backend", "API service");
+
+        // Server instructions only
+        let server_only = build_agent_prompt(
+            &sample_target(None),
+            "codex",
+            &item,
+            "m2",
+            false,
+            Some(&channel),
+            None,
+            true,
+        );
+        assert!(server_only.starts_with(
+            "First call RelayPod MCP get_instructions to read the server team instructions.\n\n"
+        ));
+
+        // Agent instructions only
+        let mut agent_target = sample_target(None);
+        agent_target.instructions_file = Some(PathBuf::from("/home/user/agent-notes.md"));
+        let agent_only = build_agent_prompt(
+            &agent_target,
+            "codex",
+            &item,
+            "m2",
+            false,
+            Some(&channel),
+            None,
+            false,
+        );
+        assert!(agent_only
+            .starts_with("First read your instructions file at /home/user/agent-notes.md.\n\n"));
+
+        // Both server and agent instructions (additive: server first, then agent)
+        let both = build_agent_prompt(
+            &agent_target,
+            "codex",
+            &item,
+            "m2",
+            false,
+            Some(&channel),
+            None,
+            true,
+        );
+        assert!(both.starts_with(
+            "First call RelayPod MCP get_instructions to read the server team instructions, then also read your agent instructions file at /home/user/agent-notes.md (both apply additively).\n\n"
+        ));
+
+        // Resume omits both instructions directives
+        let resume = build_agent_prompt(
+            &agent_target,
+            "codex",
+            &item,
+            "m2",
+            true,
+            Some(&channel),
+            None,
+            true,
+        );
+        assert!(!resume.contains("get_instructions"));
+        assert!(!resume.contains("agent-notes.md"));
     }
 
     #[test]
@@ -1629,13 +1762,15 @@ mod tests {
             false,
             Some(&blank_channel),
             None,
+            false,
         );
         assert!(
             prompt_blank.contains("Channel: #backend-v2\n\nNew RelayPod message in #backend-v2")
         );
         assert!(!prompt_blank.contains("Channel description:"));
 
-        let prompt_missing = build_agent_prompt(&target, "codex", &item, "m2", false, None, None);
+        let prompt_missing =
+            build_agent_prompt(&target, "codex", &item, "m2", false, None, None, false);
         assert!(prompt_missing.contains("Channel: #backend\n\nNew RelayPod message in #backend"));
         assert!(!prompt_missing.contains("Channel description:"));
     }
@@ -1646,8 +1781,16 @@ mod tests {
         let item = sample_unread_item(Some("m1"));
         let channel = sample_channel("backend", "API & auth service");
 
-        let resume_prompt =
-            build_agent_prompt(&target, "codex", &item, "m1", true, Some(&channel), None);
+        let resume_prompt = build_agent_prompt(
+            &target,
+            "codex",
+            &item,
+            "m1",
+            true,
+            Some(&channel),
+            None,
+            false,
+        );
         assert!(
             resume_prompt.starts_with("Follow-up reply for @codex in RelayPod channel #backend")
         );
@@ -1663,6 +1806,7 @@ mod tests {
             false,
             Some(&channel),
             None,
+            false,
         );
         assert_eq!(
             custom_prompt,
@@ -1719,9 +1863,13 @@ mod tests {
             false,
             || async { Ok(channels) },
             || async { Ok(thread) },
+            || async { true },
         )
         .await;
 
+        assert!(prompt.starts_with(
+            "First call RelayPod MCP get_instructions to read the server team instructions.\n\n"
+        ));
         assert!(prompt.contains(
             "Channel: #backend\nChannel description: Backend API repo at ~/projects/api"
         ));
@@ -1735,7 +1883,7 @@ mod tests {
         let target = sample_target(None);
         let item = sample_unread_item(Some("m1"));
 
-        // On resume, neither channel nor thread fetcher should be invoked.
+        // On resume, none of the fetchers should be invoked.
         let resume_prompt = build_agent_prompt_with_fetchers(
             &target,
             "codex",
@@ -1751,6 +1899,11 @@ mod tests {
                 panic!("thread should not be fetched on resume");
                 #[allow(unreachable_code)]
                 Err(anyhow!("unreachable"))
+            },
+            || async {
+                panic!("server instructions should not be fetched on resume");
+                #[allow(unreachable_code)]
+                false
             },
         )
         .await;
@@ -1773,6 +1926,7 @@ mod tests {
                 #[allow(unreachable_code)]
                 Err(anyhow!("unreachable"))
             },
+            || async { false },
         )
         .await;
         assert!(fallback_prompt.contains("Channel: #backend\n\nNew RelayPod message in #backend"));

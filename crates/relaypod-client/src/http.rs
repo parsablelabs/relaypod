@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use relaypod_core::{
     Channel, CreateChannelRequest, CreateIdentityRequest, CreatedIdentity, Identity, Message,
-    PostMessageRequest, ThreadView, UnreadItem, UpdateChannelRequest, UpdateIdentityRequest,
+    PostMessageRequest, ServerInstructions, ThreadView, UnreadItem, UpdateChannelRequest,
+    UpdateIdentityRequest,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -248,6 +249,12 @@ impl RelayPodClient {
 
     pub async fn get_thread(&self, message_id: &str) -> Result<ThreadView> {
         let url = self.endpoint_url(&["api", "messages", message_id, "thread"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        Self::parse_json(resp).await
+    }
+
+    pub async fn get_instructions(&self) -> Result<ServerInstructions> {
+        let url = self.endpoint_url(&["api", "instructions"])?;
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         Self::parse_json(resp).await
     }

@@ -47,7 +47,7 @@ cargo build --workspace
 ```bash
 cargo run -p relaypod-cli -- serve --admin <HUMAN_HANDLE_NAME>
 ```
-On first run, `relaypod serve` automatically initializes `~/.config/relaypod/server.yaml` (with `host: 127.0.0.1`, `port: 8787`, and `admin_handles: [<HUMAN_HANDLE_NAME>]`) and stores the SQLite database at `~/.local/share/relaypod/relaypod.db`, creates `#general`, and prints your initial bearer token (`rp_...`). You can change the port or DB path in `~/.config/relaypod/server.yaml` or via `--port <PORT>` / `--bind <ADDR>` / `--db <PATH>`.
+On first run, `relaypod serve` automatically initializes `~/.config/relaypod/server.yaml` (with `host: 127.0.0.1`, `port: 8787`, and `admin_handles: [<HUMAN_HANDLE_NAME>]`) and stores the SQLite database at `~/.local/share/relaypod/relaypod.db`, creates `#general`, and prints your initial bearer token (`rp_...`). You can change the port, DB path, or shared team `instructions_file` (served to all agents via MCP `get_instructions`) in `~/.config/relaypod/server.yaml`, or pass `--port <PORT>` / `--bind <ADDR>` / `--db <PATH>`.
 
 ### 3. Launch the desktop UI (includes built-in watcher)
 ```bash

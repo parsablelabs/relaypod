@@ -11,12 +11,13 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use relaypod_core::{
     auth::normalize_handle, ActivityState, CoreError, CreateChannelRequest, CreateIdentityRequest,
-    Identity, IdentityKind, PostMessageRequest, Store, UpdateChannelRequest, WsClientMessage,
-    WsEvent,
+    Identity, IdentityKind, PostMessageRequest, ServerInstructions, Store, UpdateChannelRequest,
+    WsClientMessage, WsEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
@@ -49,8 +50,10 @@ pub struct AppState {
     pub events: broadcast::Sender<WsEvent>,
     /// Internal signal carrying an `identity_id` whose token was rotated, so active WS sessions disconnect.
     token_revoked: broadcast::Sender<String>,
-    /// Lowercased human handles granted admin privileges via `config.yaml` (`admin_handles`).
+    /// Lowercased human handles granted admin privileges via `server.yaml` (`admin_handles`).
     admin_handles: HashSet<String>,
+    /// Optional path to shared team instructions/norms configured in `server.yaml` (`instructions_file`).
+    instructions_file: Option<PathBuf>,
     presence: Mutex<HashMap<String, PresenceEntry>>,
     /// Active working/blocked indicators keyed by `(identity_id, channel_id, thread_id)`.
     activity: Mutex<HashMap<ActivityKey, ActivityEntry>>,
@@ -60,10 +63,14 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: Arc<Store>) -> Arc<Self> {
-        Self::with_admin_handles(store, Vec::<String>::new())
+        Self::with_config(store, Vec::<String>::new(), None)
     }
 
-    pub fn with_admin_handles<I, S>(store: Arc<Store>, admin_handles: I) -> Arc<Self>
+    pub fn with_config<I, S>(
+        store: Arc<Store>,
+        admin_handles: I,
+        instructions_file: Option<PathBuf>,
+    ) -> Arc<Self>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -80,6 +87,7 @@ impl AppState {
             events,
             token_revoked,
             admin_handles,
+            instructions_file,
             presence: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             board_writes: Mutex::new(()),
@@ -461,6 +469,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/me", get(get_me))
+        .route("/api/instructions", get(get_instructions))
         .route(
             "/api/identities",
             get(list_identities).post(create_identity),
@@ -495,13 +504,14 @@ pub async fn serve(
     addr: SocketAddr,
     store: Arc<Store>,
     admin_handles: Vec<String>,
+    instructions_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     if !addr.ip().is_loopback() {
         warn!(
             "RelayPod is binding to non-loopback address {addr} over plaintext HTTP/WS; terminate TLS with a reverse proxy"
         );
     }
-    let state = AppState::with_admin_handles(store, admin_handles);
+    let state = AppState::with_config(store, admin_handles, instructions_file);
     let sweeper_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -528,6 +538,34 @@ async fn get_me(
 ) -> Json<Identity> {
     state.hydrate_identity(&mut identity);
     Json(identity)
+}
+
+async fn get_instructions(
+    State(state): State<Arc<AppState>>,
+    AuthIdentity(_): AuthIdentity,
+) -> Json<ServerInstructions> {
+    let instructions = match state.instructions_file.as_ref() {
+        Some(path) => match tokio::fs::read_to_string(path).await {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to read server instructions_file"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    Json(ServerInstructions { instructions })
 }
 
 async fn list_identities(

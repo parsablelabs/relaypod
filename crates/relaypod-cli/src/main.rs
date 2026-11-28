@@ -419,6 +419,7 @@ async fn main() -> Result<()> {
                         host = %cfg.host,
                         port = cfg.port,
                         admins = ?cfg.admin_handles,
+                        instructions_file = ?cfg.instructions_file,
                         "Loaded server config"
                     );
                     cfg
@@ -460,6 +461,19 @@ async fn main() -> Result<()> {
                 );
             }
 
+            let effective_instructions_file = server_cfg
+                .instructions_file
+                .as_deref()
+                .map(|p| PathBuf::from(watch::expand_tilde(p)));
+            if let Some(ref path) = effective_instructions_file {
+                if !path.exists() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Configured server instructions_file does not exist yet"
+                    );
+                }
+            }
+
             let store = Arc::new(Store::open(&effective_db)?);
             if let Some(created) = store.bootstrap(admin)? {
                 println!("============================================================");
@@ -472,7 +486,13 @@ async fn main() -> Result<()> {
                 println!("============================================================");
             }
 
-            relaypod_server::serve(effective_bind, store, admin_handles).await?;
+            relaypod_server::serve(
+                effective_bind,
+                store,
+                admin_handles,
+                effective_instructions_file,
+            )
+            .await?;
         }
         Commands::Mcp => {
             let client = require_mcp_client(&cli)?;

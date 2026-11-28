@@ -9,7 +9,10 @@ use tracing::{error, info, warn};
 
 use super::adapter::{ActivityUpdate, DispatchContext, DispatchOutcome, WatcherAdapter};
 use super::supervisor::{resolve_program, resolved_subprocess_path};
-use super::{build_agent_prompt_with_context, common_env_pairs, split_shell_words};
+use super::{
+    build_agent_prompt_with_context, common_env_pairs, format_turn1_instructions_directive,
+    server_has_instructions, split_shell_words,
+};
 
 const SESSION_PREFIX: &str = "herdr:";
 const DEFAULT_HERDR_WORKSPACE: &str = "relaypod";
@@ -117,7 +120,19 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
     let prompt = if ctx.target.prompt.is_some() {
         build_agent_prompt_with_context(ctx, is_resume).await
     } else {
-        build_herdr_trigger_prompt(ctx.target, ctx.handle, ctx.item, ctx.thread_id, is_resume)
+        let has_server_instructions = if !is_resume {
+            server_has_instructions(ctx.client).await
+        } else {
+            false
+        };
+        build_herdr_trigger_prompt(
+            ctx.target,
+            ctx.handle,
+            ctx.item,
+            ctx.thread_id,
+            is_resume,
+            has_server_instructions,
+        )
     };
 
     // TODO: come back to this, maybe there is a better way
@@ -788,6 +803,7 @@ pub(crate) fn build_herdr_trigger_prompt(
     item: &relaypod_core::models::UnreadItem,
     thread_id: &str,
     is_resume: bool,
+    has_server_instructions: bool,
 ) -> String {
     let clean = |s: &str| {
         s.replace(['\r', '\n'], " ")
@@ -806,13 +822,10 @@ pub(crate) fn build_herdr_trigger_prompt(
         );
     }
 
-    let instructions_prefix = target
-        .instructions_file
-        .as_ref()
-        .map(|p| clean(&p.display().to_string()))
-        .filter(|p| !p.is_empty())
-        .map(|p| format!("First read your instructions file at {p}. "))
-        .unwrap_or_default();
+    let instructions_prefix = format_turn1_instructions_directive(
+        has_server_instructions,
+        target.instructions_file.as_deref(),
+    );
 
     format!(
         "You are {handle}. {instructions_prefix}New RelayPod message in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\" to read the full thread and message, reply in-thread using post_message (channel=\"{channel}\", parent_id=\"{thread_id}\"), and acknowledge unread {unread_id} via ack_unread. Use RelayPod MCP tools rather than the relaypod CLI. Do not use interactive user-input tools; ask any clarifying questions in-thread via post_message.",
@@ -992,7 +1005,7 @@ mod tests {
             acked_at: None,
         };
 
-        let fresh = build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false);
+        let fresh = build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false, false);
         assert!(!fresh.contains('@'), "fresh prompt contained '@': {fresh}");
         assert!(!fresh.contains('\n'), "fresh prompt had newline: {fresh}");
         assert!(fresh.contains("First read your instructions file at /home/user/team-norms.md."));
@@ -1001,7 +1014,36 @@ mod tests {
         assert!(fresh.contains("acknowledge unread u1 via ack_unread"));
         assert!(!fresh.contains("/clear"));
 
-        let resume = build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", true);
+        let fresh_additive =
+            build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false, true);
+        assert!(
+            !fresh_additive.contains('@'),
+            "additive prompt contained '@': {fresh_additive}"
+        );
+        assert!(
+            !fresh_additive.contains('\n'),
+            "additive prompt had newline: {fresh_additive}"
+        );
+        assert!(fresh_additive.contains(
+            "First call RelayPod MCP get_instructions to read the server team instructions, then also read your agent instructions file at /home/user/team-norms.md (both apply additively)."
+        ));
+
+        let mut server_only_target = target.clone();
+        server_only_target.instructions_file = None;
+        let fresh_server_only = build_herdr_trigger_prompt(
+            &server_only_target,
+            "codex-local",
+            &item,
+            "m1",
+            false,
+            true,
+        );
+        assert!(fresh_server_only.contains(
+            "First call RelayPod MCP get_instructions to read the server team instructions."
+        ));
+        assert!(!fresh_server_only.contains("instructions file"));
+
+        let resume = build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", true, true);
         assert!(
             !resume.contains('@'),
             "resume prompt contained '@': {resume}"
@@ -1010,6 +1052,7 @@ mod tests {
             !resume.contains('\n'),
             "resume prompt had newline: {resume}"
         );
+        assert!(!resume.contains("get_instructions"));
         assert!(!resume.contains("instructions file"));
         assert!(resume.contains("read_thread with message_id=\"m1\""));
         assert!(resume.contains("acknowledge unread u1 via ack_unread"));

@@ -255,6 +255,11 @@ pub struct PostMessageRequest {
     pub parent_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInstructions {
+    pub instructions: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostMessageResult {
     pub message: Message,

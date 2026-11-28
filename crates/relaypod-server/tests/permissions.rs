@@ -13,7 +13,7 @@ async fn enforces_human_and_config_admin_permission_matrix() {
     let admin = store.bootstrap("admin").unwrap().unwrap();
 
     // Only `admin` is listed in `admin_handles` (defined from config.yaml, not DB).
-    let state = AppState::with_admin_handles(Arc::clone(&store), ["admin"]);
+    let state = AppState::with_config(Arc::clone(&store), ["admin"], None);
     let app = build_router(state);
 
     // `/api/me` reflects dynamic `is_admin` from config.
@@ -274,7 +274,7 @@ async fn enforces_human_and_config_admin_permission_matrix() {
 async fn enforces_message_delete_permissions() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let admin = store.bootstrap("admin").unwrap().unwrap();
-    let state = AppState::with_admin_handles(Arc::clone(&store), ["admin"]);
+    let state = AppState::with_config(Arc::clone(&store), ["admin"], None);
     let app = build_router(state);
 
     let alice: CreatedIdentity = read_body(
@@ -463,7 +463,7 @@ async fn enforces_message_delete_permissions() {
 async fn enforces_token_regeneration_permissions_and_invalidates_old_tokens() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let admin = store.bootstrap("admin").unwrap().unwrap();
-    let state = AppState::with_admin_handles(Arc::clone(&store), ["admin"]);
+    let state = AppState::with_config(Arc::clone(&store), ["admin"], None);
     let app = build_router(state);
 
     let alice: CreatedIdentity = read_body(

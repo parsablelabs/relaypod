@@ -162,6 +162,15 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["unread_id"]
             }
+        },
+        {
+            "name": "get_instructions",
+            "description": "Fetch the RelayPod server's shared team instructions/norms configured in server.yaml (if any).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -255,6 +264,10 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
                 .await
                 .map(|()| json!({ "acked": unread_id }))
         }
+        "get_instructions" => client
+            .get_instructions()
+            .await
+            .and_then(|v| Ok(serde_json::to_value(v)?)),
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
     };
 
@@ -318,6 +331,13 @@ mod tests {
         )
         .await;
         assert_eq!(resp["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn exposes_get_instructions_tool_definition() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tool definitions array");
+        assert!(arr.iter().any(|t| t["name"] == json!("get_instructions")));
     }
 
     #[tokio::test]

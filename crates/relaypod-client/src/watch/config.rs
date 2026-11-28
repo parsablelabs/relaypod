@@ -83,6 +83,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Optional SQLite database path override.
     pub db: Option<String>,
+    /// Optional path to shared server instructions / team norms file served to agents via MCP.
+    pub instructions_file: Option<String>,
     /// Human handles granted admin privileges by the server (defined only in server.yaml, never in DB).
     pub admin_handles: Vec<String>,
 }
@@ -93,6 +95,7 @@ impl Default for ServerConfig {
             host: DEFAULT_SERVER_HOST.to_string(),
             port: DEFAULT_SERVER_PORT,
             db: None,
+            instructions_file: None,
             admin_handles: Vec::new(),
         }
     }
@@ -110,7 +113,6 @@ impl ServerConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchConfig {
-    pub instructions_file: Option<String>,
     pub global_max_sessions: Option<usize>,
     /// Maximum consecutive agent-authored messages in a thread before pausing
     /// automatic agent dispatch (defaults to 6; set to 0 in YAML to disable).
@@ -122,7 +124,6 @@ pub struct WatchConfig {
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
-            instructions_file: None,
             global_max_sessions: None,
             max_consecutive_agent_turns: Some(DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS),
             agent_tokens: BTreeMap::new(),
@@ -145,7 +146,7 @@ pub fn load_server_config_file(path: &Path) -> Result<ServerConfig> {
 }
 
 /// Lightweight, dependency-free YAML parser for `~/.config/relaypod/server.yaml`.
-/// Supports top-level `host`, `port`, `db`, and `admin_handles` (`- handle` list or `[a, b]`),
+/// Supports top-level `host`, `port`, `db`, `instructions_file`, and `admin_handles` (`- handle` list or `[a, b]`),
 /// single/double quoted strings, `#` comments, and `${ENV_VAR}` expansion.
 pub fn parse_server_config_yaml(input: &str) -> Result<ServerConfig> {
     let mut cfg = ServerConfig::default();
@@ -221,6 +222,12 @@ pub fn parse_server_config_yaml(input: &str) -> Result<ServerConfig> {
                     cfg.db = Some(db);
                 }
             }
+            "instructions_file" => {
+                let instructions_file = expand_env_vars(&unquote_yaml(val));
+                if !instructions_file.is_empty() {
+                    cfg.instructions_file = Some(instructions_file);
+                }
+            }
             "admin_handles" => {
                 if val.is_empty() {
                     section = Section::AdminHandles { key_indent: indent };
@@ -244,7 +251,7 @@ pub fn parse_server_config_yaml(input: &str) -> Result<ServerConfig> {
             }
             other => {
                 return Err(anyhow!(
-                    "line {line_no}: unknown top-level key `{other}` in server.yaml (expected `host`, `port`, `db`, or `admin_handles`)"
+                    "line {line_no}: unknown top-level key `{other}` in server.yaml (expected `host`, `port`, `db`, `instructions_file`, or `admin_handles`)"
                 ));
             }
         }
@@ -254,7 +261,7 @@ pub fn parse_server_config_yaml(input: &str) -> Result<ServerConfig> {
 }
 
 /// Lightweight, dependency-free YAML parser for `~/.config/relaypod/config.yaml` (client / UI / watcher).
-/// Supports top-level `url`, `token`, and `watcher:` (`instructions_file`, `global_max_sessions`,
+/// Supports top-level `url`, `token`, and `watcher:` (`global_max_sessions`,
 /// `max_consecutive_agent_turns`, `agent_tokens:` flat `name: token` map), single/double quoted
 /// strings, `#` comments, and `${ENV_VAR}` expansion.
 pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
@@ -340,9 +347,6 @@ pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
             } => {
                 let watcher_indent = *watcher_indent;
                 match key.as_str() {
-                    "instructions_file" => {
-                        cfg.watcher.instructions_file = Some(expand_env_vars(&unquote_yaml(val)));
-                    }
                     "global_max_sessions" => {
                         let parsed = val.parse::<usize>().map_err(|_| {
                             anyhow!(
@@ -1115,7 +1119,6 @@ pub fn render_starter_config_yaml() -> String {
          watcher:\n\
          \x20\x20global_max_sessions: 10\n\
          \x20\x20max_consecutive_agent_turns: 6\n\
-         \x20\x20# instructions_file: ~/.local/share/relaypod/agent-instructions.md\n\
          \n\
          \x20\x20# Agent tokens (added automatically when creating an agent in the UI or CLI).\n\
          \x20\x20# All other agent settings (runner, harness, args, cwd, cooldown_secs, etc.)\n\
@@ -1140,6 +1143,8 @@ pub fn render_starter_server_config_yaml(admin_handle: &str) -> String {
          host: {DEFAULT_SERVER_HOST}\n\
          port: {DEFAULT_SERVER_PORT}\n\
          # db: ~/.local/share/relaypod/relaypod.db\n\
+         # Optional shared team instructions/norms file served to all agents via MCP get_instructions\n\
+         # instructions_file: ~/.local/share/relaypod/team-norms.md\n\
          \n\
          # Human handles granted admin privileges (config-only, never stored in SQLite)\n\
          admin_handles:\n\
@@ -1248,7 +1253,6 @@ token: rp_human_secret
 
 watcher:
   global_max_sessions: 4
-  instructions_file: ~/.local/share/relaypod/team-norms.md
   agent_tokens:
     mbp-codex: rp_123
     mbp-claude: rp_456
@@ -1257,10 +1261,6 @@ watcher:
         assert_eq!(cfg.url.as_deref(), Some("http://127.0.0.1:8787"));
         assert_eq!(cfg.token.as_deref(), Some("rp_human_secret"));
         assert_eq!(cfg.watcher.global_max_sessions, Some(4));
-        assert_eq!(
-            cfg.watcher.instructions_file.as_deref(),
-            Some("~/.local/share/relaypod/team-norms.md")
-        );
         assert_eq!(
             cfg.watcher.max_consecutive_agent_turns,
             Some(DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS)
@@ -1288,6 +1288,7 @@ watcher:
 host: 0.0.0.0
 port: 9090
 db: ~/.local/share/relaypod/relaypod.db
+instructions_file: ~/.local/share/relaypod/team-norms.md
 admin_handles:
   - admin
   - "@Alice"
@@ -1299,6 +1300,10 @@ admin_handles:
             cfg.db.as_deref(),
             Some("~/.local/share/relaypod/relaypod.db")
         );
+        assert_eq!(
+            cfg.instructions_file.as_deref(),
+            Some("~/.local/share/relaypod/team-norms.md")
+        );
         assert_eq!(cfg.admin_handles, vec!["admin", "alice"]);
         assert_eq!(cfg.bind_addr().unwrap().to_string(), "0.0.0.0:9090");
 
@@ -1306,6 +1311,7 @@ admin_handles:
         let defaults = parse_server_config_yaml("admin_handles: [bob]\n").unwrap();
         assert_eq!(defaults.host, "127.0.0.1");
         assert_eq!(defaults.port, 8787);
+        assert_eq!(defaults.instructions_file, None);
         assert_eq!(defaults.admin_handles, vec!["bob"]);
 
         // Port 0 rejected
