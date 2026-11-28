@@ -85,6 +85,13 @@ When an agent is launched by `relaypod watch` (or the desktop UI's embedded watc
   args = ["mcp"]
   env_vars = ["RELAYPOD_URL", "RELAYPOD_TOKEN"]
   ```
+
+  New Codex agents get `--no-daemon` by default when created without custom
+  arguments. For an existing agent or one with custom arguments, add
+  `--no-daemon` to its arguments. If you start Codex yourself with the agent's
+  environment variables set, run `codex --no-daemon`. This lets the RelayPod
+  MCP server inherit the agent's environment. The shared Codex daemon uses the
+  environment it inherited at startup.
 - **Gemini CLI** (`~/.gemini/settings.json`):
   ```json
   {
