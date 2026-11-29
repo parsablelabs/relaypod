@@ -1,4 +1,7 @@
+mod composer;
 mod markdown;
+
+use composer::{ComposerTarget, Composers, Draft};
 
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
@@ -299,11 +302,10 @@ struct RelayPodApp {
     token: String,
     show_unread_drawer: bool,
 
-    channel_composer: String,
+    composers: Composers,
+    send_error: Option<String>,
     channel_mention: MentionState,
-    thread_composer: String,
     thread_mention: MentionState,
-    prefilled_thread_id: Option<String>,
     thread_panel_open_seq: u64,
     last_min_window_width: f32,
 
@@ -379,11 +381,10 @@ impl RelayPodApp {
             server_url,
             token,
             show_unread_drawer: false,
-            channel_composer: String::new(),
+            composers: Composers::default(),
+            send_error: None,
             channel_mention: MentionState::default(),
-            thread_composer: String::new(),
             thread_mention: MentionState::default(),
-            prefilled_thread_id: None,
             thread_panel_open_seq: 0,
             last_min_window_width: 0.0,
             show_new_channel_modal: false,
@@ -416,6 +417,13 @@ impl RelayPodApp {
     fn drain_events(&mut self) {
         while let Some(ev) = self.runtime.try_recv() {
             let effects = self.state.apply(ev);
+            if let Some((request_id, result)) = effects.message_post_result {
+                if self.composers.finish(request_id, result.is_ok()) {
+                    if let Err(error) = result {
+                        self.send_error = Some(error);
+                    }
+                }
+            }
             for cmd in effects.commands {
                 self.runtime.send(cmd);
             }
@@ -1212,6 +1220,21 @@ impl RelayPodApp {
             }
         }
 
+        if let Some(error) = self.send_error.clone() {
+            let mut dismiss = false;
+            let modal = egui::Modal::new(egui::Id::new("message_send_error")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.heading("Message delivery error");
+                ui.add_space(8.0);
+                ui.label(error);
+                ui.add_space(8.0);
+                dismiss = ui.button("OK").clicked();
+            });
+            if dismiss || modal.should_close() {
+                self.send_error = None;
+            }
+        }
+
         if self.show_watcher_modal {
             let mut close = false;
             let watcher = self.state.watcher.clone();
@@ -1465,6 +1488,8 @@ impl eframe::App for RelayPodApp {
                         self.regenerated_token = None;
                         self.regenerated_watcher_note = None;
                         self.show_watcher_modal = false;
+                        self.composers.clear();
+                        self.send_error = None;
                         self.runtime.send(ClientCommand::Disconnect);
                     }
                     let unread_label = format!("My Unread ({})", self.state.unread.len());
@@ -1748,16 +1773,19 @@ impl eframe::App for RelayPodApp {
         } else if let Some(thread) = self.state.active_thread.clone() {
             let my_id = self.state.me.as_ref().map(|m| m.id.clone());
             let my_handle = self.state.me.as_ref().map(|m| m.handle.clone());
-            if self.prefilled_thread_id.as_deref() != Some(thread.parent.id.as_str()) {
-                self.prefilled_thread_id = Some(thread.parent.id.clone());
-                self.thread_composer = last_mentioned_handle_in_thread(
-                    &thread,
-                    &self.state.identities,
-                    my_handle.as_deref(),
-                )
-                .map(|h| format!("@{h} "))
-                .unwrap_or_default();
-            }
+            let composer_target = ComposerTarget {
+                channel_id: thread.parent.channel_id.clone(),
+                parent_id: Some(thread.parent.id.clone()),
+            };
+            let prefill = last_mentioned_handle_in_thread(
+                &thread,
+                &self.state.identities,
+                my_handle.as_deref(),
+            )
+            .map(|h| format!("@{h} "))
+            .unwrap_or_default();
+            self.composers
+                .ensure_thread_draft(&composer_target, prefill);
             const MIN_PANE_WIDTH: f32 = 300.0;
             let available_w = ctx.available_rect().width();
             let min_thread_w = MIN_PANE_WIDTH.min((available_w * 0.5).max(160.0));
@@ -1779,8 +1807,6 @@ impl eframe::App for RelayPodApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Close").clicked() {
                             self.state.active_thread = None;
-                            self.prefilled_thread_id = None;
-                            self.thread_composer.clear();
                             self.thread_panel_open_seq = self.thread_panel_open_seq.wrapping_add(1);
                         }
                     });
@@ -1805,15 +1831,15 @@ impl eframe::App for RelayPodApp {
                             ui.label("This channel is archived.");
                             return;
                         }
-                        if render_composer(
+                        if render_draft_composer(
                             ui,
                             "thread_composer_input",
-                            &mut self.thread_composer,
+                            self.composers.draft(&composer_target),
                             &mut self.thread_mention,
                             "Reply in thread... (@ to mention, Ctrl+Enter or Shift+Enter for newline)",
                             &identities,
                         ) {
-                            let body = std::mem::take(&mut self.thread_composer);
+                            let body = self.composers.draft(&composer_target).text.clone();
                             let next_prefill = last_mentioned_handle_in_text(
                                 &body,
                                 &identities,
@@ -1826,14 +1852,13 @@ impl eframe::App for RelayPodApp {
                                     my_handle.as_deref(),
                                 )
                             });
-                            if let Some(h) = next_prefill {
-                                self.thread_composer = format!("@{h} ");
+                            let success_text =
+                                next_prefill.map(|h| format!("@{h} ")).unwrap_or_default();
+                            if let Some(command) =
+                                self.composers.submit(&composer_target, success_text)
+                            {
+                                self.runtime.send(command);
                             }
-                            self.runtime.send(ClientCommand::PostMessage {
-                                channel_id: thread.parent.channel_id.clone(),
-                                body,
-                                parent_id: Some(thread.parent.id.clone()),
-                            });
                         }
                     });
 
@@ -1929,20 +1954,23 @@ impl eframe::App for RelayPodApp {
                             "Message #{} (@ to mention, Ctrl+Enter or Shift+Enter for newline)",
                             ch.name
                         );
-                        if render_composer(
+                        let composer_target = ComposerTarget {
+                            channel_id: ch.id.clone(),
+                            parent_id: None,
+                        };
+                        if render_draft_composer(
                             ui,
                             "channel_composer_input",
-                            &mut self.channel_composer,
+                            self.composers.draft(&composer_target),
                             &mut self.channel_mention,
                             &hint,
                             &identities,
                         ) {
-                            let body = std::mem::take(&mut self.channel_composer);
-                            self.runtime.send(ClientCommand::PostMessage {
-                                channel_id: ch.id.clone(),
-                                body,
-                                parent_id: None,
-                            });
+                            if let Some(command) =
+                                self.composers.submit(&composer_target, String::new())
+                            {
+                                self.runtime.send(command);
+                            }
                         }
                     });
 
@@ -2063,6 +2091,12 @@ fn watcher_pill_summary(snapshot: &watch::WatcherSnapshot) -> (String, Color32, 
         (
             format!("Watcher ({connected}/{total})"),
             Color32::LIGHT_RED,
+            false,
+        )
+    } else if connected < total {
+        (
+            format!("Watcher ({connected}/{total} • reconnecting)"),
+            Color32::YELLOW,
             false,
         )
     } else if blocked > 0 {
@@ -2476,6 +2510,32 @@ fn render_channel_description_input(
     !over_limit
 }
 
+fn render_draft_composer(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    draft: &mut Draft,
+    mention_state: &mut MentionState,
+    hint_text: &str,
+    identities: &[Identity],
+) -> bool {
+    let pending = draft.is_pending();
+    if pending {
+        ui.label("Sending…");
+    }
+    ui.add_enabled_ui(!pending, |ui| {
+        render_composer(
+            ui,
+            id_salt,
+            &mut draft.text,
+            mention_state,
+            hint_text,
+            identities,
+        )
+    })
+    .inner
+        && !pending
+}
+
 /// Renders a taller, rounded multiline composer with `@mention` autocomplete.
 /// Returns `true` when the user submits a non-empty message.
 fn render_composer(
@@ -2487,7 +2547,7 @@ fn render_composer(
     identities: &[Identity],
 ) -> bool {
     let input_id = ui.make_persistent_id(id_salt);
-    let has_focus = ui.ctx().memory(|m| m.has_focus(input_id));
+    let has_focus = ui.is_enabled() && ui.ctx().memory(|m| m.has_focus(input_id));
     let enter_pressed = has_focus
         && ui.input_mut(|input| {
             let mut enter_pressed = false;
@@ -2538,7 +2598,8 @@ fn render_composer(
         .map(|act| filter_identities(identities, &act.query))
         .unwrap_or_default();
 
-    let mut popup_active = (has_focus || pointer_in_popup)
+    let mut popup_active = ui.is_enabled()
+        && (has_focus || pointer_in_popup)
         && active.is_some()
         && !matches.is_empty()
         && mention_state.dismissed_span.is_none();
@@ -3244,6 +3305,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_composer_ignores_enter_and_keeps_visible_text() {
+        let ctx = egui::Context::default();
+        let target = ComposerTarget {
+            channel_id: "general".into(),
+            parent_id: None,
+        };
+        let mut composers = Composers::default();
+        composers.draft(&target).text = "Keep this while sending".into();
+        let mut mention = MentionState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.memory_mut(|memory| {
+                    memory.request_focus(ui.make_persistent_id("pending_input"))
+                });
+                render_draft_composer(
+                    ui,
+                    "pending_input",
+                    composers.draft(&target),
+                    &mut mention,
+                    "Message",
+                    &[],
+                );
+            });
+        });
+        composers.submit(&target, String::new()).unwrap();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut submitted = false;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                submitted = render_draft_composer(
+                    ui,
+                    "pending_input",
+                    composers.draft(&target),
+                    &mut mention,
+                    "Message",
+                    &[],
+                );
+            });
+        });
+        assert!(!submitted);
+        assert_eq!(composers.draft(&target).text, "Keep this while sending");
+        assert!(composers.draft(&target).is_pending());
+    }
+
+    #[test]
     fn detects_active_mention_tokens() {
         assert_eq!(
             find_active_mention("@", 1),
@@ -3730,6 +3845,34 @@ mod tests {
         assert_eq!(label, "Watcher (2)");
         assert_eq!(color, Color32::LIGHT_GREEN);
         assert!(pulse);
+
+        let reconnecting = watch::WatcherSnapshot {
+            running: true,
+            targets: vec![mk_target("codex", TargetPhase::Reconnecting)],
+            ..Default::default()
+        };
+        let (label, color, pulse) = watcher_pill_summary(&reconnecting);
+        assert_eq!(label, "Watcher (0/1 • reconnecting)");
+        assert_eq!(color, Color32::YELLOW);
+        assert!(!pulse);
+
+        let partial = watch::WatcherSnapshot {
+            running: true,
+            targets: vec![
+                mk_target(
+                    "claude",
+                    TargetPhase::Working {
+                        channel: "general".into(),
+                    },
+                ),
+                mk_target("codex", TargetPhase::Reconnecting),
+            ],
+            ..Default::default()
+        };
+        let (label, color, pulse) = watcher_pill_summary(&partial);
+        assert_eq!(label, "Watcher (1/2 • reconnecting)");
+        assert_eq!(color, Color32::YELLOW);
+        assert!(!pulse);
 
         let working = watch::WatcherSnapshot {
             running: true,
