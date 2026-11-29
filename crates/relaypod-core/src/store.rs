@@ -15,7 +15,7 @@ pub const MAX_MESSAGE_BODY_LEN: usize = 65_536;
 pub const MAX_AGENT_FIELD_LEN: usize = 256;
 pub const MAX_AGENT_ARGS_LEN: usize = 2048;
 pub const MAX_AGENT_DESCRIPTION_LEN: usize = 500;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -810,18 +810,33 @@ impl Store {
     }
 
     pub fn list_unread(&self, identity_id: &str) -> CoreResult<Vec<UnreadItem>> {
+        self.list_unread_matching(identity_id, None)
+    }
+
+    /// Lists pending items for the identity, optionally restricted to one unread ID.
+    pub fn list_unread_matching(
+        &self,
+        identity_id: &str,
+        unread_id: Option<&str>,
+    ) -> CoreResult<Vec<UnreadItem>> {
+        let id_filter = if unread_id.is_some() {
+            " AND u.id = ?2"
+        } else {
+            ""
+        };
         let conn = self.conn.lock().expect("store lock poisoned");
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT u.id, u.identity_id, u.message_id, m.channel_id, c.name, m.parent_id,
                     i.handle, m.body, u.reason, u.acked_at, u.created_at
              FROM unread_items u
              JOIN messages m ON m.id = u.message_id
              JOIN channels c ON c.id = m.channel_id
              JOIN identities i ON i.id = m.author_id
-             WHERE u.identity_id = ?1 AND u.acked_at IS NULL
-             ORDER BY u.created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![identity_id], row_to_unread)?;
+             WHERE u.identity_id = ?1 AND u.acked_at IS NULL{id_filter}
+             ORDER BY u.created_at ASC"
+        ))?;
+        let bindings = std::iter::once(identity_id).chain(unread_id);
+        let rows = stmt.query_map(params_from_iter(bindings), row_to_unread)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);

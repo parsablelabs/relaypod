@@ -957,11 +957,19 @@ async fn get_thread(
     Ok(Json(thread))
 }
 
+#[derive(Deserialize)]
+struct UnreadQuery {
+    unread_id: Option<String>,
+}
+
 async fn list_unread(
     State(state): State<Arc<AppState>>,
     AuthIdentity(identity): AuthIdentity,
+    Query(query): Query<UnreadQuery>,
 ) -> Result<Json<Vec<relaypod_core::UnreadItem>>, ApiError> {
-    let items = state.store.list_unread(&identity.id)?;
+    let items = state
+        .store
+        .list_unread_matching(&identity.id, query.unread_id.as_deref())?;
     Ok(Json(items))
 }
 

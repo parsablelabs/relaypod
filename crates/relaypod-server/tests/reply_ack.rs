@@ -2,7 +2,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{read_body, request};
-use relaypod_core::{CreateIdentityRequest, IdentityKind, Message, Store, WsEvent};
+use relaypod_core::{CreateIdentityRequest, IdentityKind, Message, Store, UnreadItem, WsEvent};
 use relaypod_server::{build_router, AppState};
 use serde_json::json;
 use std::sync::Arc;
@@ -39,6 +39,17 @@ async fn reply_acknowledges_only_the_requested_unread_item() {
     let mut events = state.events.subscribe();
     let app = build_router(state);
     let path = "/api/channels/general/messages";
+    let filtered_unread_path = format!("/api/unread?unread_id={unread_id}");
+
+    for (token, expected_count) in [(&agent.token, 1), (&human.token, 0)] {
+        let items: Vec<UnreadItem> = read_body(
+            request(&app, token, "GET", &filtered_unread_path, json!(null)).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(items.len(), expected_count);
+        assert!(items.iter().all(|item| &item.id == unread_id));
+    }
 
     for (token, parent, body, ack_id) in [
         (
@@ -134,4 +145,18 @@ async fn reply_acknowledges_only_the_requested_unread_item() {
     assert_eq!(remaining.len(), 2);
     assert!(remaining.contains(&root.created_unread[0].id));
     assert!(remaining.contains(&other_thread.created_unread[0].id));
+
+    let acknowledged: Vec<UnreadItem> = read_body(
+        request(
+            &app,
+            &agent.token,
+            "GET",
+            &filtered_unread_path,
+            json!(null),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(acknowledged.is_empty());
 }

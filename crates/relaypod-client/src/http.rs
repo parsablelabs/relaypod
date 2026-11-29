@@ -276,7 +276,21 @@ impl RelayPodClient {
     }
 
     pub async fn list_unread(&self) -> Result<Vec<UnreadItem>> {
-        let url = self.endpoint_url(&["api", "unread"])?;
+        self.fetch_unread(None).await
+    }
+
+    /// Checks whether the authenticated identity's unread item is still pending.
+    pub(crate) async fn unread_is_pending(&self, unread_id: &str) -> Result<bool> {
+        let items = self.fetch_unread(Some(unread_id)).await?;
+        // Older servers can return the full queue because they ignore the filter.
+        Ok(items.iter().any(|item| item.id == unread_id))
+    }
+
+    async fn fetch_unread(&self, unread_id: Option<&str>) -> Result<Vec<UnreadItem>> {
+        let mut url = self.endpoint_url(&["api", "unread"])?;
+        if let Some(unread_id) = unread_id {
+            url.query_pairs_mut().append_pair("unread_id", unread_id);
+        }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         Self::parse_json(resp).await
     }

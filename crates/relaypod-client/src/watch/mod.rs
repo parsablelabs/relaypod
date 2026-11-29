@@ -10,6 +10,7 @@ use relaypod_core::{
     ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent, DEFAULT_AGENT_CWD,
 };
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -570,7 +571,11 @@ impl UnreadDispatchQueue {
         }
     }
 
-    fn start(&mut self, unread_id: &str) -> bool {
+    fn is_queued(&self, unread_id: &str) -> bool {
+        self.items.get(unread_id) == Some(&UnreadDispatchState::Queued)
+    }
+
+    fn take(&mut self, unread_id: &str) -> bool {
         match self.items.get_mut(unread_id) {
             Some(state) if *state == UnreadDispatchState::Queued => {
                 *state = UnreadDispatchState::Seen;
@@ -584,6 +589,38 @@ impl UnreadDispatchQueue {
         // Keep the ID seen even if the acknowledgment arrived ahead of a stale drain response.
         self.items.insert(unread_id, UnreadDispatchState::Seen);
     }
+}
+
+async fn take_pending_unread<Verify, Verification>(
+    queue: &Mutex<UnreadDispatchQueue>,
+    unread_id: &str,
+    mut verify_pending: Verify,
+) -> bool
+where
+    Verify: FnMut() -> Verification,
+    Verification: Future<Output = Result<bool>>,
+{
+    while queue
+        .lock()
+        .expect("unread queue lock poisoned")
+        .is_queued(unread_id)
+    {
+        match verify_pending().await {
+            Ok(pending) => {
+                // An acknowledgment may also arrive over WebSocket during the lookup.
+                return queue
+                    .lock()
+                    .expect("unread queue lock poisoned")
+                    .take(unread_id)
+                    && pending;
+            }
+            Err(err) => {
+                warn!(unread_id, error = %err, "Failed to verify queued unread item, retrying");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) async fn watch_single_target(
@@ -669,11 +706,13 @@ pub(crate) async fn watch_single_target(
             if *worker_shutdown_rx.borrow() {
                 break;
             }
-            if !worker_unread_queue
-                .lock()
-                .expect("unread queue lock poisoned")
-                .start(&item.id)
-            {
+            let pending = tokio::select! {
+                _ = wait_for_shutdown(&mut worker_shutdown_rx) => break,
+                pending = take_pending_unread(&worker_unread_queue, &item.id, || {
+                    worker_client.unread_is_pending(&item.id)
+                }) => pending,
+            };
+            if !pending {
                 continue;
             }
             let current_handle = worker_handle
@@ -1509,15 +1548,102 @@ mod tests {
         let mut queue = UnreadDispatchQueue::default();
         assert!(queue.enqueue("queued"));
         queue.acknowledge("queued".into());
-        assert!(!queue.start("queued"));
+        assert!(!queue.take("queued"));
 
         queue.acknowledge("stale-drain".into());
         assert!(!queue.enqueue("stale-drain"));
 
         assert!(queue.enqueue("other"));
         assert!(!queue.enqueue("other"));
-        assert!(queue.start("other"));
-        assert!(!queue.start("other"));
+        assert!(queue.take("other"));
+        assert!(!queue.take("other"));
+    }
+
+    #[tokio::test]
+    async fn watcher_skips_queued_ack_missed_during_disconnect() {
+        let store = relaypod_core::Store::open_in_memory().unwrap();
+        let human = store.bootstrap("alice").unwrap().unwrap();
+        let agent = store
+            .create_identity(relaypod_core::CreateIdentityRequest {
+                handle: "bot".into(),
+                kind: relaypod_core::IdentityKind::Agent,
+                owner_id: Some(human.identity.id.clone()),
+                agent_config: None,
+            })
+            .unwrap();
+        let identity_id = &agent.identity.id;
+        let post = |body| {
+            store
+                .post_message("general", &human.identity, body, None)
+                .unwrap()
+        };
+        let running = post("@bot first task").created_unread.remove(0).id;
+        let queued = post("@bot second task");
+        let queued_id = &queued.created_unread[0].id;
+
+        let queue = Mutex::new(UnreadDispatchQueue::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let enqueue = |id: &str| {
+            if queue.lock().unwrap().enqueue(id) {
+                tx.send(id.to_owned()).unwrap();
+            }
+        };
+        let take_pending = async |id: &str| {
+            take_pending_unread(&queue, id, || async {
+                Ok(!store
+                    .list_unread_matching(identity_id, Some(id))?
+                    .is_empty())
+            })
+            .await
+        };
+
+        enqueue(&running);
+        enqueue(queued_id);
+        let active = rx.try_recv().unwrap();
+        assert_eq!(active, running);
+        assert!(take_pending(&active).await);
+
+        // The connection drops while the first dispatch is active. The reply
+        // acknowledges the queued item without delivering its WebSocket event.
+        store
+            .post_message_with_ack(
+                "general",
+                &agent.identity,
+                "Handled from another session",
+                Some(queued.message.id),
+                Some(queued_id),
+            )
+            .unwrap();
+        let new_id = post("@bot third task").created_unread.remove(0).id;
+
+        // Reconnect and drain. The stale item is still in the local channel.
+        for item in store.list_unread(identity_id).unwrap() {
+            enqueue(&item.id);
+        }
+        let stale = rx.try_recv().unwrap();
+        assert_eq!(&stale, queued_id);
+        assert!(queue.lock().unwrap().is_queued(&stale));
+
+        // The first dispatch finishes and frees the worker for the next item.
+        assert!(!take_pending(&stale).await);
+        let new_item = rx.try_recv().unwrap();
+        assert_eq!(new_item, new_id);
+        assert!(take_pending(&new_item).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn watcher_honors_ack_received_during_pending_check() {
+        let queue = Mutex::new(UnreadDispatchQueue::default());
+        let unread_id = "queued";
+        assert!(queue.lock().unwrap().enqueue(unread_id));
+        assert!(
+            !take_pending_unread(&queue, unread_id, || async {
+                queue.lock().unwrap().acknowledge(unread_id.into());
+                Ok(true)
+            })
+            .await
+        );
     }
 
     #[test]
