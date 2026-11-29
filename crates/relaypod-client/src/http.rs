@@ -235,7 +235,23 @@ impl RelayPodClient {
         body: String,
         parent_id: Option<String>,
     ) -> Result<Message> {
-        let req = PostMessageRequest { body, parent_id };
+        self.post_message_with_ack(channel, body, parent_id, None)
+            .await
+    }
+
+    /// Posts a message and optionally acknowledges an unread item with the reply.
+    pub async fn post_message_with_ack(
+        &self,
+        channel: &str,
+        body: String,
+        parent_id: Option<String>,
+        ack_unread_id: Option<String>,
+    ) -> Result<Message> {
+        let req = PostMessageRequest {
+            body,
+            parent_id,
+            ack_unread_id,
+        };
         let url = self.endpoint_url(&["api", "channels", channel, "messages"])?;
         let resp = self
             .http

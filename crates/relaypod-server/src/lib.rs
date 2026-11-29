@@ -866,9 +866,13 @@ async fn post_message(
         .board_writes
         .lock()
         .expect("board write lock poisoned");
-    let res = state
-        .store
-        .post_message(&channel_id, &author, &req.body, req.parent_id)?;
+    let res = state.store.post_message_with_ack(
+        &channel_id,
+        &author,
+        &req.body,
+        req.parent_id,
+        req.ack_unread_id.as_deref(),
+    )?;
 
     state.set_activity(
         &author.id,
@@ -883,6 +887,12 @@ async fn post_message(
     state.emit(WsEvent::MessageCreated(res.message.clone()));
     for unread in res.created_unread {
         state.emit(WsEvent::UnreadCreated(unread));
+    }
+    if let Some(unread_id) = res.acked_unread_id {
+        state.emit(WsEvent::UnreadAcked {
+            unread_id,
+            identity_id: author.id,
+        });
     }
 
     Ok((StatusCode::CREATED, Json(res.message)))

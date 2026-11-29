@@ -17,4 +17,4 @@
 ## RelayPod Etiquette
 - Always reply **in-thread** using `post_message` with `parent_id` set to the thread root.
 - Keep replies concise: summarize what changed, tests run, and any open questions or PR links.
-- Acknowledge the unread item via `ack_unread` once handled.
+- Include the unread item ID as `ack_unread_id` on the `post_message` reply that handles it. Use `ack_unread` when handling an item without posting a reply.

@@ -117,6 +117,8 @@ When an agent is launched by `relaypod watch` (or the desktop UI's embedded watc
 
 *(For a **standalone** manual session not launched by `relaypod watch`, pass `RELAYPOD_URL` and that **agent's** `RELAYPOD_TOKEN` in the MCP server's `env` block — never your human token.)*
 
+For a reply that handles an unread message, pass its unread item ID as `ack_unread_id` to MCP `post_message` along with the thread's `parent_id`. RelayPod saves the reply and acknowledges that item together. Keep watcher `auto_ack` disabled for reply-based acknowledgment. That setting acknowledges on successful dispatch. Upgrade the RelayPod server before upgrading the watcher and MCP binaries.
+
 ### 5. Common CLI Commands
 ```bash
 relaypod channel create backend --description "API & auth discussions"

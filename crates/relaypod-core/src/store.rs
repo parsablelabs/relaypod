@@ -532,6 +532,18 @@ impl Store {
         body: &str,
         parent_id: Option<String>,
     ) -> CoreResult<PostMessageResult> {
+        self.post_message_with_ack(channel_id_or_name, author, body, parent_id, None)
+    }
+
+    /// Saves a message and optionally acknowledges an unread item in the same thread.
+    pub fn post_message_with_ack(
+        &self,
+        channel_id_or_name: &str,
+        author: &Identity,
+        body: &str,
+        parent_id: Option<String>,
+        ack_unread_id: Option<&str>,
+    ) -> CoreResult<PostMessageResult> {
         let trimmed = body.trim();
         if trimmed.is_empty() {
             return Err(CoreError::InvalidInput(
@@ -573,6 +585,35 @@ impl Store {
 
         let msg_id = new_id();
         let created_at = now_ms();
+        let mut acked_unread_id = None;
+        if let Some(unread_id) = ack_unread_id {
+            let root_id = resolved_parent_id.as_deref().ok_or_else(|| {
+                CoreError::InvalidInput("ack_unread_id requires a thread reply".into())
+            })?;
+            let pending = tx
+                .query_row(
+                    "SELECT u.acked_at IS NULL
+                     FROM unread_items u
+                     JOIN messages m ON m.id = u.message_id
+                     WHERE u.id = ?1 AND u.identity_id = ?2 AND m.channel_id = ?3
+                       AND COALESCE(m.parent_id, m.id) = ?4",
+                    params![unread_id, author.id, channel.id, root_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "ack_unread_id must identify your unread item in this thread".into(),
+                    )
+                })?;
+            if pending {
+                tx.execute(
+                    "UPDATE unread_items SET acked_at = ?1 WHERE id = ?2",
+                    params![created_at, unread_id],
+                )?;
+                acked_unread_id = Some(unread_id.to_owned());
+            }
+        }
 
         tx.execute(
             "INSERT INTO messages (id, channel_id, parent_id, author_id, body, created_at)
@@ -692,6 +733,7 @@ impl Store {
         Ok(PostMessageResult {
             message,
             created_unread,
+            acked_unread_id,
         })
     }
 
@@ -1263,6 +1305,51 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{table} must be empty");
         }
+    }
+
+    #[test]
+    fn reply_and_ack_roll_back_together_on_insert_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let human = store.bootstrap("admin").unwrap().unwrap();
+        let agent = store
+            .create_identity(CreateIdentityRequest {
+                handle: "bot".into(),
+                kind: IdentityKind::Agent,
+                owner_id: Some(human.identity.id.clone()),
+                agent_config: None,
+            })
+            .unwrap();
+        let root = store
+            .post_message("general", &human.identity, "@bot check CI", None)
+            .unwrap();
+        let unread_id = &root.created_unread[0].id;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_reply BEFORE INSERT ON messages WHEN NEW.parent_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'reply insert failed'); END;",
+            )
+            .unwrap();
+
+        let result = store.post_message_with_ack(
+            "general",
+            &agent.identity,
+            "Passed",
+            Some(root.message.id.clone()),
+            Some(unread_id),
+        );
+
+        assert!(matches!(result, Err(CoreError::Db(_))));
+        assert!(store
+            .get_thread(&root.message.id)
+            .unwrap()
+            .replies
+            .is_empty());
+        let unread = store.list_unread(&agent.identity.id).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(&unread[0].id, unread_id);
     }
 
     #[test]

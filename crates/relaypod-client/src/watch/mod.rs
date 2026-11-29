@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use relaypod_core::{
     ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent, DEFAULT_AGENT_CWD,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -548,6 +548,44 @@ fn format_runner_and_harness(target: &ResolvedTarget) -> (Option<String>, Option
     (Some(runner.to_string()), harness)
 }
 
+#[derive(Default)]
+struct UnreadDispatchQueue {
+    items: HashMap<String, UnreadDispatchState>,
+}
+
+#[derive(PartialEq, Eq)]
+enum UnreadDispatchState {
+    Queued,
+    Seen,
+}
+
+impl UnreadDispatchQueue {
+    fn enqueue(&mut self, unread_id: &str) -> bool {
+        match self.items.entry(unread_id.to_owned()) {
+            Entry::Vacant(slot) => {
+                slot.insert(UnreadDispatchState::Queued);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    fn start(&mut self, unread_id: &str) -> bool {
+        match self.items.get_mut(unread_id) {
+            Some(state) if *state == UnreadDispatchState::Queued => {
+                *state = UnreadDispatchState::Seen;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn acknowledge(&mut self, unread_id: String) {
+        // Keep the ID seen even if the acknowledgment arrived ahead of a stale drain response.
+        self.items.insert(unread_id, UnreadDispatchState::Seen);
+    }
+}
+
 pub(crate) async fn watch_single_target(
     target: ResolvedTarget,
     sessions: SessionStore,
@@ -610,6 +648,7 @@ pub(crate) async fn watch_single_target(
     let live_handle = Arc::new(Mutex::new(me.handle.clone()));
     let live_target = Arc::new(Mutex::new(effective_target));
     let ws_live_flag = Arc::new(AtomicBool::new(false));
+    let unread_queue = Arc::new(Mutex::new(UnreadDispatchQueue::default()));
     let (tx, mut rx) = mpsc::unbounded_channel::<UnreadItem>();
     let (ws_out_tx, ws_out_rx) = mpsc::unbounded_channel::<WsClientMessage>();
 
@@ -623,11 +662,19 @@ pub(crate) async fn watch_single_target(
     let worker_reporter = reporter.clone();
     let worker_token_name = token_name.clone();
     let worker_ws_live = Arc::clone(&ws_live_flag);
+    let worker_unread_queue = Arc::clone(&unread_queue);
     let mut worker_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
         while let Some(item) = rx.recv().await {
             if *worker_shutdown_rx.borrow() {
                 break;
+            }
+            if !worker_unread_queue
+                .lock()
+                .expect("unread queue lock poisoned")
+                .start(&item.id)
+            {
+                continue;
             }
             let current_handle = worker_handle
                 .lock()
@@ -716,7 +763,6 @@ pub(crate) async fn watch_single_target(
         }
     });
 
-    let seen_unread = Arc::new(Mutex::new(HashSet::<String>::new()));
     let ws_url = client.ws_url();
     let ws_token = client.token().to_string();
 
@@ -724,7 +770,7 @@ pub(crate) async fn watch_single_target(
     let status_target = Arc::clone(&live_target);
     let status_client = client.clone();
     let status_tx = tx.clone();
-    let status_seen = Arc::clone(&seen_unread);
+    let status_unread_queue = Arc::clone(&unread_queue);
     let status_reporter = reporter.clone();
     let status_token_name = token_name.clone();
     let status_ws_live = Arc::clone(&ws_live_flag);
@@ -734,7 +780,7 @@ pub(crate) async fn watch_single_target(
     let event_base_target = base_target;
     let event_me_id = me.id.clone();
     let event_tx = tx.clone();
-    let event_seen = Arc::clone(&seen_unread);
+    let event_unread_queue = unread_queue;
     let event_reporter = reporter;
     let event_token_name = token_name;
 
@@ -766,13 +812,13 @@ pub(crate) async fn watch_single_target(
                     if drain_on_start {
                         let c = status_client.clone();
                         let tx = status_tx.clone();
-                        let seen = Arc::clone(&status_seen);
+                        let unread_queue = Arc::clone(&status_unread_queue);
                         tokio::spawn(async move {
                             match c.list_unread().await {
                                 Ok(items) => {
-                                    let mut guard = seen.lock().expect("seen_unread lock poisoned");
+                                    let mut queue = unread_queue.lock().expect("unread queue lock poisoned");
                                     for item in items {
-                                        if guard.insert(item.id.clone()) {
+                                        if queue.enqueue(&item.id) {
                                             let _ = tx.send(item);
                                         }
                                     }
@@ -833,10 +879,10 @@ pub(crate) async fn watch_single_target(
                     }
                 }
                 WsEvent::UnreadCreated(item) if item.identity_id == event_me_id => {
-                    let is_new = event_seen
+                    let is_new = event_unread_queue
                         .lock()
-                        .expect("seen_unread lock poisoned")
-                        .insert(item.id.clone());
+                        .expect("unread queue lock poisoned")
+                        .enqueue(&item.id);
                     if is_new {
                         let h = event_handle
                             .lock()
@@ -851,6 +897,12 @@ pub(crate) async fn watch_single_target(
                         );
                         let _ = event_tx.send(item);
                     }
+                }
+                WsEvent::UnreadAcked { unread_id, identity_id } if identity_id == event_me_id => {
+                    event_unread_queue
+                        .lock()
+                        .expect("unread queue lock poisoned")
+                        .acknowledge(unread_id);
                 }
                 _ => {}
             },
@@ -1324,6 +1376,7 @@ pub(crate) fn build_agent_prompt(
         .unwrap_or(item.channel_name.as_str());
     let channel_description = channel_info.map(|ch| ch.description.trim()).unwrap_or("");
 
+    let reply = format_reply_instructions(channel_name, thread_id, &item.id);
     let base = if let Some(ref custom) = target.prompt {
         render_exec_template(
             custom,
@@ -1335,20 +1388,20 @@ pub(crate) fn build_agent_prompt(
         )
     } else if is_resume {
         format!(
-            "Follow-up reply for @{} in RelayPod channel #{} (thread {}, unread {}) from @{}:\n\n{}\n\nRespond in-thread using RelayPod MCP `post_message` (with parent_id=\"{}\") and acknowledge unread item `{}` via `ack_unread`. Use RelayPod MCP tools rather than the `relaypod` CLI. Do not use interactive questionnaire/user-input tools; ask any clarifying questions in-thread via `post_message` instead. Remember: other agents only wake up when explicitly @mentioned.",
-            handle, channel_name, thread_id, item.id, item.author_handle, item.body, thread_id, item.id
+            "Follow-up reply for @{} in RelayPod channel #{} (thread {}, unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. Other agents only wake up when explicitly @mentioned.",
+            handle, channel_name, thread_id, item.id, item.author_handle, item.body
         )
     } else {
         let channel_context = format_channel_context(item, channel_info);
         if let Some(history) = prior_thread_context {
             format!(
-                "You are @{}.\n\n{}\n\nPrior messages in RelayPod channel #{} (thread {}):\n\n{}\n\n---\n\nLatest message (unread {}) from @{}:\n\n{}\n\nReply in-thread using RelayPod MCP `post_message` (with parent_id=\"{}\") and acknowledge unread item `{}` via `ack_unread`. Use RelayPod MCP tools rather than the `relaypod` CLI. Do not use interactive questionnaire/user-input tools; ask any clarifying questions in-thread via `post_message` instead. Note: other agents in RelayPod only wake up when explicitly @mentioned (omit agent @mentions when no further agent action is needed).",
-                handle, channel_context, channel_name, thread_id, history, item.id, item.author_handle, item.body, thread_id, item.id
+                "You are @{}.\n\n{}\n\nPrior messages in RelayPod channel #{} (thread {}):\n\n{}\n\n---\n\nLatest message (unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. Other agents only wake up when explicitly @mentioned. Omit agent @mentions when no further agent action is needed.",
+                handle, channel_context, channel_name, thread_id, history, item.id, item.author_handle, item.body
             )
         } else {
             format!(
-                "You are @{}.\n\n{}\n\nNew RelayPod message in #{} (thread {}, unread {}) from @{}:\n\n{}\n\nIf you need prior context, call RelayPod MCP `read_thread` on `{}`. Reply in-thread using `post_message` (with parent_id=\"{}\") and acknowledge unread item `{}` via `ack_unread`. Use RelayPod MCP tools rather than the `relaypod` CLI. Do not use interactive questionnaire/user-input tools; ask any clarifying questions in-thread via `post_message` instead. Note: other agents in RelayPod only wake up when explicitly @mentioned (omit agent @mentions when no further agent action is needed).",
-                handle, channel_context, channel_name, thread_id, item.id, item.author_handle, item.body, thread_id, thread_id, item.id
+                "You are @{}.\n\n{}\n\nNew RelayPod message in #{} (thread {}, unread {}) from @{}:\n\n{}\n\nIf you need prior context, call RelayPod MCP `read_thread` on `{thread_id}`. {reply} Use RelayPod MCP tools. Other agents only wake up when explicitly @mentioned. Omit agent @mentions when no further agent action is needed.",
+                handle, channel_context, channel_name, thread_id, item.id, item.author_handle, item.body
             )
         }
     };
@@ -1364,6 +1417,12 @@ pub(crate) fn build_agent_prompt(
     }
 
     base
+}
+
+fn format_reply_instructions(channel: &str, thread_id: &str, unread_id: &str) -> String {
+    format!(
+        "Reply in-thread using RelayPod MCP post_message (channel=\"{channel}\", parent_id=\"{thread_id}\"). Include ack_unread_id=\"{unread_id}\" on the reply that handles this message. A successful post with that ID acknowledges the item. Omit the ID from progress updates. Ask for clarification or other user input in-thread via post_message, and include the ID when handing the next step to the requester."
+    )
 }
 
 pub(crate) fn split_shell_words(s: &str) -> Vec<String> {
@@ -1444,6 +1503,22 @@ pub(crate) fn render_exec_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_skips_acked_items_and_deduplicates_dispatches() {
+        let mut queue = UnreadDispatchQueue::default();
+        assert!(queue.enqueue("queued"));
+        queue.acknowledge("queued".into());
+        assert!(!queue.start("queued"));
+
+        queue.acknowledge("stale-drain".into());
+        assert!(!queue.enqueue("stale-drain"));
+
+        assert!(queue.enqueue("other"));
+        assert!(!queue.enqueue("other"));
+        assert!(queue.start("other"));
+        assert!(!queue.start("other"));
+    }
 
     #[test]
     fn splits_shell_words_with_quotes() {
@@ -1680,6 +1755,7 @@ mod tests {
             .contains("Prior messages in RelayPod channel #backend (thread m1):"));
         assert!(prompt_with_history.contains("@alice (thread root): Let's audit auth"));
         assert!(prompt_with_history.contains("Latest message (unread u1) from @alice:"));
+        assert!(prompt_with_history.contains("Include ack_unread_id=\"u1\""));
     }
 
     #[test]
