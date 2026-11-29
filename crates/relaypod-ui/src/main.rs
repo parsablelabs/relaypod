@@ -1866,101 +1866,109 @@ impl eframe::App for RelayPodApp {
                     .id_salt("thread_messages_scroll")
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        let parent_is_me =
-                            my_id.as_deref() == Some(thread.parent.author_id.as_str());
-                        let parent_unread_ids: Vec<String> = self
-                            .state
-                            .unread
-                            .iter()
-                            .filter(|u| u.message_id == thread.parent.id)
-                            .map(|u| u.id.clone())
-                            .collect();
-                        match render_thread_bubble(
-                            ui,
-                            &thread.parent,
-                            parent_is_me,
-                            !parent_unread_ids.is_empty(),
-                        ) {
-                            ThreadBubbleAction::Ack => {
-                                for unread_id in parent_unread_ids {
-                                    self.runtime.send(ClientCommand::AckUnread { unread_id });
+                        egui::Frame::new()
+                            .inner_margin(message_scroll_content_margin(ui))
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                let parent_is_me =
+                                    my_id.as_deref() == Some(thread.parent.author_id.as_str());
+                                let parent_unread_ids: Vec<String> = self
+                                    .state
+                                    .unread
+                                    .iter()
+                                    .filter(|u| u.message_id == thread.parent.id)
+                                    .map(|u| u.id.clone())
+                                    .collect();
+                                match render_thread_bubble(
+                                    ui,
+                                    &thread.parent,
+                                    parent_is_me,
+                                    !parent_unread_ids.is_empty(),
+                                ) {
+                                    ThreadBubbleAction::Ack => {
+                                        for unread_id in parent_unread_ids {
+                                            self.runtime
+                                                .send(ClientCommand::AckUnread { unread_id });
+                                        }
+                                    }
+                                    ThreadBubbleAction::Unack => {
+                                        self.runtime.send(ClientCommand::UnackMessage {
+                                            message_id: thread.parent.id.clone(),
+                                        });
+                                    }
+                                    ThreadBubbleAction::None => {}
                                 }
-                            }
-                            ThreadBubbleAction::Unack => {
-                                self.runtime.send(ClientCommand::UnackMessage {
-                                    message_id: thread.parent.id.clone(),
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{} {}",
+                                            thread.replies.len(),
+                                            if thread.replies.len() == 1 {
+                                                "reply"
+                                            } else {
+                                                "replies"
+                                            }
+                                        ))
+                                        .size(11.5)
+                                        .color(ui.visuals().weak_text_color()),
+                                    ));
+                                    ui.separator();
                                 });
-                            }
-                            ThreadBubbleAction::None => {}
-                        }
+                                ui.add_space(6.0);
 
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "{} {}",
-                                    thread.replies.len(),
-                                    if thread.replies.len() == 1 {
-                                        "reply"
-                                    } else {
-                                        "replies"
+                                for reply in &thread.replies {
+                                    let is_me =
+                                        my_id.as_deref() == Some(reply.author_id.as_str());
+                                    let reply_unread_ids: Vec<String> = self
+                                        .state
+                                        .unread
+                                        .iter()
+                                        .filter(|u| u.message_id == reply.id)
+                                        .map(|u| u.id.clone())
+                                        .collect();
+                                    match render_thread_bubble(
+                                        ui,
+                                        reply,
+                                        is_me,
+                                        !reply_unread_ids.is_empty(),
+                                    ) {
+                                        ThreadBubbleAction::Ack => {
+                                            for unread_id in reply_unread_ids {
+                                                self.runtime
+                                                    .send(ClientCommand::AckUnread { unread_id });
+                                            }
+                                        }
+                                        ThreadBubbleAction::Unack => {
+                                            self.runtime.send(ClientCommand::UnackMessage {
+                                                message_id: reply.id.clone(),
+                                            });
+                                        }
+                                        ThreadBubbleAction::None => {}
                                     }
-                                ))
-                                .size(11.5)
-                                .color(ui.visuals().weak_text_color()),
-                            ));
-                            ui.separator();
-                        });
-                        ui.add_space(6.0);
+                                    ui.add_space(8.0);
+                                }
 
-                        for reply in &thread.replies {
-                            let is_me = my_id.as_deref() == Some(reply.author_id.as_str());
-                            let reply_unread_ids: Vec<String> = self
-                                .state
-                                .unread
-                                .iter()
-                                .filter(|u| u.message_id == reply.id)
-                                .map(|u| u.id.clone())
-                                .collect();
-                            match render_thread_bubble(
-                                ui,
-                                reply,
-                                is_me,
-                                !reply_unread_ids.is_empty(),
-                            ) {
-                                ThreadBubbleAction::Ack => {
-                                    for unread_id in reply_unread_ids {
-                                        self.runtime.send(ClientCommand::AckUnread { unread_id });
+                                let thread_workers: Vec<ActiveWorker> = self
+                                    .state
+                                    .workers_for_thread(&thread.parent.channel_id, &thread.parent.id)
+                                    .into_iter()
+                                    .cloned()
+                                    .collect();
+                                if !thread_workers.is_empty() {
+                                    if let Some(pane_id) = render_activity_banners(
+                                        ui,
+                                        &thread_workers,
+                                        true,
+                                        &self.state.watcher,
+                                    ) {
+                                        self.runtime
+                                            .send(ClientCommand::FocusHerdrPane { pane_id });
                                     }
+                                    ui.add_space(6.0);
                                 }
-                                ThreadBubbleAction::Unack => {
-                                    self.runtime.send(ClientCommand::UnackMessage {
-                                        message_id: reply.id.clone(),
-                                    });
-                                }
-                                ThreadBubbleAction::None => {}
-                            }
-                            ui.add_space(8.0);
-                        }
-
-                        let thread_workers: Vec<ActiveWorker> = self
-                            .state
-                            .workers_for_thread(&thread.parent.channel_id, &thread.parent.id)
-                            .into_iter()
-                            .cloned()
-                            .collect();
-                        if !thread_workers.is_empty() {
-                            if let Some(pane_id) = render_activity_banners(
-                                ui,
-                                &thread_workers,
-                                true,
-                                &self.state.watcher,
-                            ) {
-                                self.runtime.send(ClientCommand::FocusHerdrPane { pane_id });
-                            }
-                            ui.add_space(6.0);
-                        }
+                            });
                     });
             });
         }
@@ -2038,70 +2046,76 @@ impl eframe::App for RelayPodApp {
                         .id_salt("channel_messages_scroll")
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            for msg in msgs {
-                                let workers: Vec<ActiveWorker> = self
-                                    .state
-                                    .workers_for_thread(&msg.channel_id, &msg.id)
-                                    .into_iter()
-                                    .cloned()
-                                    .collect();
-                                let mut self_unacked = false;
-                                let thread_unread_ids: Vec<String> = self
-                                    .state
-                                    .unread
-                                    .iter()
-                                    .filter(|u| {
-                                        if u.message_id == msg.id {
-                                            self_unacked = true;
-                                            true
-                                        } else {
-                                            u.parent_id.as_deref() == Some(msg.id.as_str())
+                            egui::Frame::new()
+                                .inner_margin(message_scroll_content_margin(ui))
+                                .show(ui, |ui| {
+                                    ui.add_space(4.0);
+                                    for msg in msgs {
+                                        let workers: Vec<ActiveWorker> = self
+                                            .state
+                                            .workers_for_thread(&msg.channel_id, &msg.id)
+                                            .into_iter()
+                                            .cloned()
+                                            .collect();
+                                        let mut self_unacked = false;
+                                        let thread_unread_ids: Vec<String> = self
+                                            .state
+                                            .unread
+                                            .iter()
+                                            .filter(|u| {
+                                                if u.message_id == msg.id {
+                                                    self_unacked = true;
+                                                    true
+                                                } else {
+                                                    u.parent_id.as_deref() == Some(msg.id.as_str())
+                                                }
+                                            })
+                                            .map(|u| u.id.clone())
+                                            .collect();
+                                        let can_delete = !archived && self.can_delete_message(&msg);
+                                        let action = render_message_card(
+                                            ui,
+                                            &msg,
+                                            can_delete,
+                                            &workers,
+                                            CardUnreadState {
+                                                self_unacked,
+                                                thread_unread_count: thread_unread_ids.len(),
+                                            },
+                                            &self.state.watcher,
+                                        );
+                                        match action {
+                                            MessageCardAction::OpenThread => {
+                                                self.show_unread_drawer = false;
+                                                self.runtime.send(ClientCommand::LoadThread {
+                                                    message_id: msg.id.clone(),
+                                                });
+                                            }
+                                            MessageCardAction::AckThread => {
+                                                for unread_id in thread_unread_ids {
+                                                    self.runtime.send(ClientCommand::AckUnread {
+                                                        unread_id,
+                                                    });
+                                                }
+                                            }
+                                            MessageCardAction::UnackMessage => {
+                                                self.runtime.send(ClientCommand::UnackMessage {
+                                                    message_id: msg.id.clone(),
+                                                });
+                                            }
+                                            MessageCardAction::Delete => {
+                                                self.pending_delete_message = Some(msg.clone());
+                                            }
+                                            MessageCardAction::FocusHerdrPane(pane_id) => {
+                                                self.runtime.send(ClientCommand::FocusHerdrPane {
+                                                    pane_id,
+                                                });
+                                            }
+                                            MessageCardAction::None => {}
                                         }
-                                    })
-                                    .map(|u| u.id.clone())
-                                    .collect();
-                                let can_delete = !archived && self.can_delete_message(&msg);
-                                let action = render_message_card(
-                                    ui,
-                                    &msg,
-                                    can_delete,
-                                    &workers,
-                                    CardUnreadState {
-                                        self_unacked,
-                                        thread_unread_count: thread_unread_ids.len(),
-                                    },
-                                    &self.state.watcher,
-                                );
-                                match action {
-                                    MessageCardAction::OpenThread => {
-                                        self.show_unread_drawer = false;
-                                        self.runtime.send(ClientCommand::LoadThread {
-                                            message_id: msg.id.clone(),
-                                        });
+                                        ui.add_space(6.0);
                                     }
-                                    MessageCardAction::AckThread => {
-                                        for unread_id in thread_unread_ids {
-                                            self.runtime
-                                                .send(ClientCommand::AckUnread { unread_id });
-                                        }
-                                    }
-                                    MessageCardAction::UnackMessage => {
-                                        self.runtime.send(ClientCommand::UnackMessage {
-                                            message_id: msg.id.clone(),
-                                        });
-                                    }
-                                    MessageCardAction::Delete => {
-                                        self.pending_delete_message = Some(msg.clone());
-                                    }
-                                    MessageCardAction::FocusHerdrPane(pane_id) => {
-                                        self.runtime
-                                            .send(ClientCommand::FocusHerdrPane { pane_id });
-                                    }
-                                    MessageCardAction::None => {}
-                                }
-                                ui.add_space(6.0);
-                            }
+                                });
                         });
                 }
             } else {
@@ -3210,6 +3224,19 @@ enum ThreadBubbleAction {
     Unack,
 }
 
+fn message_scroll_content_margin(ui: &egui::Ui) -> Margin {
+    let scroll = &ui.spacing().scroll;
+    let right = (scroll.bar_width + scroll.bar_outer_margin + scroll.bar_inner_margin)
+        .ceil()
+        .clamp(12.0, 24.0) as i8;
+    Margin {
+        left: 2,
+        right,
+        top: 2,
+        bottom: 2,
+    }
+}
+
 fn unacked_border_stroke(dark_mode: bool, normal_width: f32) -> Stroke {
     let color = if dark_mode {
         Color32::from_rgb(249, 115, 22)
@@ -4206,6 +4233,25 @@ mod tests {
 
         let thick = unacked_border_stroke(true, 1.5);
         assert_eq!(thick.width, 3.0);
+    }
+
+    #[test]
+    fn message_scroll_content_margin_reserves_scrollbar_gutter_and_border_padding() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut margin = Margin::ZERO;
+        let mut min_right = 0.0_f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let scroll = &ui.spacing().scroll;
+                min_right = scroll.bar_width + scroll.bar_outer_margin + scroll.bar_inner_margin;
+                margin = message_scroll_content_margin(ui);
+            });
+        });
+        assert!(f32::from(margin.right) >= min_right);
+        assert!(margin.left >= 2);
+        assert!(margin.top >= 2);
+        assert!(margin.bottom >= 2);
     }
 
     #[test]
