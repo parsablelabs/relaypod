@@ -160,3 +160,107 @@ async fn reply_acknowledges_only_the_requested_unread_item() {
     .await;
     assert!(acknowledged.is_empty());
 }
+
+#[tokio::test]
+async fn unack_message_endpoint_reopens_and_emits_unread_created() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let human = store.bootstrap("admin").unwrap().unwrap();
+    let agent = store
+        .create_identity(CreateIdentityRequest {
+            handle: "bot".into(),
+            kind: IdentityKind::Agent,
+            owner_id: Some(human.identity.id.clone()),
+            agent_config: None,
+        })
+        .unwrap();
+    let root = store
+        .post_message("general", &human.identity, "@bot ping", None)
+        .unwrap();
+    let reply = store
+        .post_message(
+            "general",
+            &agent.identity,
+            "@admin pong",
+            Some(root.message.id.clone()),
+        )
+        .unwrap();
+    let reply_unread_id = reply
+        .created_unread
+        .iter()
+        .find(|u| u.identity_id == human.identity.id)
+        .expect("human unread for reply")
+        .id
+        .clone();
+
+    let state = AppState::new(Arc::clone(&store));
+    let mut events = state.events.subscribe();
+    let app = build_router(state);
+
+    // Ack the reply unread item first.
+    let ack_resp = request(
+        &app,
+        &human.token,
+        "POST",
+        &format!("/api/unread/{reply_unread_id}/ack"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(ack_resp.status(), StatusCode::NO_CONTENT);
+    while events.try_recv().is_ok() {}
+
+    // UnAck reopens it and emits WsEvent::UnreadCreated.
+    let unack_path = format!("/api/messages/{}/unack", reply.message.id);
+    let reopened: UnreadItem = read_body(
+        request(&app, &human.token, "POST", &unack_path, json!(null)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(reopened.id, reply_unread_id);
+    assert_eq!(reopened.message_id, reply.message.id);
+    assert_eq!(reopened.acked_at, None);
+
+    let event = events.try_recv().expect("expected UnreadCreated event");
+    assert!(matches!(
+        event,
+        WsEvent::UnreadCreated(item) if item.id == reply_unread_id && item.identity_id == human.identity.id
+    ));
+
+    // Second UnAck while already pending succeeds without emitting a duplicate event.
+    let same: UnreadItem = read_body(
+        request(&app, &human.token, "POST", &unack_path, json!(null)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(same.id, reply_unread_id);
+    assert!(events.try_recv().is_err());
+
+    // UnAck on a message that was never unread creates a reminder item.
+    let root_unack: UnreadItem = read_body(
+        request(
+            &app,
+            &human.token,
+            "POST",
+            &format!("/api/messages/{}/unack", root.message.id),
+            json!(null),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(root_unack.message_id, root.message.id);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WsEvent::UnreadCreated(item)) if item.id == root_unack.id
+    ));
+
+    // Unknown message returns 404.
+    let missing = request(
+        &app,
+        &human.token,
+        "POST",
+        "/api/messages/does-not-exist/unack",
+        json!(null),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}

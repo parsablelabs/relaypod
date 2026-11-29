@@ -63,6 +63,9 @@ pub enum ClientCommand {
     AckUnread {
         unread_id: String,
     },
+    UnackMessage {
+        message_id: String,
+    },
     StartWatcher {
         default_url: String,
         config_path: Option<PathBuf>,
@@ -387,6 +390,20 @@ where
                         if let Some(c) = &client {
                             match c.ack_unread(&unread_id).await {
                                 Ok(()) => {
+                                    if let Ok(items) = c.list_unread().await {
+                                        emit(&event_tx, &notify, ClientEvent::UnreadLoaded(items));
+                                    }
+                                }
+                                Err(e) => {
+                                    emit(&event_tx, &notify, ClientEvent::Error(e.to_string()))
+                                }
+                            }
+                        }
+                    }
+                    ClientCommand::UnackMessage { message_id } => {
+                        if let Some(c) = &client {
+                            match c.unack_message(&message_id).await {
+                                Ok(_) => {
                                     if let Ok(items) = c.list_unread().await {
                                         emit(&event_tx, &notify, ClientEvent::UnreadLoaded(items));
                                     }

@@ -859,6 +859,124 @@ impl Store {
         Ok(())
     }
 
+    /// Marks a message as unacknowledged (unread) for `identity_id`.
+    ///
+    /// Returns `(item, changed)` where `changed` is `true` when an entry was reopened or
+    /// created, and `false` when the message was already pending in `identity_id`'s queue.
+    pub fn unack_message(
+        &self,
+        identity_id: &str,
+        message_id: &str,
+    ) -> CoreResult<(UnreadItem, bool)> {
+        let mut conn = self.conn.lock().expect("store lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let msg_meta: Option<(String, String, Option<String>, String, String)> = tx
+            .query_row(
+                "SELECT m.channel_id, c.name, m.parent_id, i.handle, m.body
+                 FROM messages m
+                 JOIN channels c ON c.id = m.channel_id
+                 JOIN identities i ON i.id = m.author_id
+                 WHERE m.id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let (channel_id, channel_name, parent_id, author_handle, body) = msg_meta
+            .ok_or_else(|| CoreError::NotFound(format!("message '{message_id}' not found")))?;
+
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT u.id, u.identity_id, u.message_id, m.channel_id, c.name, m.parent_id,
+                        i.handle, m.body, u.reason, u.acked_at, u.created_at
+                 FROM unread_items u
+                 JOIN messages m ON m.id = u.message_id
+                 JOIN channels c ON c.id = m.channel_id
+                 JOIN identities i ON i.id = m.author_id
+                 WHERE u.identity_id = ?1 AND u.message_id = ?2 AND u.acked_at IS NULL
+                 ORDER BY u.created_at DESC
+                 LIMIT 1",
+                params![identity_id, message_id],
+                row_to_unread,
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok((existing, false));
+        }
+
+        let existing_acked: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT id, reason, created_at
+                 FROM unread_items
+                 WHERE identity_id = ?1 AND message_id = ?2 AND acked_at IS NOT NULL
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![identity_id, message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let item = if let Some((unread_id, reason_str, created_at)) = existing_acked {
+            tx.execute(
+                "UPDATE unread_items SET acked_at = NULL WHERE id = ?1",
+                params![unread_id],
+            )?;
+            let reason = reason_str
+                .parse::<UnreadReason>()
+                .unwrap_or(UnreadReason::Mention);
+            UnreadItem {
+                id: unread_id,
+                identity_id: identity_id.to_string(),
+                message_id: message_id.to_string(),
+                channel_id,
+                channel_name,
+                parent_id,
+                author_handle,
+                body,
+                reason,
+                acked_at: None,
+                created_at,
+            }
+        } else {
+            let unread_id = new_id();
+            let created_at = now_ms();
+            let reason = if parent_id.is_some() {
+                UnreadReason::ThreadReply
+            } else {
+                UnreadReason::Mention
+            };
+            tx.execute(
+                "INSERT INTO unread_items (id, identity_id, message_id, reason, acked_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                params![
+                    unread_id,
+                    identity_id,
+                    message_id,
+                    reason.to_string(),
+                    created_at
+                ],
+            )?;
+            UnreadItem {
+                id: unread_id,
+                identity_id: identity_id.to_string(),
+                message_id: message_id.to_string(),
+                channel_id,
+                channel_name,
+                parent_id,
+                author_handle,
+                body,
+                reason,
+                acked_at: None,
+                created_at,
+            }
+        };
+
+        tx.commit()?;
+        Ok((item, true))
+    }
+
     /// Returns author metadata for a message, used to authorize message deletion.
     pub fn get_message_delete_info(
         &self,
@@ -1600,5 +1718,76 @@ mod tests {
         assert_eq!(updated_cfg.harness.as_deref(), Some("claude"));
         assert_eq!(updated_cfg.args.as_deref(), Some("--model claude-opus-4-6"));
         assert_eq!(updated_cfg.description, None);
+    }
+
+    #[test]
+    fn unack_message_reopens_acked_and_creates_reminder_idempotently() {
+        let store = Store::open_in_memory().unwrap();
+        let human = store.bootstrap("alice").unwrap().unwrap();
+        let agent = store
+            .create_identity(CreateIdentityRequest {
+                handle: "bot".into(),
+                kind: IdentityKind::Agent,
+                owner_id: Some(human.identity.id.clone()),
+                agent_config: None,
+            })
+            .unwrap();
+
+        let root = store
+            .post_message("general", &human.identity, "@bot hello", None)
+            .unwrap();
+        let reply = store
+            .post_message(
+                "general",
+                &agent.identity,
+                "@alice done",
+                Some(root.message.id.clone()),
+            )
+            .unwrap();
+
+        // Human received an unread item for the reply; ack it first.
+        let reply_unread = reply
+            .created_unread
+            .iter()
+            .find(|u| u.identity_id == human.identity.id)
+            .expect("human unread item for reply");
+        store
+            .ack_unread(&human.identity.id, &reply_unread.id)
+            .unwrap();
+        assert!(store.list_unread(&human.identity.id).unwrap().is_empty());
+
+        // UnAck reopens the previously acked unread item with the same ID.
+        let (reopened, changed) = store
+            .unack_message(&human.identity.id, &reply.message.id)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(reopened.id, reply_unread.id);
+        assert_eq!(reopened.message_id, reply.message.id);
+        assert_eq!(reopened.acked_at, None);
+        assert_eq!(store.list_unread(&human.identity.id).unwrap().len(), 1);
+
+        // Calling UnAck again while pending is idempotent and reports changed == false.
+        let (same, changed_again) = store
+            .unack_message(&human.identity.id, &reply.message.id)
+            .unwrap();
+        assert!(!changed_again);
+        assert_eq!(same.id, reopened.id);
+        assert_eq!(store.list_unread(&human.identity.id).unwrap().len(), 1);
+
+        // UnAck on a message that never had an unread row (e.g. human's own root post)
+        // creates a new pending unread item as a reminder.
+        let (created, created_changed) = store
+            .unack_message(&human.identity.id, &root.message.id)
+            .unwrap();
+        assert!(created_changed);
+        assert_eq!(created.message_id, root.message.id);
+        assert_eq!(created.reason, UnreadReason::Mention);
+        assert_eq!(store.list_unread(&human.identity.id).unwrap().len(), 2);
+
+        // Nonexistent message returns NotFound.
+        assert!(matches!(
+            store.unack_message(&human.identity.id, "missing-msg"),
+            Err(CoreError::NotFound(_))
+        ));
     }
 }

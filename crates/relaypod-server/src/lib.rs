@@ -493,6 +493,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/messages/{id}", delete(delete_message))
         .route("/api/messages/{id}/thread", get(get_thread))
+        .route("/api/messages/{id}/unack", post(unack_message))
         .route("/api/unread", get(list_unread))
         .route("/api/unread/{id}/ack", post(ack_unread))
         .route("/api/ws", get(ws_handler))
@@ -988,6 +989,22 @@ async fn ack_unread(
         identity_id: identity.id,
     });
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn unack_message(
+    State(state): State<Arc<AppState>>,
+    AuthIdentity(identity): AuthIdentity,
+    Path(message_id): Path<String>,
+) -> Result<Json<relaypod_core::UnreadItem>, ApiError> {
+    let _write = state
+        .board_writes
+        .lock()
+        .expect("board write lock poisoned");
+    let (item, changed) = state.store.unack_message(&identity.id, &message_id)?;
+    if changed {
+        state.emit(WsEvent::UnreadCreated(item.clone()));
+    }
+    Ok(Json(item))
 }
 
 async fn ws_handler(
