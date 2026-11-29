@@ -233,7 +233,7 @@ where
                                 .map(|_| ())
                                 .map_err(|err| message_send_error(&err))
                         } else {
-                            Err("Not connected to the server. Your message has been kept.".into())
+                            Err("Not connected to the server. Try again when client connects to the server.".into())
                         };
                         emit(
                             &event_tx,
