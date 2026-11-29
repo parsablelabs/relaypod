@@ -866,9 +866,13 @@ async fn post_message(
         .board_writes
         .lock()
         .expect("board write lock poisoned");
-    let res = state
-        .store
-        .post_message(&channel_id, &author, &req.body, req.parent_id)?;
+    let res = state.store.post_message_with_ack(
+        &channel_id,
+        &author,
+        &req.body,
+        req.parent_id,
+        req.ack_unread_id.as_deref(),
+    )?;
 
     state.set_activity(
         &author.id,
@@ -883,6 +887,12 @@ async fn post_message(
     state.emit(WsEvent::MessageCreated(res.message.clone()));
     for unread in res.created_unread {
         state.emit(WsEvent::UnreadCreated(unread));
+    }
+    if let Some(unread_id) = res.acked_unread_id {
+        state.emit(WsEvent::UnreadAcked {
+            unread_id,
+            identity_id: author.id,
+        });
     }
 
     Ok((StatusCode::CREATED, Json(res.message)))
@@ -947,11 +957,19 @@ async fn get_thread(
     Ok(Json(thread))
 }
 
+#[derive(Deserialize)]
+struct UnreadQuery {
+    unread_id: Option<String>,
+}
+
 async fn list_unread(
     State(state): State<Arc<AppState>>,
     AuthIdentity(identity): AuthIdentity,
+    Query(query): Query<UnreadQuery>,
 ) -> Result<Json<Vec<relaypod_core::UnreadItem>>, ApiError> {
-    let items = state.store.list_unread(&identity.id)?;
+    let items = state
+        .store
+        .list_unread_matching(&identity.id, query.unread_id.as_deref())?;
     Ok(Json(items))
 }
 

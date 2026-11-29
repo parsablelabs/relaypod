@@ -253,6 +253,9 @@ pub struct MessageDeleteInfo {
 pub struct PostMessageRequest {
     pub body: String,
     pub parent_id: Option<String>,
+    /// Unread item owned by the sender to acknowledge when this reply is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack_unread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +267,8 @@ pub struct ServerInstructions {
 pub struct PostMessageResult {
     pub message: Message,
     pub created_unread: Vec<UnreadItem>,
+    /// Unread item newly acknowledged by this post.
+    pub acked_unread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

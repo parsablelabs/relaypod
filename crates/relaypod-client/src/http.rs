@@ -235,7 +235,23 @@ impl RelayPodClient {
         body: String,
         parent_id: Option<String>,
     ) -> Result<Message> {
-        let req = PostMessageRequest { body, parent_id };
+        self.post_message_with_ack(channel, body, parent_id, None)
+            .await
+    }
+
+    /// Posts a message and optionally acknowledges an unread item with the reply.
+    pub async fn post_message_with_ack(
+        &self,
+        channel: &str,
+        body: String,
+        parent_id: Option<String>,
+        ack_unread_id: Option<String>,
+    ) -> Result<Message> {
+        let req = PostMessageRequest {
+            body,
+            parent_id,
+            ack_unread_id,
+        };
         let url = self.endpoint_url(&["api", "channels", channel, "messages"])?;
         let resp = self
             .http
@@ -260,7 +276,21 @@ impl RelayPodClient {
     }
 
     pub async fn list_unread(&self) -> Result<Vec<UnreadItem>> {
-        let url = self.endpoint_url(&["api", "unread"])?;
+        self.fetch_unread(None).await
+    }
+
+    /// Checks whether the authenticated identity's unread item is still pending.
+    pub(crate) async fn unread_is_pending(&self, unread_id: &str) -> Result<bool> {
+        let items = self.fetch_unread(Some(unread_id)).await?;
+        // Older servers can return the full queue because they ignore the filter.
+        Ok(items.iter().any(|item| item.id == unread_id))
+    }
+
+    async fn fetch_unread(&self, unread_id: Option<&str>) -> Result<Vec<UnreadItem>> {
+        let mut url = self.endpoint_url(&["api", "unread"])?;
+        if let Some(unread_id) = unread_id {
+            url.query_pairs_mut().append_pair("unread_id", unread_id);
+        }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         Self::parse_json(resp).await
     }

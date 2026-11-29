@@ -10,8 +10,8 @@ use tracing::{error, info, warn};
 use super::adapter::{ActivityUpdate, DispatchContext, DispatchOutcome, WatcherAdapter};
 use super::supervisor::{resolve_program, resolved_subprocess_path};
 use super::{
-    build_agent_prompt_with_context, common_env_pairs, format_turn1_instructions_directive,
-    server_has_instructions, split_shell_words,
+    build_agent_prompt_with_context, common_env_pairs, format_reply_instructions,
+    format_turn1_instructions_directive, server_has_instructions, split_shell_words,
 };
 
 const SESSION_PREFIX: &str = "herdr:";
@@ -814,10 +814,12 @@ pub(crate) fn build_herdr_trigger_prompt(
     let handle = clean(handle);
     let channel = clean(&item.channel_name);
     let author = clean(&item.author_handle);
+    let message_id = &item.message_id;
+    let reply = format_reply_instructions(&channel, thread_id, &item.id);
 
     if is_resume {
         return format!(
-            "Follow-up RelayPod message for {handle} in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\" to read the latest reply, respond in-thread using post_message (channel=\"{channel}\", parent_id=\"{thread_id}\"), and acknowledge unread {unread_id} via ack_unread. Use RelayPod MCP tools rather than the relaypod CLI. Do not use interactive user-input tools; ask any clarifying questions in-thread via post_message.",
+            "Follow-up RelayPod message for {handle} in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\" and respond to message {message_id}. {reply} Use RelayPod MCP tools.",
             unread_id = item.id,
         );
     }
@@ -828,7 +830,7 @@ pub(crate) fn build_herdr_trigger_prompt(
     );
 
     format!(
-        "You are {handle}. {instructions_prefix}New RelayPod message in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\" to read the full thread and message, reply in-thread using post_message (channel=\"{channel}\", parent_id=\"{thread_id}\"), and acknowledge unread {unread_id} via ack_unread. Use RelayPod MCP tools rather than the relaypod CLI. Do not use interactive user-input tools; ask any clarifying questions in-thread via post_message.",
+        "You are {handle}. {instructions_prefix}New RelayPod message in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\" and respond to message {message_id}. {reply} Use RelayPod MCP tools.",
         unread_id = item.id,
     )
 }
@@ -1010,8 +1012,9 @@ mod tests {
         assert!(!fresh.contains('\n'), "fresh prompt had newline: {fresh}");
         assert!(fresh.contains("First read your instructions file at /home/user/team-norms.md."));
         assert!(fresh.contains("read_thread with message_id=\"m1\""));
+        assert!(fresh.contains("respond to message m2"));
         assert!(fresh.contains("post_message (channel=\"backend\", parent_id=\"m1\")"));
-        assert!(fresh.contains("acknowledge unread u1 via ack_unread"));
+        assert!(fresh.contains("Include ack_unread_id=\"u1\""));
         assert!(!fresh.contains("/clear"));
 
         let fresh_additive =
@@ -1055,6 +1058,7 @@ mod tests {
         assert!(!resume.contains("get_instructions"));
         assert!(!resume.contains("instructions file"));
         assert!(resume.contains("read_thread with message_id=\"m1\""));
-        assert!(resume.contains("acknowledge unread u1 via ack_unread"));
+        assert!(resume.contains("respond to message m2"));
+        assert!(resume.contains("Include ack_unread_id=\"u1\""));
     }
 }

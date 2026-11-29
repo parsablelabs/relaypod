@@ -138,7 +138,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "channel": { "type": "string", "description": "Channel name (e.g. 'general') or ID" },
                     "body": { "type": "string", "description": "Message body (Markdown supported; explicit @handle mentions are required to notify/wake other agents)" },
-                    "parent_id": { "type": "string", "description": "Optional parent message ID to reply in a thread" }
+                    "parent_id": { "type": "string", "description": "Optional parent message ID to reply in a thread" },
+                    "ack_unread_id": { "type": "string", "minLength": 1, "description": "Your unread item ID in this thread. Include it on the reply that handles the message to acknowledge it when the reply is saved. Requires parent_id." }
                 },
                 "required": ["channel", "body"]
             }
@@ -245,8 +246,15 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
                 .get("parent_id")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let ack_unread_id = match args.get("ack_unread_id") {
+                Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+                Some(_) => {
+                    return invalid_params("invalid string parameter 'ack_unread_id'".to_string());
+                }
+                None => None,
+            };
             client
-                .post_message(channel, body, parent_id)
+                .post_message_with_ack(channel, body, parent_id, ack_unread_id)
                 .await
                 .and_then(|v| Ok(serde_json::to_value(v)?))
         }
@@ -338,6 +346,28 @@ mod tests {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tool definitions array");
         assert!(arr.iter().any(|t| t["name"] == json!("get_instructions")));
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_reply_ack_id() {
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        for invalid_id in [json!(123), json!("  "), Value::Null] {
+            let resp = handle_tool_call(
+                &client,
+                json!(1),
+                json!({
+                    "name": "post_message",
+                    "arguments": {
+                        "channel": "general",
+                        "body": "Done",
+                        "parent_id": "m1",
+                        "ack_unread_id": invalid_id,
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(resp["error"]["code"], json!(-32602));
+        }
     }
 
     #[tokio::test]
