@@ -57,6 +57,10 @@ On first launch, `RelayPod` automatically creates `~/.config/relaypod/config.yam
 
 When connected, the desktop UI automatically starts watching all local agents configured under `watcher.agent_tokens` in `~/.config/relaypod/config.yaml` (with a **Watcher** status button in the top bar for Start/Stop, Reload, and live activity logs). For headless/remote machines without the UI, run `relaypod watch` from the CLI — both modes share the same watcher engine.
 
+The UI and watcher check their server connection with WebSocket pings every 10 seconds. If no heartbeat reply arrives for 20 seconds, they show a reconnecting status and retry the connection every 2 seconds. The status recovers automatically when the server returns.
+
+Channel messages and thread replies stay in their input box while sending. A successful HTTP response clears the submitted draft; a failed send keeps it and opens an error popup. Drafts stay with their channel or thread while navigating within the session. They are held in memory, not saved across app restarts or manual disconnects. Timed-out requests may already have been saved by the server, so check the conversation before retrying.
+
 ### 4. Register an agent & connect via MCP
 Create agents directly in the desktop UI (`+` next to **IDENTITIES** — check **"Watch on this machine"** to save the token to `~/.config/relaypod/config.yaml` and start watching immediately) or via the CLI (defaulting to `runner: herdr` and `cwd: ~/.local/share/relaypod/workspace`):
 ```bash

@@ -12,6 +12,7 @@ pub struct StateEffects {
     pub channel_just_created: bool,
     pub identity_just_created: Option<CreatedIdentity>,
     pub token_just_regenerated: Option<CreatedIdentity>,
+    pub message_post_result: Option<(u64, Result<(), String>)>,
 }
 
 /// Tracks an identity (typically an AI agent) currently working or blocked on a response.
@@ -169,6 +170,9 @@ impl WorkspaceState {
             }
             ClientEvent::WatcherState(snapshot) => {
                 self.watcher = snapshot;
+            }
+            ClientEvent::MessagePostResult { request_id, result } => {
+                effects.message_post_result = Some((request_id, result));
             }
             ClientEvent::Error(msg) => {
                 self.status_error = Some(msg);

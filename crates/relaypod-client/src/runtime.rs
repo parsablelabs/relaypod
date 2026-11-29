@@ -25,6 +25,7 @@ pub enum ClientCommand {
         message_id: String,
     },
     PostMessage {
+        request_id: u64,
         channel_id: String,
         body: String,
         parent_id: Option<String>,
@@ -98,6 +99,10 @@ pub enum ClientEvent {
     WsStatus(bool),
     WatcherState(WatcherSnapshot),
     Error(String),
+    MessagePostResult {
+        request_id: u64,
+        result: Result<(), String>,
+    },
 }
 
 /// UI-agnostic handle to the background async HTTP + WebSocket worker.
@@ -217,15 +222,24 @@ where
                         }
                     }
                     ClientCommand::PostMessage {
+                        request_id,
                         channel_id,
                         body,
                         parent_id,
                     } => {
-                        if let Some(c) = &client {
-                            if let Err(e) = c.post_message(&channel_id, body, parent_id).await {
-                                emit(&event_tx, &notify, ClientEvent::Error(e.to_string()));
-                            }
-                        }
+                        let result = if let Some(c) = &client {
+                            c.post_message(&channel_id, body, parent_id)
+                                .await
+                                .map(|_| ())
+                                .map_err(|err| message_send_error(&err))
+                        } else {
+                            Err("Not connected to the server. Try again when client connects to the server.".into())
+                        };
+                        emit(
+                            &event_tx,
+                            &notify,
+                            ClientEvent::MessagePostResult { request_id, result },
+                        );
                     }
                     ClientCommand::DeleteMessage { message_id } => {
                         if let Some(c) = &client {
@@ -450,4 +464,60 @@ where
         },
     )
     .await;
+}
+
+fn message_send_error(err: &anyhow::Error) -> String {
+    if let Some(http) = err.downcast_ref::<reqwest::Error>() {
+        if http.is_timeout() {
+            return "Could not confirm delivery: the request timed out. Your message has been kept. Check the conversation before trying again, as it may already have been saved.".into();
+        }
+        if http.is_connect() {
+            return "Could not connect to the server. Your message has been kept.".into();
+        }
+        return format!("Could not confirm delivery. Your message has been kept. Check the conversation before trying again.\n\n{err}");
+    }
+    format!("Could not send the message. Your message has been kept.\n\n{err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn refused_send_explains_that_the_draft_is_kept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = RelayPodClient::new(format!("http://{address}"), "test");
+        let err = client
+            .post_message("general", "keep me".into(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            message_send_error(&err),
+            "Could not connect to the server. Your message has been kept."
+        );
+    }
+
+    #[tokio::test]
+    async fn send_timeout_does_not_claim_the_message_was_not_saved() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let err = client.post(url).body("message").send().await.unwrap_err();
+        let message = message_send_error(&err.into());
+        assert!(message.starts_with("Could not confirm delivery:"));
+        assert!(message.contains("Your message has been kept"));
+        assert!(message.contains("may already have been saved"));
+        server.abort();
+    }
 }
