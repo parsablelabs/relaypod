@@ -1869,7 +1869,31 @@ impl eframe::App for RelayPodApp {
                         ui.add_space(4.0);
                         let parent_is_me =
                             my_id.as_deref() == Some(thread.parent.author_id.as_str());
-                        render_thread_bubble(ui, &thread.parent, parent_is_me);
+                        let parent_unread_ids: Vec<String> = self
+                            .state
+                            .unread
+                            .iter()
+                            .filter(|u| u.message_id == thread.parent.id)
+                            .map(|u| u.id.clone())
+                            .collect();
+                        match render_thread_bubble(
+                            ui,
+                            &thread.parent,
+                            parent_is_me,
+                            !parent_unread_ids.is_empty(),
+                        ) {
+                            ThreadBubbleAction::Ack => {
+                                for unread_id in parent_unread_ids {
+                                    self.runtime.send(ClientCommand::AckUnread { unread_id });
+                                }
+                            }
+                            ThreadBubbleAction::Unack => {
+                                self.runtime.send(ClientCommand::UnackMessage {
+                                    message_id: thread.parent.id.clone(),
+                                });
+                            }
+                            ThreadBubbleAction::None => {}
+                        }
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -1892,7 +1916,31 @@ impl eframe::App for RelayPodApp {
 
                         for reply in &thread.replies {
                             let is_me = my_id.as_deref() == Some(reply.author_id.as_str());
-                            render_thread_bubble(ui, reply, is_me);
+                            let reply_unread_ids: Vec<String> = self
+                                .state
+                                .unread
+                                .iter()
+                                .filter(|u| u.message_id == reply.id)
+                                .map(|u| u.id.clone())
+                                .collect();
+                            match render_thread_bubble(
+                                ui,
+                                reply,
+                                is_me,
+                                !reply_unread_ids.is_empty(),
+                            ) {
+                                ThreadBubbleAction::Ack => {
+                                    for unread_id in reply_unread_ids {
+                                        self.runtime.send(ClientCommand::AckUnread { unread_id });
+                                    }
+                                }
+                                ThreadBubbleAction::Unack => {
+                                    self.runtime.send(ClientCommand::UnackMessage {
+                                        message_id: reply.id.clone(),
+                                    });
+                                }
+                                ThreadBubbleAction::None => {}
+                            }
                             ui.add_space(8.0);
                         }
 
@@ -1998,13 +2046,18 @@ impl eframe::App for RelayPodApp {
                                     .into_iter()
                                     .cloned()
                                     .collect();
+                                let mut self_unacked = false;
                                 let thread_unread_ids: Vec<String> = self
                                     .state
                                     .unread
                                     .iter()
                                     .filter(|u| {
-                                        u.message_id == msg.id
-                                            || u.parent_id.as_deref() == Some(msg.id.as_str())
+                                        if u.message_id == msg.id {
+                                            self_unacked = true;
+                                            true
+                                        } else {
+                                            u.parent_id.as_deref() == Some(msg.id.as_str())
+                                        }
                                     })
                                     .map(|u| u.id.clone())
                                     .collect();
@@ -2014,7 +2067,10 @@ impl eframe::App for RelayPodApp {
                                     &msg,
                                     can_delete,
                                     &workers,
-                                    thread_unread_ids.len(),
+                                    CardUnreadState {
+                                        self_unacked,
+                                        thread_unread_count: thread_unread_ids.len(),
+                                    },
                                     &self.state.watcher,
                                 );
                                 match action {
@@ -2029,6 +2085,11 @@ impl eframe::App for RelayPodApp {
                                             self.runtime
                                                 .send(ClientCommand::AckUnread { unread_id });
                                         }
+                                    }
+                                    MessageCardAction::UnackMessage => {
+                                        self.runtime.send(ClientCommand::UnackMessage {
+                                            message_id: msg.id.clone(),
+                                        });
                                     }
                                     MessageCardAction::Delete => {
                                         self.pending_delete_message = Some(msg.clone());
@@ -3126,12 +3187,36 @@ fn render_activity_banners(
     focus_pane
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardUnreadState {
+    self_unacked: bool,
+    thread_unread_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MessageCardAction {
     None,
     OpenThread,
     AckThread,
+    UnackMessage,
     Delete,
     FocusHerdrPane(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadBubbleAction {
+    None,
+    Ack,
+    Unack,
+}
+
+fn unacked_border_stroke(dark_mode: bool, normal_width: f32) -> Stroke {
+    let color = if dark_mode {
+        Color32::from_rgb(249, 115, 22)
+    } else {
+        Color32::from_rgb(234, 88, 12)
+    };
+    Stroke::new((normal_width * 2.0).max(2.0), color)
 }
 
 fn render_message_card(
@@ -3139,59 +3224,65 @@ fn render_message_card(
     msg: &Message,
     can_delete: bool,
     workers: &[ActiveWorker],
-    unread_count: usize,
+    unread: CardUnreadState,
     watcher: &watch::WatcherSnapshot,
 ) -> MessageCardAction {
     let mut action = MessageCardAction::None;
-    let frame_resp = egui::Frame::group(ui.style())
+    let mut frame = egui::Frame::group(ui.style())
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                draw_kind_badge(ui, msg.author_kind);
-                ui.strong(format!("@{}", msg.author_handle));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if msg.reply_count > 0 {
-                        format!("{} replies", msg.reply_count)
-                    } else {
-                        "Thread".to_string()
-                    };
-                    if ui.small_button(label).clicked() {
-                        action = MessageCardAction::OpenThread;
-                    }
+        .inner_margin(Margin::symmetric(12, 10));
+    if unread.thread_unread_count > 0 {
+        frame = frame.stroke(unacked_border_stroke(
+            ui.visuals().dark_mode,
+            frame.stroke.width,
+        ));
+    }
+    let frame_resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            draw_kind_badge(ui, msg.author_kind);
+            ui.strong(format!("@{}", msg.author_handle));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if msg.reply_count > 0 {
+                    format!("{} replies", msg.reply_count)
+                } else {
+                    "Thread".to_string()
+                };
+                if ui.small_button(label).clicked() {
+                    action = MessageCardAction::OpenThread;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if unread.thread_unread_count > 0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                let ack_label = if unread.thread_unread_count > 1 {
+                    format!("Ack ({})", unread.thread_unread_count)
+                } else {
+                    "Ack".to_string()
+                };
+                if ui
+                    .small_button(ack_label)
+                    .on_hover_text("Acknowledge all unread items in this thread")
+                    .clicked()
+                {
+                    action = MessageCardAction::AckThread;
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.set_width(ui.available_width());
+                    markdown::render_markdown(ui, &msg.body);
                 });
             });
-            ui.add_space(4.0);
-            if unread_count > 0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    let ack_label = if unread_count > 1 {
-                        format!("Ack ({unread_count})")
-                    } else {
-                        "Ack".to_string()
-                    };
-                    if ui
-                        .small_button(ack_label)
-                        .on_hover_text("Acknowledge all unread items in this thread")
-                        .clicked()
-                    {
-                        action = MessageCardAction::AckThread;
-                    }
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.set_width(ui.available_width());
-                        markdown::render_markdown(ui, &msg.body);
-                    });
-                });
-            } else {
-                markdown::render_markdown(ui, &msg.body);
+        } else {
+            markdown::render_markdown(ui, &msg.body);
+        }
+        if !workers.is_empty() {
+            ui.add_space(6.0);
+            if let Some(pane_id) = render_activity_banners(ui, workers, false, watcher) {
+                action = MessageCardAction::FocusHerdrPane(pane_id);
             }
-            if !workers.is_empty() {
-                ui.add_space(6.0);
-                if let Some(pane_id) = render_activity_banners(ui, workers, false, watcher) {
-                    action = MessageCardAction::FocusHerdrPane(pane_id);
-                }
-            }
-        });
+        }
+    });
 
     let popup_id = ui.make_persistent_id(("msg_card_ctx", &msg.id));
     let pos_id = popup_id.with("pos");
@@ -3215,6 +3306,26 @@ fn render_message_card(
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_min_width(120.0);
+                    let ack_label = if unread.thread_unread_count > 1 {
+                        format!("Ack ({})", unread.thread_unread_count)
+                    } else {
+                        "Ack".to_string()
+                    };
+                    if ui
+                        .add_enabled(unread.thread_unread_count > 0, egui::Button::new(ack_label))
+                        .clicked()
+                    {
+                        action = MessageCardAction::AckThread;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ui
+                        .add_enabled(!unread.self_unacked, egui::Button::new("UnAck"))
+                        .clicked()
+                    {
+                        action = MessageCardAction::UnackMessage;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    ui.separator();
                     if ui.button("Open thread").clicked() {
                         action = MessageCardAction::OpenThread;
                         ui.memory_mut(|m| m.close_popup());
@@ -3241,7 +3352,12 @@ fn render_message_card(
 /// Renders a thread message as a chat bubble:
 /// - Own messages (`is_me == true`): left-aligned with space on the right.
 /// - Other party's messages (`is_me == false`): right-aligned with space on the left.
-fn render_thread_bubble(ui: &mut egui::Ui, msg: &Message, is_me: bool) {
+fn render_thread_bubble(
+    ui: &mut egui::Ui,
+    msg: &Message,
+    is_me: bool,
+    is_unacked: bool,
+) -> ThreadBubbleAction {
     let dark = ui.visuals().dark_mode;
     let total_width = ui.available_width();
     let side_gap = (total_width * 0.16).clamp(32.0, 72.0).round() as i8;
@@ -3283,10 +3399,16 @@ fn render_thread_bubble(ui: &mut egui::Ui, msg: &Message, is_me: bool) {
         }
     };
 
-    egui::Frame::new()
+    let stroke = if is_unacked {
+        unacked_border_stroke(dark, 1.0)
+    } else {
+        Stroke::new(1.0_f32, border)
+    };
+
+    let frame_resp = egui::Frame::new()
         .outer_margin(outer)
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -3298,6 +3420,59 @@ fn render_thread_bubble(ui: &mut egui::Ui, msg: &Message, is_me: bool) {
             ui.add_space(3.0);
             markdown::render_markdown(ui, &msg.body);
         });
+
+    let mut bubble_rect = frame_resp.response.rect;
+    bubble_rect.min.x += f32::from(outer.left);
+    bubble_rect.max.x -= f32::from(outer.right);
+
+    let mut action = ThreadBubbleAction::None;
+    let popup_id = ui.make_persistent_id(("thread_bubble_ctx", &msg.id));
+    let pos_id = popup_id.with("pos");
+    if ui.rect_contains_pointer(bubble_rect) && ui.input(|i| i.pointer.secondary_clicked()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            ui.data_mut(|d| d.insert_temp(pos_id, pos));
+            ui.memory_mut(|m| m.open_popup(popup_id));
+        }
+    }
+
+    if ui.memory(|m| m.is_popup_open(popup_id)) {
+        let pos = ui
+            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
+            .unwrap_or(bubble_rect.left_top());
+        let area_resp = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(100.0);
+                    if ui
+                        .add_enabled(is_unacked, egui::Button::new("Ack"))
+                        .clicked()
+                    {
+                        action = ThreadBubbleAction::Ack;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ui
+                        .add_enabled(!is_unacked, egui::Button::new("UnAck"))
+                        .clicked()
+                    {
+                        action = ThreadBubbleAction::Unack;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                });
+            });
+
+        if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || (ui.input(|i| i.pointer.any_pressed())
+                && !area_resp.response.contains_pointer()
+                && !ui.input(|i| i.pointer.secondary_clicked()))
+        {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+
+    action
 }
 
 #[cfg(test)]
@@ -4017,5 +4192,95 @@ mod tests {
         assert!(can_focus_worker_in_herdr(&local_watcher, &local_worker));
         assert!(!can_focus_worker_in_herdr(&local_watcher, &remote_worker));
         assert!(!can_focus_worker_in_herdr(&local_watcher, &no_pane_worker));
+    }
+
+    #[test]
+    fn unacked_border_stroke_doubles_thickness_with_orange_color() {
+        let dark = unacked_border_stroke(true, 1.0);
+        assert_eq!(dark.width, 2.0);
+        assert_eq!(dark.color, Color32::from_rgb(249, 115, 22));
+
+        let light = unacked_border_stroke(false, 1.0);
+        assert_eq!(light.width, 2.0);
+        assert_eq!(light.color, Color32::from_rgb(234, 88, 12));
+
+        let thick = unacked_border_stroke(true, 1.5);
+        assert_eq!(thick.width, 3.0);
+    }
+
+    #[test]
+    fn message_card_and_thread_bubble_paint_orange_border_when_unacked() {
+        let msg = Message {
+            id: "m1".into(),
+            channel_id: "c1".into(),
+            parent_id: None,
+            author_id: "u1".into(),
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            body: "Hello world".into(),
+            created_at: 1,
+            reply_count: 1,
+        };
+        let watcher = watch::WatcherSnapshot::default();
+        let has_orange_stroke = |shapes: &[egui::epaint::ClippedShape], expected: Stroke| {
+            shapes.iter().any(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(rect) => rect.stroke == expected,
+                _ => false,
+            })
+        };
+
+        // Channel card with un-acked thread reply (even if parent itself is not un-acked)
+        // shows the orange double-thickness border.
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let expected_dark = unacked_border_stroke(true, 1.0);
+        let out_unacked_card = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_message_card(
+                    ui,
+                    &msg,
+                    false,
+                    &[],
+                    CardUnreadState {
+                        self_unacked: false,
+                        thread_unread_count: 1,
+                    },
+                    &watcher,
+                );
+            });
+        });
+        assert!(has_orange_stroke(&out_unacked_card.shapes, expected_dark));
+
+        let out_acked_card = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_message_card(
+                    ui,
+                    &msg,
+                    false,
+                    &[],
+                    CardUnreadState {
+                        self_unacked: false,
+                        thread_unread_count: 0,
+                    },
+                    &watcher,
+                );
+            });
+        });
+        assert!(!has_orange_stroke(&out_acked_card.shapes, expected_dark));
+
+        // Thread bubble shows orange double-thickness border iff that message is un-acked.
+        let out_unacked_bubble = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_thread_bubble(ui, &msg, false, true);
+            });
+        });
+        assert!(has_orange_stroke(&out_unacked_bubble.shapes, expected_dark));
+
+        let out_acked_bubble = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_thread_bubble(ui, &msg, false, false);
+            });
+        });
+        assert!(!has_orange_stroke(&out_acked_bubble.shapes, expected_dark));
     }
 }

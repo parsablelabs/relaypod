@@ -301,6 +301,12 @@ impl RelayPodClient {
         Self::expect_success(resp).await
     }
 
+    pub async fn unack_message(&self, message_id: &str) -> Result<UnreadItem> {
+        let url = self.endpoint_url(&["api", "messages", message_id, "unack"])?;
+        let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
+        Self::parse_json(resp).await
+    }
+
     pub async fn delete_message(&self, message_id: &str) -> Result<()> {
         let url = self.endpoint_url(&["api", "messages", message_id])?;
         self.delete(url).await
