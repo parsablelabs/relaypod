@@ -1962,7 +1962,9 @@ impl eframe::App for RelayPodApp {
                                         &thread_workers,
                                         true,
                                         &self.state.watcher,
-                                    ) {
+                                    )
+                                    .focus_pane
+                                    {
                                         self.runtime
                                             .send(ClientCommand::FocusHerdrPane { pane_id });
                                     }
@@ -3051,12 +3053,19 @@ fn can_focus_worker_in_herdr(watcher: &watch::WatcherSnapshot, worker: &ActiveWo
             .is_some()
 }
 
+#[derive(Debug, Default)]
+struct ActivityBannerResponse {
+    focus_pane: Option<String>,
+    consumed_click: bool,
+    hovered_interactive: bool,
+}
+
 fn render_blocked_banner(
     ui: &mut egui::Ui,
     worker: &ActiveWorker,
     default_peek_open: bool,
     can_focus_locally: bool,
-) -> Option<String> {
+) -> ActivityBannerResponse {
     let dark = ui.visuals().dark_mode;
     let (fill, border, text_color, peek_bg, peek_border, peek_text) = if dark {
         (
@@ -3088,7 +3097,7 @@ fn render_blocked_banner(
     let mut peek_open = ui
         .data_mut(|d| d.get_temp::<bool>(peek_id))
         .unwrap_or(default_peek_open);
-    let mut focus_pane: Option<String> = None;
+    let mut out = ActivityBannerResponse::default();
 
     egui::Frame::new()
         .fill(fill)
@@ -3110,24 +3119,30 @@ fn render_blocked_banner(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if can_focus_locally {
                         if let Some(ref pane_id) = worker.pane_id {
-                            if ui
+                            let resp = ui
                                 .small_button("Focus in Herdr")
-                                .on_hover_text(format!("Focus pane {pane_id} in Herdr"))
-                                .clicked()
-                            {
-                                focus_pane = Some(pane_id.clone());
+                                .on_hover_text(format!("Focus pane {pane_id} in Herdr"));
+                            if resp.hovered() {
+                                out.hovered_interactive = true;
+                            }
+                            if resp.clicked() {
+                                out.focus_pane = Some(pane_id.clone());
+                                out.consumed_click = true;
                             }
                         }
                     }
                     if worker.detail.is_some() {
                         let toggle_label = if peek_open { "Hide peek" } else { "Peek" };
-                        if ui
+                        let resp = ui
                             .small_button(toggle_label)
-                            .on_hover_text("Toggle read-only preview of the blocking prompt")
-                            .clicked()
-                        {
+                            .on_hover_text("Toggle read-only preview of the blocking prompt");
+                        if resp.hovered() {
+                            out.hovered_interactive = true;
+                        }
+                        if resp.clicked() {
                             peek_open = !peek_open;
                             ui.data_mut(|d| d.insert_temp(peek_id, peek_open));
+                            out.consumed_click = true;
                         }
                     }
                 });
@@ -3136,7 +3151,7 @@ fn render_blocked_banner(
             if peek_open {
                 if let Some(ref detail) = worker.detail {
                     ui.add_space(6.0);
-                    egui::Frame::new()
+                    let peek_resp = egui::Frame::new()
                         .fill(peek_bg)
                         .stroke(Stroke::new(1.0_f32, peek_border))
                         .corner_radius(CornerRadius::same(6))
@@ -3159,11 +3174,15 @@ fn render_blocked_banner(
                                     );
                                 });
                         });
+                    if ui.rect_contains_pointer(peek_resp.response.rect) {
+                        out.hovered_interactive = true;
+                        out.consumed_click = true;
+                    }
                 }
             }
         });
 
-    focus_pane
+    out
 }
 
 fn render_activity_banners(
@@ -3171,7 +3190,7 @@ fn render_activity_banners(
     workers: &[ActiveWorker],
     default_peek_open: bool,
     watcher: &watch::WatcherSnapshot,
-) -> Option<String> {
+) -> ActivityBannerResponse {
     let blocked: Vec<&ActiveWorker> = workers
         .iter()
         .filter(|w| w.state == ActivityState::Blocked)
@@ -3182,15 +3201,18 @@ fn render_activity_banners(
         .map(|w| w.handle.clone())
         .collect();
 
-    let mut focus_pane: Option<String> = None;
+    let mut out = ActivityBannerResponse::default();
     for (idx, worker) in blocked.iter().enumerate() {
         if idx > 0 {
             ui.add_space(4.0);
         }
         let can_focus = can_focus_worker_in_herdr(watcher, worker);
-        if let Some(pane_id) = render_blocked_banner(ui, worker, default_peek_open, can_focus) {
-            focus_pane = Some(pane_id);
+        let resp = render_blocked_banner(ui, worker, default_peek_open, can_focus);
+        if resp.focus_pane.is_some() {
+            out.focus_pane = resp.focus_pane;
         }
+        out.consumed_click |= resp.consumed_click;
+        out.hovered_interactive |= resp.hovered_interactive;
     }
     if !working.is_empty() {
         if !blocked.is_empty() {
@@ -3198,7 +3220,7 @@ fn render_activity_banners(
         }
         render_activity_banner(ui, &working, ActivityState::Working);
     }
-    focus_pane
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3255,6 +3277,8 @@ fn render_message_card(
     watcher: &watch::WatcherSnapshot,
 ) -> MessageCardAction {
     let mut action = MessageCardAction::None;
+    let mut child_consumed_click = false;
+    let mut child_hovered_interactive = false;
     let mut frame = egui::Frame::group(ui.style())
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 10));
@@ -3264,7 +3288,9 @@ fn render_message_card(
             frame.stroke.width,
         ));
     }
-    let frame_resp = frame.show(ui, |ui| {
+    let mut prepared = frame.begin(ui);
+    {
+        let ui = &mut prepared.content_ui;
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             draw_kind_badge(ui, msg.author_kind);
@@ -3275,8 +3301,13 @@ fn render_message_card(
                 } else {
                     "Thread".to_string()
                 };
-                if ui.small_button(label).clicked() {
+                let btn_resp = ui.small_button(label);
+                if btn_resp.hovered() {
+                    child_hovered_interactive = true;
+                }
+                if btn_resp.clicked() {
                     action = MessageCardAction::OpenThread;
+                    child_consumed_click = true;
                 }
             });
         });
@@ -3288,32 +3319,71 @@ fn render_message_card(
                 } else {
                     "Ack".to_string()
                 };
-                if ui
+                let ack_resp = ui
                     .small_button(ack_label)
-                    .on_hover_text("Acknowledge all unread items in this thread")
-                    .clicked()
-                {
+                    .on_hover_text("Acknowledge all unread items in this thread");
+                if ack_resp.hovered() {
+                    child_hovered_interactive = true;
+                }
+                if ack_resp.clicked() {
                     action = MessageCardAction::AckThread;
+                    child_consumed_click = true;
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                     ui.set_width(ui.available_width());
-                    markdown::render_markdown(ui, &msg.body);
+                    let md = markdown::render_markdown(ui, &msg.body);
+                    child_consumed_click |= md.link_clicked;
+                    child_hovered_interactive |= md.link_hovered;
                 });
             });
         } else {
-            markdown::render_markdown(ui, &msg.body);
+            let md = markdown::render_markdown(ui, &msg.body);
+            child_consumed_click |= md.link_clicked;
+            child_hovered_interactive |= md.link_hovered;
         }
         if !workers.is_empty() {
             ui.add_space(6.0);
-            if let Some(pane_id) = render_activity_banners(ui, workers, false, watcher) {
+            let banner = render_activity_banners(ui, workers, false, watcher);
+            if let Some(pane_id) = banner.focus_pane {
                 action = MessageCardAction::FocusHerdrPane(pane_id);
             }
+            child_consumed_click |= banner.consumed_click;
+            child_hovered_interactive |= banner.hovered_interactive;
         }
-    });
+    }
+
+    let card_rect = prepared.content_ui.min_rect() + prepared.frame.inner_margin;
+    let popup_open = ui.memory(|m| m.any_popup_open());
+    if ui.rect_contains_pointer(card_rect) && !popup_open {
+        prepared.frame.fill = if ui.visuals().dark_mode {
+            Color32::from_white_alpha(8)
+        } else {
+            Color32::from_black_alpha(8)
+        };
+        if !child_hovered_interactive {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+
+    let frame_resp = prepared.end(ui);
+
+    if action == MessageCardAction::None
+        && !child_consumed_click
+        && !popup_open
+        && ui.rect_contains_pointer(frame_resp.rect)
+        && ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer
+                    .press_origin()
+                    .is_none_or(|origin| frame_resp.rect.contains(origin))
+        })
+    {
+        action = MessageCardAction::OpenThread;
+    }
 
     let popup_id = ui.make_persistent_id(("msg_card_ctx", &msg.id));
     let pos_id = popup_id.with("pos");
-    if ui.rect_contains_pointer(frame_resp.response.rect)
+    if ui.rect_contains_pointer(frame_resp.rect)
         && ui.input(|i| i.pointer.secondary_clicked())
     {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -3325,7 +3395,7 @@ fn render_message_card(
     if ui.memory(|m| m.is_popup_open(popup_id)) {
         let pos = ui
             .data(|d| d.get_temp::<egui::Pos2>(pos_id))
-            .unwrap_or(frame_resp.response.rect.left_top());
+            .unwrap_or(frame_resp.rect.left_top());
         let area_resp = egui::Area::new(popup_id)
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -4328,5 +4398,314 @@ mod tests {
             });
         });
         assert!(!has_orange_stroke(&out_acked_bubble.shapes, expected_dark));
+    }
+
+    #[test]
+    fn clicking_message_card_body_opens_thread_while_buttons_and_drag_do_not() {
+        let msg = Message {
+            id: "m1".into(),
+            channel_id: "c1".into(),
+            parent_id: None,
+            author_id: "u1".into(),
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            body: "Hello world from the message body".into(),
+            created_at: 1,
+            reply_count: 2,
+        };
+        let watcher = watch::WatcherSnapshot::default();
+        let unread = CardUnreadState {
+            self_unacked: false,
+            thread_unread_count: 1,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 220.0));
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+
+        let mut card_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.scope(|ui| {
+                        render_message_card(ui, &msg, false, &[], unread, &watcher)
+                    });
+                    card_rect = resp.response.rect;
+                });
+            },
+        );
+        assert!(card_rect.width() > 200.0 && card_rect.height() > 30.0);
+
+        let run_click = |pos: egui::Pos2| -> MessageCardAction {
+            let mut action = MessageCardAction::None;
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let a = render_message_card(ui, &msg, false, &[], unread, &watcher);
+                            if a != MessageCardAction::None {
+                                action = a;
+                            }
+                        });
+                    },
+                );
+            }
+            action
+        };
+
+        // Clicking on the message body (bottom-left inside the card, away from right-aligned buttons)
+        // opens the thread.
+        let body_pos = egui::pos2(card_rect.left() + 40.0, card_rect.bottom() - 16.0);
+        assert_eq!(run_click(body_pos), MessageCardAction::OpenThread);
+
+        // Clicking on the right-aligned "Ack" button triggers AckThread, not OpenThread.
+        let ack_pos = egui::pos2(card_rect.right() - 28.0, card_rect.bottom() - 16.0);
+        assert_eq!(run_click(ack_pos), MessageCardAction::AckThread);
+
+        // Dragging across the message body (e.g. text selection) does not open the thread.
+        let drag_start = egui::pos2(card_rect.left() + 20.0, card_rect.bottom() - 16.0);
+        let drag_end = egui::pos2(card_rect.left() + 140.0, card_rect.bottom() - 16.0);
+        let mut drag_action = MessageCardAction::None;
+        for events in [
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(drag_end)],
+            vec![
+                egui::Event::PointerMoved(drag_end),
+                egui::Event::PointerButton {
+                    pos: drag_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let a = render_message_card(ui, &msg, false, &[], unread, &watcher);
+                        if a != MessageCardAction::None {
+                            drag_action = a;
+                        }
+                    });
+                },
+            );
+        }
+        assert_eq!(drag_action, MessageCardAction::None);
+    }
+
+    #[test]
+    fn clicking_link_inside_message_card_opens_url_without_opening_thread() {
+        let msg = Message {
+            id: "m2".into(),
+            channel_id: "c1".into(),
+            parent_id: None,
+            author_id: "u1".into(),
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            body: "See https://example.com/docs for details".into(),
+            created_at: 1,
+            reply_count: 1,
+        };
+        let watcher = watch::WatcherSnapshot::default();
+        let unread = CardUnreadState {
+            self_unacked: false,
+            thread_unread_count: 0,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 220.0));
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+
+        // First pass to locate the rendered text shape for the body line.
+        let mut link_pos: Option<egui::Pos2> = None;
+        let mut plain_pos: Option<egui::Pos2> = None;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_message_card(ui, &msg, false, &[], unread, &watcher);
+                });
+            },
+        );
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.galley.text().contains("https://example.com/docs") {
+                    let row = &text_shape.galley.rows[0];
+                    // "See " is section 0, URL is section 1.
+                    if let Some(g) = row.glyphs.first() {
+                        plain_pos = Some(egui::pos2(
+                            text_shape.pos.x + g.pos.x + g.advance_width * 0.5,
+                            text_shape.pos.y + row.rect.center().y,
+                        ));
+                    }
+                    if let Some(g) = row.glyphs.iter().find(|g| g.section_index == 1) {
+                        link_pos = Some(egui::pos2(
+                            text_shape.pos.x + g.pos.x + g.advance_width * 0.5,
+                            text_shape.pos.y + row.rect.center().y,
+                        ));
+                    }
+                }
+            }
+        }
+        let link_pos = link_pos.expect("expected link glyph position");
+        let plain_pos = plain_pos.expect("expected plain glyph position");
+
+        let click_at = |pos: egui::Pos2| -> (MessageCardAction, Vec<String>) {
+            let mut action = MessageCardAction::None;
+            let mut urls = Vec::new();
+            for pressed in [true, false] {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let a = render_message_card(ui, &msg, false, &[], unread, &watcher);
+                            if a != MessageCardAction::None {
+                                action = a;
+                            }
+                        });
+                    },
+                );
+                for cmd in out.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(open) = cmd {
+                        urls.push(open.url);
+                    }
+                }
+            }
+            (action, urls)
+        };
+
+        let (link_action, link_urls) = click_at(link_pos);
+        assert_eq!(link_action, MessageCardAction::None);
+        assert_eq!(link_urls, vec!["https://example.com/docs".to_string()]);
+
+        let (plain_action, plain_urls) = click_at(plain_pos);
+        assert_eq!(plain_action, MessageCardAction::OpenThread);
+        assert!(plain_urls.is_empty());
+    }
+
+    #[test]
+    fn clicking_peek_on_blocked_banner_does_not_open_thread() {
+        let msg = Message {
+            id: "m3".into(),
+            channel_id: "c1".into(),
+            parent_id: None,
+            author_id: "u1".into(),
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            body: "Run the migration".into(),
+            created_at: 1,
+            reply_count: 1,
+        };
+        let workers = vec![ActiveWorker {
+            identity_id: "bot1".into(),
+            handle: "worker".into(),
+            channel_id: "c1".into(),
+            thread_id: Some("m3".into()),
+            state: ActivityState::Blocked,
+            detail: Some("Approve destructive command?".into()),
+            pane_id: None,
+        }];
+        let watcher = watch::WatcherSnapshot::default();
+        let unread = CardUnreadState {
+            self_unacked: false,
+            thread_unread_count: 0,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 260.0));
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+
+        // Locate the "Peek" button text.
+        let mut peek_pos: Option<egui::Pos2> = None;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_message_card(ui, &msg, false, &workers, unread, &watcher);
+                });
+            },
+        );
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.galley.text() == "Peek" {
+                    let rect = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+                    peek_pos = Some(rect.center());
+                }
+            }
+        }
+        let peek_pos = peek_pos.expect("expected Peek button position");
+
+        let mut action = MessageCardAction::None;
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(peek_pos),
+                        egui::Event::PointerButton {
+                            pos: peek_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let a = render_message_card(ui, &msg, false, &workers, unread, &watcher);
+                        if a != MessageCardAction::None {
+                            action = a;
+                        }
+                    });
+                },
+            );
+        }
+        assert_eq!(action, MessageCardAction::None);
     }
 }

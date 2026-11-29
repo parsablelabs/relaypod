@@ -4,10 +4,24 @@ use eframe::egui;
 use egui::text::LayoutJob;
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextFormat};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownResponse {
+    pub link_clicked: bool,
+    pub link_hovered: bool,
+}
+
+impl MarkdownResponse {
+    fn merge(&mut self, other: Self) {
+        self.link_clicked |= other.link_clicked;
+        self.link_hovered |= other.link_hovered;
+    }
+}
+
 /// Renders a subset of Markdown (headings, fenced code blocks, blockquotes,
 /// bullet/numbered lists, horizontal rules, inline code, bold, italic,
 /// strikethrough, links, and `@mention` highlights) directly in an `egui::Ui`.
-pub fn render_markdown(ui: &mut egui::Ui, text: &str) {
+pub fn render_markdown(ui: &mut egui::Ui, text: &str) -> MarkdownResponse {
+    let mut response = MarkdownResponse::default();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
 
@@ -54,7 +68,7 @@ pub fn render_markdown(ui: &mut egui::Ui, text: &str) {
                 _ => 14.5,
             };
             let color = ui.visuals().strong_text_color();
-            render_inline_text(ui, content, size, color, true);
+            response.merge(render_inline_text(ui, content, size, color, true));
             ui.add_space(2.0);
             i += 1;
             continue;
@@ -72,30 +86,32 @@ pub fn render_markdown(ui: &mut egui::Ui, text: &str) {
                     break;
                 }
             }
-            render_blockquote(ui, &quote_lines);
+            response.merge(render_blockquote(ui, &quote_lines));
             ui.add_space(3.0);
             continue;
         }
 
         // Unordered list (- item or * item)
         if let Some(item) = parse_unordered_item(line) {
-            render_list_item(ui, "•", item);
+            response.merge(render_list_item(ui, "•", item));
             i += 1;
             continue;
         }
 
         // Ordered list (1. item)
         if let Some((marker, item)) = parse_ordered_item(line) {
-            render_list_item(ui, &marker, item);
+            response.merge(render_list_item(ui, &marker, item));
             i += 1;
             continue;
         }
 
         // Regular paragraph line
         let color = ui.visuals().text_color();
-        render_inline_text(ui, line, 13.5, color, false);
+        response.merge(render_inline_text(ui, line, 13.5, color, false));
         i += 1;
     }
+
+    response
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -179,7 +195,7 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str) {
         });
 }
 
-fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) {
+fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) -> MarkdownResponse {
     let accent = Color32::from_rgb(99, 132, 189);
     let bg = if ui.visuals().dark_mode {
         Color32::from_rgba_unmultiplied(99, 132, 189, 18)
@@ -187,6 +203,7 @@ fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) {
         Color32::from_rgba_unmultiplied(99, 132, 189, 24)
     };
 
+    let mut md_resp = MarkdownResponse::default();
     let resp = egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(4))
@@ -200,7 +217,7 @@ fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) {
             ui.set_width(ui.available_width());
             let color = ui.visuals().weak_text_color();
             for line in lines {
-                render_inline_text(ui, line, 13.0, color, false);
+                md_resp.merge(render_inline_text(ui, line, 13.0, color, false));
             }
         });
 
@@ -210,9 +227,11 @@ fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) {
         egui::pos2(rect.left() + 3.0, rect.bottom()),
     );
     ui.painter().rect_filled(bar, 2.0, accent);
+    md_resp
 }
 
-fn render_list_item(ui: &mut egui::Ui, marker: &str, content: &str) {
+fn render_list_item(ui: &mut egui::Ui, marker: &str, content: &str) -> MarkdownResponse {
+    let mut md_resp = MarkdownResponse::default();
     ui.horizontal_top(|ui| {
         ui.add_space(6.0);
         ui.label(
@@ -221,8 +240,9 @@ fn render_list_item(ui: &mut egui::Ui, marker: &str, content: &str) {
                 .color(ui.visuals().weak_text_color()),
         );
         let color = ui.visuals().text_color();
-        render_inline_text(ui, content, 13.5, color, false);
+        md_resp.merge(render_inline_text(ui, content, 13.5, color, false));
     });
+    md_resp
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,31 +257,35 @@ fn render_inline_text(
     base_size: f32,
     base_color: Color32,
     strong_default: bool,
-) {
+) -> MarkdownResponse {
     let (mut job, links) = build_inline_job(ui, text, base_size, base_color, strong_default);
     if links.is_empty() {
         ui.add(egui::Label::new(job).wrap());
-        return;
+        return MarkdownResponse::default();
     }
 
     job.wrap.max_width = ui.available_width().max(1.0);
     let galley = ui.fonts(|f| f.layout_job(job));
     let resp = ui.add(egui::Label::new(Arc::clone(&galley)).sense(egui::Sense::click()));
 
+    let mut md_resp = MarkdownResponse::default();
     let pointer_pos = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
     if let Some(pos) = pointer_pos {
         let local_pos = pos - resp.rect.min;
         if let Some(url) = hit_test_link(&galley, &links, local_pos) {
             if resp.hovered() {
+                md_resp.link_hovered = true;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let clicked = resp.clicked() || resp.middle_clicked();
             resp.on_hover_text(url);
             if clicked {
+                md_resp.link_clicked = true;
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
     }
+    md_resp
 }
 
 fn hit_test_link<'a>(
