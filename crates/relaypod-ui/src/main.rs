@@ -1810,7 +1810,7 @@ impl eframe::App for RelayPodApp {
                             "thread_composer_input",
                             &mut self.thread_composer,
                             &mut self.thread_mention,
-                            "Reply in thread... (@ to mention, Shift+Enter for newline)",
+                            "Reply in thread... (@ to mention, Ctrl+Enter or Shift+Enter for newline)",
                             &identities,
                         ) {
                             let body = std::mem::take(&mut self.thread_composer);
@@ -1926,7 +1926,7 @@ impl eframe::App for RelayPodApp {
                             return;
                         }
                         let hint = format!(
-                            "Message #{} (@ to mention, Shift+Enter for newline)",
+                            "Message #{} (@ to mention, Ctrl+Enter or Shift+Enter for newline)",
                             ch.name
                         );
                         if render_composer(
@@ -2488,6 +2488,30 @@ fn render_composer(
 ) -> bool {
     let input_id = ui.make_persistent_id(id_salt);
     let has_focus = ui.ctx().memory(|m| m.has_focus(input_id));
+    let enter_pressed = has_focus
+        && ui.input_mut(|input| {
+            let mut enter_pressed = false;
+            input.events.retain_mut(|event| {
+                if let egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if modifiers.matches_exact(egui::Modifiers::NONE) {
+                        enter_pressed = true;
+                        return false;
+                    }
+                    if modifiers.matches_exact(egui::Modifiers::CTRL) && !modifiers.mac_cmd {
+                        // Let the text editor handle cursor placement and undo as for Shift+Enter.
+                        *modifiers = egui::Modifiers::SHIFT;
+                    }
+                }
+                true
+            });
+            enter_pressed
+        });
     let pointer_in_popup = mention_state
         .last_popup_rect
         .zip(ui.ctx().input(|i| i.pointer.latest_pos()))
@@ -2542,10 +2566,8 @@ fn render_composer(
                 }
                 popup_active = false;
             }
-            let accept = ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            });
+            let accept = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                || enter_pressed;
             if accept {
                 if let Some(ref act) = active {
                     let chosen = matches[mention_state.selected_idx].handle.clone();
@@ -2555,8 +2577,7 @@ fn render_composer(
                 }
             }
         }
-    } else if has_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-    {
+    } else if enter_pressed {
         send_triggered = true;
     }
 
@@ -3390,6 +3411,79 @@ mod tests {
     }
 
     #[test]
+    fn composer_enter_shortcuts() {
+        let identities = [Identity {
+            id: "alice".into(),
+            handle: "alice".into(),
+            kind: IdentityKind::Human,
+            owner_id: None,
+            unread_count: 0,
+            online: false,
+            busy: false,
+            is_admin: false,
+            created_at: 0,
+            agent_config: None,
+        }];
+        for (modifiers, draft, cursor, expected_text, expected_send) in [
+            (egui::Modifiers::CTRL, "aéb", 2, "aé\nb", false),
+            (
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+                "aéb",
+                2,
+                "aé\nb",
+                false,
+            ),
+            (egui::Modifiers::SHIFT, "aéb", 2, "aé\nb", false),
+            (egui::Modifiers::CTRL, "@al", 3, "@al\n", false),
+            (egui::Modifiers::SHIFT, "@al", 3, "@al\n", false),
+            (egui::Modifiers::NONE, "@al", 3, "@alice ", false),
+            (egui::Modifiers::NONE, "hello", 5, "hello", true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut text = draft.to_owned();
+            let mut mention_state = MentionState::default();
+            let mut submitted = false;
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let id = ui.make_persistent_id("composer");
+                    ui.memory_mut(|mem| mem.request_focus(id));
+                    let mut state = egui::text_edit::TextEditState::default();
+                    state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
+                    state.store(ctx, id);
+                    submitted = render_composer(
+                        ui,
+                        "composer",
+                        &mut text,
+                        &mut mention_state,
+                        "",
+                        &identities,
+                    );
+                });
+            });
+
+            assert_eq!(text, expected_text, "{modifiers:?} + Enter on {draft:?}");
+            assert_eq!(
+                submitted, expected_send,
+                "{modifiers:?} + Enter on {draft:?}"
+            );
+        }
+    }
+
+    #[test]
     fn channel_search_box_does_not_expand_sidebar_width() {
         let ctx = egui::Context::default();
         configure_style(&ctx);
@@ -3490,7 +3584,7 @@ mod tests {
                                         "thread_input_test",
                                         &mut thread_text,
                                         &mut thread_mention,
-                                        "Reply in thread... (@ to mention, Shift+Enter for newline)",
+                                        "Reply in thread... (@ to mention, Ctrl+Enter or Shift+Enter for newline)",
                                         &[],
                                     );
                                 });
@@ -3525,7 +3619,7 @@ mod tests {
                                     "channel_input_test",
                                     &mut channel_text,
                                     &mut channel_mention,
-                                    "Message #general (@ to mention, Shift+Enter for newline)",
+                                    "Message #general (@ to mention, Ctrl+Enter or Shift+Enter for newline)",
                                     &[],
                                 );
                             });
