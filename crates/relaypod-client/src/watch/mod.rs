@@ -140,12 +140,42 @@ pub struct ResolvedTarget {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredSession {
+    Legacy(String),
+    Full {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_message_id: Option<String>,
+    },
+}
+
+impl StoredSession {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Legacy(id) => id,
+            Self::Full { session_id, .. } => session_id,
+        }
+    }
+
+    fn last_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Full {
+                last_message_id, ..
+            } => last_message_id.as_deref(),
+        }
+    }
+}
+
 /// Persistent mapping of `(identity_id, relaypod_thread_id) -> adapter_session_id`
-/// stored at `~/.local/share/relaypod/sessions.json`, plus in-memory LRU counters for session eviction.
+/// (and optional `last_message_id` watermark) stored at `~/.local/share/relaypod/sessions.json`,
+/// plus in-memory LRU counters for session eviction.
 #[derive(Clone)]
 pub struct SessionStore {
     path: PathBuf,
-    map: Arc<Mutex<BTreeMap<String, String>>>,
+    map: Arc<Mutex<BTreeMap<String, StoredSession>>>,
     last_used: Arc<Mutex<BTreeMap<String, u64>>>,
     tick: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -162,7 +192,7 @@ impl SessionStore {
     pub fn load_from(path: PathBuf) -> Self {
         let map = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, StoredSession>>(&s).ok())
             .unwrap_or_default();
         Self {
             path,
@@ -184,7 +214,7 @@ impl SessionStore {
         format!("{identity_id}:{thread_id}")
     }
 
-    fn persist_locked(&self, map: &BTreeMap<String, String>) {
+    fn persist_locked(&self, map: &BTreeMap<String, StoredSession>) {
         let Ok(json) = serde_json::to_string_pretty(map) else {
             return;
         };
@@ -212,7 +242,16 @@ impl SessionStore {
 
     pub fn get(&self, identity_id: &str, thread_id: &str) -> Option<String> {
         let guard = self.map.lock().expect("session store lock poisoned");
-        guard.get(&Self::key(identity_id, thread_id)).cloned()
+        guard
+            .get(&Self::key(identity_id, thread_id))
+            .map(|entry| entry.session_id().to_string())
+    }
+
+    pub fn get_last_message_id(&self, identity_id: &str, thread_id: &str) -> Option<String> {
+        let guard = self.map.lock().expect("session store lock poisoned");
+        guard
+            .get(&Self::key(identity_id, thread_id))
+            .and_then(|entry| entry.last_message_id().map(ToString::to_string))
     }
 
     pub fn touch(&self, identity_id: &str, thread_id: &str) {
@@ -224,11 +263,28 @@ impl SessionStore {
         let key = Self::key(identity_id, thread_id);
         {
             let mut guard = self.map.lock().expect("session store lock poisoned");
-            guard.insert(key.clone(), session_id);
+            guard.insert(key.clone(), StoredSession::Legacy(session_id));
             self.persist_locked(&guard);
         }
         let mut ts = self.last_used.lock().expect("last_used lock poisoned");
         ts.insert(key, self.next_tick());
+    }
+
+    pub fn set_last_message_id(&self, identity_id: &str, thread_id: &str, message_id: String) {
+        let key = Self::key(identity_id, thread_id);
+        let mut guard = self.map.lock().expect("session store lock poisoned");
+        let Some(existing) = guard.get(&key) else {
+            return;
+        };
+        let session_id = existing.session_id().to_string();
+        guard.insert(
+            key,
+            StoredSession::Full {
+                session_id,
+                last_message_id: Some(message_id),
+            },
+        );
+        self.persist_locked(&guard);
     }
 
     pub fn remove(&self, identity_id: &str, thread_id: &str) {
@@ -252,7 +308,7 @@ impl SessionStore {
                 .iter()
                 .filter_map(|(k, v)| {
                     k.strip_prefix(&prefix)
-                        .map(|tid| (k.clone(), tid.to_string(), v.clone()))
+                        .map(|tid| (k.clone(), tid.to_string(), v.session_id().to_string()))
                 })
                 .collect()
         };
@@ -272,8 +328,14 @@ impl SessionStore {
             guard
                 .iter()
                 .filter_map(|(k, v)| {
-                    k.split_once(':')
-                        .map(|(h, tid)| (k.clone(), h.to_string(), tid.to_string(), v.clone()))
+                    k.split_once(':').map(|(h, tid)| {
+                        (
+                            k.clone(),
+                            h.to_string(),
+                            tid.to_string(),
+                            v.session_id().to_string(),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -1644,6 +1706,43 @@ mod tests {
             })
             .await
         );
+    }
+
+    #[test]
+    fn session_store_persists_last_message_id_and_loads_legacy_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "relaypod-session-watermark-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+
+        // Pre-populate with legacy string-only format.
+        std::fs::write(&path, r#"{"id1:t1": "herdr:w1:p1"}"#).unwrap();
+
+        let store = SessionStore::load_from(path.clone());
+        assert_eq!(store.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
+        assert_eq!(store.get_last_message_id("id1", "t1"), None);
+
+        store.set_last_message_id("id1", "t1", "m2".into());
+        assert_eq!(store.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
+        assert_eq!(store.get_last_message_id("id1", "t1").as_deref(), Some("m2"));
+
+        // Reload from disk and verify both pane ID and watermark persisted.
+        let reloaded = SessionStore::load_from(path.clone());
+        assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
+        assert_eq!(
+            reloaded.get_last_message_id("id1", "t1").as_deref(),
+            Some("m2")
+        );
+
+        // Starting a fresh session clears the old watermark.
+        reloaded.set("id1", "t1", "herdr:w1:p2".into());
+        assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("herdr:w1:p2"));
+        assert_eq!(reloaded.get_last_message_id("id1", "t1"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

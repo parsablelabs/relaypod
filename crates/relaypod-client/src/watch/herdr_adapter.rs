@@ -117,6 +117,14 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
         (new_pane, false)
     };
 
+    let after_message_id = if is_resume {
+        ctx.sessions
+            .get_last_message_id(ctx.identity_id, ctx.thread_id)
+            .filter(|id| id != &ctx.item.message_id)
+    } else {
+        None
+    };
+
     let prompt = if ctx.target.prompt.is_some() {
         build_agent_prompt_with_context(ctx, is_resume).await
     } else {
@@ -132,6 +140,7 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
             ctx.thread_id,
             is_resume,
             has_server_instructions,
+            after_message_id.as_deref(),
         )
     };
 
@@ -221,6 +230,9 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
             return Ok(DispatchOutcome::blocked());
         }
     }
+
+    ctx.sessions
+        .set_last_message_id(ctx.identity_id, ctx.thread_id, ctx.item.message_id.clone());
 
     Ok(DispatchOutcome::ok())
 }
@@ -804,6 +816,7 @@ pub(crate) fn build_herdr_trigger_prompt(
     thread_id: &str,
     is_resume: bool,
     has_server_instructions: bool,
+    after_message_id: Option<&str>,
 ) -> String {
     let clean = |s: &str| {
         s.replace(['\r', '\n'], " ")
@@ -818,8 +831,13 @@ pub(crate) fn build_herdr_trigger_prompt(
     let reply = format_reply_instructions(&channel, thread_id, &item.id);
 
     if is_resume {
+        let after_clause = after_message_id
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!(" and after_message_id=\"{id}\""))
+            .unwrap_or_default();
         return format!(
-            "Follow-up RelayPod message for {handle} in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\" and respond to message {message_id}. {reply} Use RelayPod MCP tools.",
+            "Follow-up RelayPod message for {handle} in channel {channel} (thread {thread_id}, unread {unread_id}) from {author}. Call RelayPod MCP read_thread with message_id=\"{thread_id}\"{after_clause} and respond to message {message_id}. {reply} Use RelayPod MCP tools.",
             unread_id = item.id,
         );
     }
@@ -1007,18 +1025,20 @@ mod tests {
             acked_at: None,
         };
 
-        let fresh = build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false, false);
+        let fresh =
+            build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false, false, None);
         assert!(!fresh.contains('@'), "fresh prompt contained '@': {fresh}");
         assert!(!fresh.contains('\n'), "fresh prompt had newline: {fresh}");
         assert!(fresh.contains("First read your instructions file at /home/user/team-norms.md."));
         assert!(fresh.contains("read_thread with message_id=\"m1\""));
+        assert!(!fresh.contains("after_message_id"));
         assert!(fresh.contains("respond to message m2"));
         assert!(fresh.contains("post_message (channel=\"backend\", parent_id=\"m1\")"));
         assert!(fresh.contains("Include ack_unread_id=\"u1\""));
         assert!(!fresh.contains("/clear"));
 
         let fresh_additive =
-            build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false, true);
+            build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", false, true, None);
         assert!(
             !fresh_additive.contains('@'),
             "additive prompt contained '@': {fresh_additive}"
@@ -1040,25 +1060,50 @@ mod tests {
             "m1",
             false,
             true,
+            None,
         );
         assert!(fresh_server_only.contains(
             "First call RelayPod MCP get_instructions to read the server team instructions."
         ));
         assert!(!fresh_server_only.contains("instructions file"));
 
-        let resume = build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", true, true);
+        let resume_no_cursor =
+            build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", true, true, None);
         assert!(
-            !resume.contains('@'),
-            "resume prompt contained '@': {resume}"
+            !resume_no_cursor.contains('@'),
+            "resume prompt contained '@': {resume_no_cursor}"
         );
         assert!(
-            !resume.contains('\n'),
-            "resume prompt had newline: {resume}"
+            !resume_no_cursor.contains('\n'),
+            "resume prompt had newline: {resume_no_cursor}"
         );
-        assert!(!resume.contains("get_instructions"));
-        assert!(!resume.contains("instructions file"));
-        assert!(resume.contains("read_thread with message_id=\"m1\""));
-        assert!(resume.contains("respond to message m2"));
-        assert!(resume.contains("Include ack_unread_id=\"u1\""));
+        assert!(!resume_no_cursor.contains("get_instructions"));
+        assert!(!resume_no_cursor.contains("instructions file"));
+        assert!(resume_no_cursor.contains("read_thread with message_id=\"m1\" and respond"));
+        assert!(!resume_no_cursor.contains("after_message_id"));
+        assert!(resume_no_cursor.contains("respond to message m2"));
+        assert!(resume_no_cursor.contains("Include ack_unread_id=\"u1\""));
+
+        let resume_delta = build_herdr_trigger_prompt(
+            &target,
+            "codex-local",
+            &item,
+            "m1",
+            true,
+            true,
+            Some("m1"),
+        );
+        assert!(
+            !resume_delta.contains('@'),
+            "resume delta prompt contained '@': {resume_delta}"
+        );
+        assert!(
+            !resume_delta.contains('\n'),
+            "resume delta prompt had newline: {resume_delta}"
+        );
+        assert!(
+            resume_delta.contains("read_thread with message_id=\"m1\" and after_message_id=\"m1\"")
+        );
+        assert!(resume_delta.contains("respond to message m2"));
     }
 }

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use relaypod_client::RelayPodClient;
+use relaypod_core::ThreadView;
 use serde_json::{json, Value};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -121,11 +122,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "read_thread",
-            "description": "Read a parent message and all replies in a thread.",
+            "description": "Read a parent message and all replies in a thread. Optionally pass `after_message_id` to return only messages posted after that message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message_id": { "type": "string", "description": "ID of the thread root or any message in the thread" }
+                    "message_id": { "type": "string", "description": "ID of the thread root or any message in the thread" },
+                    "after_message_id": { "type": "string", "minLength": 1, "description": "Optional message ID cursor; when found in the thread, returns only messages posted after it." }
                 },
                 "required": ["message_id"]
             }
@@ -185,6 +187,32 @@ fn require_str_arg<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a st
     }
 }
 
+fn format_thread_response(thread: ThreadView, after_message_id: Option<&str>) -> Result<Value> {
+    let Some(cursor) = after_message_id else {
+        return Ok(serde_json::to_value(thread)?);
+    };
+
+    let delta = if thread.parent.id == cursor {
+        Some(&thread.replies[..])
+    } else {
+        thread
+            .replies
+            .iter()
+            .position(|m| m.id == cursor)
+            .map(|idx| &thread.replies[idx + 1..])
+    };
+
+    match delta {
+        Some(messages) => Ok(json!({
+            "thread_id": thread.parent.id,
+            "after_message_id": cursor,
+            "messages": messages,
+        })),
+        // Graceful fallback: if the cursor isn't in this thread, return the full thread.
+        None => Ok(serde_json::to_value(thread)?),
+    }
+}
+
 async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> Value {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
@@ -228,10 +256,19 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
                 Ok(v) => v,
                 Err(msg) => return invalid_params(msg),
             };
+            let after_message_id = match args.get("after_message_id") {
+                Some(Value::String(value)) if !value.trim().is_empty() => Some(value.as_str()),
+                Some(_) => {
+                    return invalid_params(
+                        "invalid string parameter 'after_message_id'".to_string(),
+                    );
+                }
+                None => None,
+            };
             client
                 .get_thread(message_id)
                 .await
-                .and_then(|v| Ok(serde_json::to_value(v)?))
+                .and_then(|v| format_thread_response(v, after_message_id))
         }
         "post_message" => {
             let channel = match require_str_arg(&args, "channel") {
@@ -380,5 +417,81 @@ mod tests {
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_after_message_id() {
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        for invalid_id in [json!(123), json!("  "), Value::Null] {
+            let resp = handle_tool_call(
+                &client,
+                json!(1),
+                json!({
+                    "name": "read_thread",
+                    "arguments": {
+                        "message_id": "m1",
+                        "after_message_id": invalid_id,
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(resp["error"]["code"], json!(-32602));
+        }
+    }
+
+    #[test]
+    fn format_thread_response_filters_delta_and_falls_back_on_unknown_cursor() {
+        use relaypod_core::{IdentityKind, Message};
+
+        let msg = |id: &str, parent_id: Option<&str>, body: &str| Message {
+            id: id.into(),
+            channel_id: "ch1".into(),
+            parent_id: parent_id.map(Into::into),
+            author_id: "u1".into(),
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            body: body.into(),
+            created_at: 0,
+            reply_count: 0,
+        };
+        let thread = ThreadView {
+            parent: msg("m1", None, "root"),
+            replies: vec![
+                msg("m2", Some("m1"), "reply 1"),
+                msg("m3", Some("m1"), "reply 2"),
+                msg("m4", Some("m1"), "reply 3"),
+            ],
+        };
+
+        let full = format_thread_response(thread.clone(), None).unwrap();
+        assert_eq!(full["parent"]["id"], json!("m1"));
+        assert_eq!(full["replies"].as_array().unwrap().len(), 3);
+
+        let after_parent = format_thread_response(thread.clone(), Some("m1")).unwrap();
+        assert_eq!(after_parent["thread_id"], json!("m1"));
+        assert_eq!(after_parent["after_message_id"], json!("m1"));
+        let ids: Vec<&str> = after_parent["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["m2", "m3", "m4"]);
+
+        let after_m2 = format_thread_response(thread.clone(), Some("m2")).unwrap();
+        let ids: Vec<&str> = after_m2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["m3", "m4"]);
+
+        let after_last = format_thread_response(thread.clone(), Some("m4")).unwrap();
+        assert!(after_last["messages"].as_array().unwrap().is_empty());
+
+        let fallback = format_thread_response(thread, Some("unknown")).unwrap();
+        assert_eq!(fallback["parent"]["id"], json!("m1"));
+        assert_eq!(fallback["replies"].as_array().unwrap().len(), 3);
     }
 }
