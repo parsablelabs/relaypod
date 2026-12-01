@@ -562,7 +562,7 @@ impl Store {
         ensure_channel_writable(&channel)?;
 
         // Validate parent message if replying in a thread
-        let resolved_parent_id = if let Some(pid) = parent_id {
+        let (reply_target_id, resolved_parent_id) = if let Some(pid) = parent_id {
             let parent_row: Option<(String, Option<String>)> = tx
                 .query_row(
                     "SELECT channel_id, parent_id FROM messages WHERE id = ?1",
@@ -578,14 +578,15 @@ impl Store {
                 ));
             }
             // Flatten nested replies onto the thread root
-            Some(grandparent_id.unwrap_or(pid))
+            let root_id = grandparent_id.unwrap_or_else(|| pid.clone());
+            (Some(pid), Some(root_id))
         } else {
-            None
+            (None, None)
         };
 
         let msg_id = new_id();
         let created_at = now_ms();
-        let mut acked_unread_ids = Vec::new();
+        let mut acked_unread_id = None;
         if let Some(unread_id) = ack_unread_id {
             let root_id = resolved_parent_id.as_deref().ok_or_else(|| {
                 CoreError::InvalidInput("ack_unread_id requires a thread reply".into())
@@ -596,7 +597,7 @@ impl Store {
                      FROM unread_items u
                      JOIN messages m ON m.id = u.message_id
                      WHERE u.id = ?1 AND u.identity_id = ?2 AND m.channel_id = ?3
-                       AND COALESCE(m.parent_id, m.id) = ?4",
+                       AND (m.id = ?4 OR m.parent_id = ?4)",
                     params![unread_id, author.id, channel.id, root_id],
                     |row| row.get::<_, bool>(0),
                 )
@@ -611,38 +612,41 @@ impl Store {
                     "UPDATE unread_items SET acked_at = ?1 WHERE id = ?2",
                     params![created_at, unread_id],
                 )?;
-                acked_unread_ids.push(unread_id.to_owned());
+                acked_unread_id = Some(unread_id.to_owned());
             }
         } else if author.kind == IdentityKind::Human {
             if let Some(root_id) = resolved_parent_id.as_deref() {
-                let mut stmt = tx.prepare(
-                    "SELECT u.id
-                     FROM unread_items u
-                     JOIN messages m ON m.id = u.message_id
-                     WHERE u.identity_id = ?1
-                       AND m.channel_id = ?2
-                       AND (m.id = ?3 OR m.parent_id = ?3)
-                       AND u.acked_at IS NULL
-                     ORDER BY u.created_at ASC, u.id ASC",
-                )?;
-                let ids: Vec<String> = stmt
-                    .query_map(params![author.id, channel.id, root_id], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?;
-                drop(stmt);
-                if !ids.is_empty() {
-                    tx.execute(
-                        "UPDATE unread_items
-                         SET acked_at = ?1
-                         WHERE identity_id = ?2
-                           AND acked_at IS NULL
-                           AND message_id IN (
-                               SELECT id FROM messages
-                               WHERE channel_id = ?3
-                                 AND (id = ?4 OR parent_id = ?4)
-                           )",
-                        params![created_at, author.id, channel.id, root_id],
-                    )?;
-                    acked_unread_ids = ids;
+                let target_message_id = match reply_target_id.as_deref() {
+                    Some(pid) if pid != root_id => Some(pid.to_owned()),
+                    _ => tx
+                        .query_row(
+                            "SELECT id FROM messages
+                             WHERE channel_id = ?1 AND (id = ?2 OR parent_id = ?2)
+                             ORDER BY created_at DESC, rowid DESC
+                             LIMIT 1",
+                            params![channel.id, root_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?,
+                };
+                if let Some(target_msg_id) = target_message_id {
+                    acked_unread_id = tx
+                        .query_row(
+                            "UPDATE unread_items
+                             SET acked_at = ?1
+                             WHERE id = (
+                                 SELECT id FROM unread_items
+                                 WHERE identity_id = ?2
+                                   AND message_id = ?3
+                                   AND acked_at IS NULL
+                                 ORDER BY created_at DESC, rowid DESC
+                                 LIMIT 1
+                             )
+                             RETURNING id",
+                            params![created_at, author.id, target_msg_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
                 }
             }
         }
@@ -765,7 +769,7 @@ impl Store {
         Ok(PostMessageResult {
             message,
             created_unread,
-            acked_unread_ids,
+            acked_unread_id,
         })
     }
 
@@ -1575,7 +1579,7 @@ mod tests {
         assert!(store.list_unread(&agent.identity.id).unwrap().is_empty());
 
         // Human follow-up WITHOUT @mention should NOT enqueue the agent again,
-        // and auto-acknowledges the human's pending unread items in this thread.
+        // and auto-acknowledges the immediate message it is responding to.
         let human_followup = store
             .post_message(
                 "general",
@@ -1586,8 +1590,8 @@ mod tests {
             .unwrap();
         assert!(human_followup.created_unread.is_empty());
         assert_eq!(
-            human_followup.acked_unread_ids,
-            vec![reply.created_unread[0].id.clone()]
+            human_followup.acked_unread_id.as_deref(),
+            Some(reply.created_unread[0].id.as_str())
         );
         assert!(store.list_unread(&admin.identity.id).unwrap().is_empty());
         assert!(store.list_unread(&agent.identity.id).unwrap().is_empty());

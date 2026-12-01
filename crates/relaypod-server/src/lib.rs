@@ -886,10 +886,10 @@ async fn post_message(
     for unread in res.created_unread {
         state.emit(WsEvent::UnreadCreated(unread));
     }
-    for unread_id in res.acked_unread_ids {
+    if let Some(unread_id) = res.acked_unread_id {
         state.emit(WsEvent::UnreadAcked {
             unread_id,
-            identity_id: author.id.clone(),
+            identity_id: author.id,
         });
     }
 

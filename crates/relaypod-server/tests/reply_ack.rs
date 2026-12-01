@@ -266,7 +266,7 @@ async fn unack_message_endpoint_reopens_and_emits_unread_created() {
 }
 
 #[tokio::test]
-async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
+async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let human = store.bootstrap("admin").unwrap().unwrap();
     let other_human = store
@@ -302,27 +302,27 @@ async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
         .post_message(
             "general",
             &agent.identity,
-            "@admin @bot found the flaky test",
+            "@admin found the flaky test",
             Some(root.message.id.clone()),
         )
         .unwrap();
-    // Separate thread also mentioning @admin; must remain un-acked.
+    // Separate root-only thread also mentioning @admin.
     let other_thread = store
         .post_message("general", &agent.identity, "@admin separate topic", None)
         .unwrap();
 
-    let expected_acked: Vec<String> = [&root, &update1, &update2]
-        .into_iter()
-        .map(|res| {
-            res.created_unread
-                .iter()
-                .find(|u| u.identity_id == human.identity.id)
-                .expect("human unread")
-                .id
-                .clone()
-        })
-        .collect();
-    let other_thread_unread_id = other_thread.created_unread[0].id.clone();
+    let unread_for_human = |res: &relaypod_core::PostMessageResult| {
+        res.created_unread
+            .iter()
+            .find(|u| u.identity_id == human.identity.id)
+            .expect("human unread")
+            .id
+            .clone()
+    };
+    let root_unread_id = unread_for_human(&root);
+    let update1_unread_id = unread_for_human(&update1);
+    let update2_unread_id = unread_for_human(&update2);
+    let other_thread_unread_id = unread_for_human(&other_thread);
 
     let state = AppState::new(Arc::clone(&store));
     let mut events = state.events.subscribe();
@@ -342,8 +342,8 @@ async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
     assert_eq!(store.list_unread(&human.identity.id).unwrap().len(), 4);
     while events.try_recv().is_ok() {}
 
-    // Human replies to the thread (even referencing a child reply ID); all 3 unread items in that
-    // thread are auto-acknowledged and broadcast as UnreadAcked events.
+    // Human replies in the thread (passing the thread root ID, as the UI composer does):
+    // ONLY the immediate previous message (update2) is auto-acknowledged; earlier messages stay un-acked.
     let reply: Message = read_body(
         request(
             &app,
@@ -352,7 +352,7 @@ async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
             path,
             json!({
                 "body": "@bot thanks, go ahead and fix it",
-                "parent_id": update2.message.id,
+                "parent_id": root.message.id,
             }),
         )
         .await,
@@ -381,24 +381,31 @@ async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
         }
     }
     assert!(posted);
-    acked_events.sort();
-    let mut expected_acked = expected_acked;
-    expected_acked.sort();
-    assert_eq!(acked_events, expected_acked);
+    assert_eq!(acked_events, vec![update2_unread_id]);
 
-    // Only the other thread's unread remains for admin.
-    let remaining_admin: Vec<String> = store
-        .list_unread(&human.identity.id)
-        .unwrap()
-        .into_iter()
-        .map(|u| u.id)
-        .collect();
-    assert_eq!(remaining_admin, vec![other_thread_unread_id]);
+    let remaining_ids = || {
+        let mut ids: Vec<String> = store
+            .list_unread(&human.identity.id)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut expected_remaining = vec![
+        root_unread_id.clone(),
+        update1_unread_id.clone(),
+        other_thread_unread_id.clone(),
+    ];
+    expected_remaining.sort();
+    assert_eq!(remaining_ids(), expected_remaining);
 
     // Other human's unread item in the same thread was NOT touched.
     assert!(!store.list_unread(&other_human.identity.id).unwrap().is_empty());
 
-    // A second reply from the human in the same thread emits no extra UnreadAcked events.
+    // A second human follow-up in the same thread sees the human's own previous reply as the
+    // immediate message, so it does NOT retroactively ack older unread messages.
     let followup = request(
         &app,
         &human.token,
@@ -414,4 +421,48 @@ async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, WsEvent::UnreadAcked { .. }));
     }
+    assert_eq!(remaining_ids(), expected_remaining);
+
+    // Replying explicitly to a specific reply ID auto-acks that targeted message only.
+    let targeted = request(
+        &app,
+        &human.token,
+        "POST",
+        path,
+        json!({
+            "body": "Addressing the earlier log check",
+            "parent_id": update1.message.id,
+        }),
+    )
+    .await;
+    assert_eq!(targeted.status(), StatusCode::CREATED);
+    let mut targeted_acks = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let WsEvent::UnreadAcked { unread_id, .. } = event {
+            targeted_acks.push(unread_id);
+        }
+    }
+    assert_eq!(targeted_acks, vec![update1_unread_id]);
+
+    // Replying to a root-only thread auto-acks the root message's unread item.
+    let root_reply = request(
+        &app,
+        &human.token,
+        "POST",
+        path,
+        json!({
+            "body": "On it",
+            "parent_id": other_thread.message.id,
+        }),
+    )
+    .await;
+    assert_eq!(root_reply.status(), StatusCode::CREATED);
+    let mut root_acks = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let WsEvent::UnreadAcked { unread_id, .. } = event {
+            root_acks.push(unread_id);
+        }
+    }
+    assert_eq!(root_acks, vec![other_thread_unread_id]);
+    assert_eq!(remaining_ids(), vec![root_unread_id]);
 }
