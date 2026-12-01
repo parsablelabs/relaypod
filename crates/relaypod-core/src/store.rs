@@ -585,7 +585,7 @@ impl Store {
 
         let msg_id = new_id();
         let created_at = now_ms();
-        let mut acked_unread_id = None;
+        let mut acked_unread_ids = Vec::new();
         if let Some(unread_id) = ack_unread_id {
             let root_id = resolved_parent_id.as_deref().ok_or_else(|| {
                 CoreError::InvalidInput("ack_unread_id requires a thread reply".into())
@@ -611,7 +611,39 @@ impl Store {
                     "UPDATE unread_items SET acked_at = ?1 WHERE id = ?2",
                     params![created_at, unread_id],
                 )?;
-                acked_unread_id = Some(unread_id.to_owned());
+                acked_unread_ids.push(unread_id.to_owned());
+            }
+        } else if author.kind == IdentityKind::Human {
+            if let Some(root_id) = resolved_parent_id.as_deref() {
+                let mut stmt = tx.prepare(
+                    "SELECT u.id
+                     FROM unread_items u
+                     JOIN messages m ON m.id = u.message_id
+                     WHERE u.identity_id = ?1
+                       AND m.channel_id = ?2
+                       AND (m.id = ?3 OR m.parent_id = ?3)
+                       AND u.acked_at IS NULL
+                     ORDER BY u.created_at ASC, u.id ASC",
+                )?;
+                let ids: Vec<String> = stmt
+                    .query_map(params![author.id, channel.id, root_id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(stmt);
+                if !ids.is_empty() {
+                    tx.execute(
+                        "UPDATE unread_items
+                         SET acked_at = ?1
+                         WHERE identity_id = ?2
+                           AND acked_at IS NULL
+                           AND message_id IN (
+                               SELECT id FROM messages
+                               WHERE channel_id = ?3
+                                 AND (id = ?4 OR parent_id = ?4)
+                           )",
+                        params![created_at, author.id, channel.id, root_id],
+                    )?;
+                    acked_unread_ids = ids;
+                }
             }
         }
 
@@ -733,7 +765,7 @@ impl Store {
         Ok(PostMessageResult {
             message,
             created_unread,
-            acked_unread_id,
+            acked_unread_ids,
         })
     }
 
@@ -1542,7 +1574,8 @@ mod tests {
         store.ack_unread(&agent.identity.id, &unread[0].id).unwrap();
         assert!(store.list_unread(&agent.identity.id).unwrap().is_empty());
 
-        // Human follow-up WITHOUT @mention should NOT enqueue the agent again
+        // Human follow-up WITHOUT @mention should NOT enqueue the agent again,
+        // and auto-acknowledges the human's pending unread items in this thread.
         let human_followup = store
             .post_message(
                 "general",
@@ -1552,6 +1585,11 @@ mod tests {
             )
             .unwrap();
         assert!(human_followup.created_unread.is_empty());
+        assert_eq!(
+            human_followup.acked_unread_ids,
+            vec![reply.created_unread[0].id.clone()]
+        );
+        assert!(store.list_unread(&admin.identity.id).unwrap().is_empty());
         assert!(store.list_unread(&agent.identity.id).unwrap().is_empty());
 
         // Human follow-up WITH explicit @claude-local SHOULD enqueue the agent
@@ -1578,7 +1616,7 @@ mod tests {
         // Deleting parent message cascades to replies and unacked unread items
         let deleted = store.delete_message(&post.message.id).unwrap();
         assert_eq!(deleted.message_id, post.message.id);
-        assert_eq!(deleted.affected_unread.len(), 2);
+        assert_eq!(deleted.affected_unread.len(), 1);
         assert!(store
             .list_channel_messages("general", 20)
             .unwrap()
@@ -1789,5 +1827,43 @@ mod tests {
             store.unack_message(&human.identity.id, "missing-msg"),
             Err(CoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn human_reply_auto_ack_rolls_back_on_insert_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let human = store.bootstrap("admin").unwrap().unwrap();
+        let agent = store
+            .create_identity(CreateIdentityRequest {
+                handle: "bot".into(),
+                kind: IdentityKind::Agent,
+                owner_id: Some(human.identity.id.clone()),
+                agent_config: None,
+            })
+            .unwrap();
+        let root = store
+            .post_message("general", &agent.identity, "@admin status update", None)
+            .unwrap();
+        let unread_id = &root.created_unread[0].id;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_human_reply BEFORE INSERT ON messages WHEN NEW.parent_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'reply insert failed'); END;",
+            )
+            .unwrap();
+
+        let result = store.post_message(
+            "general",
+            &human.identity,
+            "Looks good",
+            Some(root.message.id.clone()),
+        );
+        assert!(matches!(result, Err(CoreError::Db(_))));
+        let unread = store.list_unread(&human.identity.id).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(&unread[0].id, unread_id);
     }
 }

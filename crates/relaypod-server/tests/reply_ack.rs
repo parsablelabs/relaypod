@@ -264,3 +264,154 @@ async fn unack_message_endpoint_reopens_and_emits_unread_created() {
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn human_thread_reply_auto_acknowledges_all_pending_unread_in_thread() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let human = store.bootstrap("admin").unwrap().unwrap();
+    let other_human = store
+        .create_identity(CreateIdentityRequest {
+            handle: "bob".into(),
+            kind: IdentityKind::Human,
+            owner_id: None,
+            agent_config: None,
+        })
+        .unwrap();
+    let agent = store
+        .create_identity(CreateIdentityRequest {
+            handle: "bot".into(),
+            kind: IdentityKind::Agent,
+            owner_id: Some(human.identity.id.clone()),
+            agent_config: None,
+        })
+        .unwrap();
+
+    // Agent starts a thread mentioning both humans, then posts two follow-ups in the same thread.
+    let root = store
+        .post_message("general", &agent.identity, "@admin @bob CI failed", None)
+        .unwrap();
+    let update1 = store
+        .post_message(
+            "general",
+            &agent.identity,
+            "@admin investigating logs",
+            Some(root.message.id.clone()),
+        )
+        .unwrap();
+    let update2 = store
+        .post_message(
+            "general",
+            &agent.identity,
+            "@admin @bot found the flaky test",
+            Some(root.message.id.clone()),
+        )
+        .unwrap();
+    // Separate thread also mentioning @admin; must remain un-acked.
+    let other_thread = store
+        .post_message("general", &agent.identity, "@admin separate topic", None)
+        .unwrap();
+
+    let expected_acked: Vec<String> = [&root, &update1, &update2]
+        .into_iter()
+        .map(|res| {
+            res.created_unread
+                .iter()
+                .find(|u| u.identity_id == human.identity.id)
+                .expect("human unread")
+                .id
+                .clone()
+        })
+        .collect();
+    let other_thread_unread_id = other_thread.created_unread[0].id.clone();
+
+    let state = AppState::new(Arc::clone(&store));
+    let mut events = state.events.subscribe();
+    let app = build_router(state);
+    let path = "/api/channels/general/messages";
+
+    // A top-level human post does not auto-ack anything.
+    let top_level = request(
+        &app,
+        &human.token,
+        "POST",
+        path,
+        json!({ "body": "Unrelated top-level post" }),
+    )
+    .await;
+    assert_eq!(top_level.status(), StatusCode::CREATED);
+    assert_eq!(store.list_unread(&human.identity.id).unwrap().len(), 4);
+    while events.try_recv().is_ok() {}
+
+    // Human replies to the thread (even referencing a child reply ID); all 3 unread items in that
+    // thread are auto-acknowledged and broadcast as UnreadAcked events.
+    let reply: Message = read_body(
+        request(
+            &app,
+            &human.token,
+            "POST",
+            path,
+            json!({
+                "body": "@bot thanks, go ahead and fix it",
+                "parent_id": update2.message.id,
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(reply.parent_id.as_deref(), Some(root.message.id.as_str()));
+
+    let mut posted = false;
+    let mut acked_events = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WsEvent::MessageCreated(message) => {
+                assert_eq!(message.id, reply.id);
+                posted = true;
+            }
+            WsEvent::UnreadAcked {
+                unread_id,
+                identity_id,
+            } => {
+                assert!(posted);
+                assert_eq!(identity_id, human.identity.id);
+                acked_events.push(unread_id);
+            }
+            _ => {}
+        }
+    }
+    assert!(posted);
+    acked_events.sort();
+    let mut expected_acked = expected_acked;
+    expected_acked.sort();
+    assert_eq!(acked_events, expected_acked);
+
+    // Only the other thread's unread remains for admin.
+    let remaining_admin: Vec<String> = store
+        .list_unread(&human.identity.id)
+        .unwrap()
+        .into_iter()
+        .map(|u| u.id)
+        .collect();
+    assert_eq!(remaining_admin, vec![other_thread_unread_id]);
+
+    // Other human's unread item in the same thread was NOT touched.
+    assert!(!store.list_unread(&other_human.identity.id).unwrap().is_empty());
+
+    // A second reply from the human in the same thread emits no extra UnreadAcked events.
+    let followup = request(
+        &app,
+        &human.token,
+        "POST",
+        path,
+        json!({
+            "body": "One more note",
+            "parent_id": root.message.id,
+        }),
+    )
+    .await;
+    assert_eq!(followup.status(), StatusCode::CREATED);
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, WsEvent::UnreadAcked { .. }));
+    }
+}

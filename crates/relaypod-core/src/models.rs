@@ -264,8 +264,8 @@ pub struct ServerInstructions {
 pub struct PostMessageResult {
     pub message: Message,
     pub created_unread: Vec<UnreadItem>,
-    /// Unread item newly acknowledged by this post.
-    pub acked_unread_id: Option<String>,
+    /// Unread items newly acknowledged by this post.
+    pub acked_unread_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
