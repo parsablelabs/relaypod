@@ -7,7 +7,7 @@ pub mod supervisor;
 use crate::{run_live_ws_loop_with_outgoing, RelayPodClient, DEFAULT_PING_INTERVAL};
 use anyhow::{anyhow, Context, Result};
 use relaypod_core::{
-    ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent, DEFAULT_AGENT_CWD,
+    ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent,
 };
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::future::Future;
@@ -24,8 +24,8 @@ pub use self::config::{
     append_watcher_token_to_config, ensure_default_config, ensure_default_server_config,
     remove_watcher_token_from_config, update_client_token_in_config,
     update_watcher_token_in_config, upsert_client_connection_in_config,
-    upsert_watcher_token_in_config, AgentType, RunnerKind, ServerConfig, DEFAULT_SERVER_HOST,
-    DEFAULT_SERVER_PORT, DEFAULT_SERVER_URL,
+    upsert_watcher_token_in_config, AgentType, RunnerKind, ServerConfig, DEFAULT_DATA_DIR,
+    DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_SERVER_URL,
 };
 use self::config::{
     load_config_file, load_server_config_file, DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS,
@@ -170,7 +170,8 @@ impl StoredSession {
 }
 
 /// Persistent mapping of `(identity_id, relaypod_thread_id) -> adapter_session_id`
-/// (and optional `last_message_id` watermark) stored at `~/.local/share/relaypod/sessions.json`,
+/// (and optional `last_message_id` watermark) stored at `<data_dir>/sessions.json`
+/// (defaulting to `~/.local/share/relaypod/sessions.json`),
 /// plus in-memory LRU counters for session eviction.
 #[derive(Clone)]
 pub struct SessionStore {
@@ -181,14 +182,6 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    fn default_path() -> PathBuf {
-        if let Ok(dir) = default_data_dir() {
-            dir.join("sessions.json")
-        } else {
-            std::env::temp_dir().join("relaypod-sessions.json")
-        }
-    }
-
     pub fn load_from(path: PathBuf) -> Self {
         let map = std::fs::read_to_string(&path)
             .ok()
@@ -202,8 +195,8 @@ impl SessionStore {
         }
     }
 
-    pub(crate) fn load_default() -> Self {
-        Self::load_from(Self::default_path())
+    pub(crate) fn load_in(data_dir: &std::path::Path) -> Self {
+        Self::load_from(data_dir.join("sessions.json"))
     }
 
     fn next_tick(&self) -> u64 {
@@ -364,22 +357,32 @@ fn build_adapter(runner: RunnerKind) -> Arc<dyn WatcherAdapter> {
 }
 
 pub async fn run_watch(opts: WatchOptions) -> Result<()> {
-    let targets = resolve_targets(&opts)?;
-    if targets.is_empty() {
+    let plan = resolve_watch_plan(&opts)?;
+    if plan.targets.is_empty() {
         return Err(anyhow!("no handles configured to watch"));
     }
 
-    info!("Starting RelayPod watcher for {} target(s)", targets.len());
+    info!(
+        "Starting RelayPod watcher for {} target(s)",
+        plan.targets.len()
+    );
 
     let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
-    let sessions = SessionStore::load_default();
-    let mut join_handles = Vec::with_capacity(targets.len());
-    for target in targets {
+    let sessions = SessionStore::load_in(&plan.data_dir);
+    let mut join_handles = Vec::with_capacity(plan.targets.len());
+    for target in plan.targets {
         let sessions_clone = sessions.clone();
         let rx_clone = shutdown_rx.clone();
+        let default_workspace = plan.default_workspace.clone();
         join_handles.push(tokio::spawn(async move {
-            if let Err(err) =
-                watch_single_target(target.clone(), sessions_clone, None, rx_clone).await
+            if let Err(err) = watch_single_target(
+                target.clone(),
+                sessions_clone,
+                default_workspace,
+                None,
+                rx_clone,
+            )
+            .await
             {
                 error!(target = %target.label, error = %err, "watcher exited with error");
             }
@@ -439,7 +442,13 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     file.sync_all()
 }
 
-pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>> {
+pub(crate) struct ResolvedWatchPlan {
+    pub targets: Vec<ResolvedTarget>,
+    pub data_dir: PathBuf,
+    pub default_workspace: PathBuf,
+}
+
+pub(crate) fn resolve_watch_plan(opts: &WatchOptions) -> Result<ResolvedWatchPlan> {
     let discovered_config = resolve_config_path(opts.config_path.as_deref())?;
 
     // Direct CLI mode: `--exec` provided and no `--handle` selected from config
@@ -449,27 +458,38 @@ pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>
                 .default_token
                 .clone()
                 .ok_or_else(|| anyhow!("RELAYPOD_TOKEN (or --token) is required with --exec"))?;
-            return Ok(vec![ResolvedTarget {
-                label: "cli".to_string(),
-                runner: RunnerKind::Exec,
-                agent_type: None,
-                url: opts.default_url.clone(),
-                token,
-                exec: exec_cmd.clone(),
-                args: None,
-                prompt: None,
-                instructions_file: None,
-                cwd: Some(expand_tilde(
-                    opts.cwd_override.as_deref().unwrap_or(DEFAULT_AGENT_CWD),
-                )),
-                global_max_sessions: None,
-                max_sessions: None,
-                max_consecutive_agent_turns: Some(DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS),
-                auto_ack: opts.auto_ack_override.unwrap_or(false),
-                drain_on_start: !opts.no_drain,
-                cooldown_secs: 0,
-                env: BTreeMap::new(),
-            }]);
+            let data_dir = default_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("relaypod"));
+            let default_workspace = data_dir.join("workspace");
+            let default_cwd = default_workspace.to_string_lossy().into_owned();
+            return Ok(ResolvedWatchPlan {
+                targets: vec![ResolvedTarget {
+                    label: "cli".to_string(),
+                    runner: RunnerKind::Exec,
+                    agent_type: None,
+                    url: opts.default_url.clone(),
+                    token,
+                    exec: exec_cmd.clone(),
+                    args: None,
+                    prompt: None,
+                    instructions_file: None,
+                    cwd: Some(
+                        opts.cwd_override
+                            .as_deref()
+                            .map(expand_tilde)
+                            .unwrap_or(default_cwd),
+                    ),
+                    global_max_sessions: None,
+                    max_sessions: None,
+                    max_consecutive_agent_turns: Some(DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS),
+                    auto_ack: opts.auto_ack_override.unwrap_or(false),
+                    drain_on_start: !opts.no_drain,
+                    cooldown_secs: 0,
+                    env: BTreeMap::new(),
+                }],
+                data_dir,
+                default_workspace,
+            });
         }
     }
 
@@ -484,6 +504,10 @@ pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>
 
     info!("Loading watch config from {}", cfg_path.display());
     let full_cfg = load_config_file(&cfg_path)?;
+    let data_dir = full_cfg.resolved_data_dir();
+    let default_workspace = full_cfg.default_workspace_dir();
+    let default_cwd = default_workspace.to_string_lossy().into_owned();
+    let default_instructions = full_cfg.resolved_instructions_file();
     let root_url = full_cfg.url;
     let cfg = full_cfg.watcher;
 
@@ -524,10 +548,13 @@ pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>
             exec,
             args: None,
             prompt: None,
-            instructions_file: None,
-            cwd: Some(expand_tilde(
-                opts.cwd_override.as_deref().unwrap_or(DEFAULT_AGENT_CWD),
-            )),
+            instructions_file: default_instructions.clone(),
+            cwd: Some(
+                opts.cwd_override
+                    .as_deref()
+                    .map(expand_tilde)
+                    .unwrap_or_else(|| default_cwd.clone()),
+            ),
             global_max_sessions: cfg.global_max_sessions,
             max_sessions: None,
             max_consecutive_agent_turns: cfg.max_consecutive_agent_turns,
@@ -538,7 +565,11 @@ pub(crate) fn resolve_targets(opts: &WatchOptions) -> Result<Vec<ResolvedTarget>
         });
     }
 
-    Ok(targets)
+    Ok(ResolvedWatchPlan {
+        targets,
+        data_dir,
+        default_workspace,
+    })
 }
 
 fn apply_server_agent_config(
@@ -688,6 +719,7 @@ where
 pub(crate) async fn watch_single_target(
     target: ResolvedTarget,
     sessions: SessionStore,
+    default_workspace: PathBuf,
     reporter: Option<WatcherReporter>,
     mut shutdown_rx: tokio_watch::Receiver<bool>,
 ) -> Result<()> {
@@ -703,8 +735,7 @@ pub(crate) async fn watch_single_target(
     let base_target = target;
     let effective_target = apply_server_agent_config(&base_target, me.agent_config.as_ref());
     if let Some(ref cwd) = effective_target.cwd {
-        let default_expanded = expand_tilde(DEFAULT_AGENT_CWD);
-        if cwd == &default_expanded {
+        if std::path::Path::new(cwd) == default_workspace.as_path() {
             if let Err(err) = std::fs::create_dir_all(cwd) {
                 warn!(cwd = %cwd, error = %err, "Failed to create default agent workspace directory");
             }
@@ -2233,5 +2264,104 @@ mod tests {
         assert!(fallback_prompt.contains("Channel: #backend\n\nNew RelayPod message in #backend"));
         assert!(!fallback_prompt.contains("Channel description:"));
         assert!(fallback_prompt.contains("@codex please review the auth flow"));
+    }
+
+    #[test]
+    fn resolve_watch_plan_uses_config_data_dir_and_allows_agent_cwd_override() {
+        let base = std::env::temp_dir().join(format!(
+            "relaypod-watch-data-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let custom_data = base.join("custom-share");
+        std::fs::create_dir_all(&custom_data).unwrap();
+        let default_instr = custom_data.join("agent-instructions.md");
+        std::fs::write(&default_instr, "# Local Agent Instructions\n").unwrap();
+        let cfg_path = base.join("config.yaml");
+
+        // Without explicit `instructions_file` in config.yaml, nothing is implicitly discovered
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "url: http://127.0.0.1:8787\ndata_dir: {}\nwatcher:\n  agent_tokens:\n    bot: rp_tok\n",
+                custom_data.display()
+            ),
+        )
+        .unwrap();
+        let opts_no_instr = WatchOptions {
+            default_url: "http://127.0.0.1:8787".to_string(),
+            default_token: None,
+            config_path: Some(cfg_path.clone()),
+            handle_filter: None,
+            exec_override: None,
+            cwd_override: None,
+            auto_ack_override: None,
+            no_drain: false,
+        };
+        let plan_no_instr = resolve_watch_plan(&opts_no_instr).unwrap();
+        assert_eq!(plan_no_instr.targets[0].instructions_file, None);
+
+        // With explicit `instructions_file` in config.yaml, agents inherit it unless overridden
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "url: http://127.0.0.1:8787\ndata_dir: {}\ninstructions_file: {}\nwatcher:\n  agent_tokens:\n    bot: rp_tok\n",
+                custom_data.display(),
+                default_instr.display()
+            ),
+        )
+        .unwrap();
+
+        let opts = WatchOptions {
+            default_url: "http://127.0.0.1:8787".to_string(),
+            default_token: None,
+            config_path: Some(cfg_path),
+            handle_filter: None,
+            exec_override: None,
+            cwd_override: None,
+            auto_ack_override: None,
+            no_drain: false,
+        };
+        let plan = resolve_watch_plan(&opts).unwrap();
+        assert_eq!(plan.data_dir, custom_data);
+        assert_eq!(plan.default_workspace, custom_data.join("workspace"));
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(
+            plan.targets[0].cwd.as_deref(),
+            Some(custom_data.join("workspace").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            plan.targets[0].instructions_file.as_deref(),
+            Some(default_instr.as_path())
+        );
+
+        // Agent without explicit cwd/instructions_file inherits from config.yaml data_dir
+        let inherited = apply_server_agent_config(&plan.targets[0], Some(&AgentConfig::default()));
+        assert_eq!(
+            inherited.cwd.as_deref(),
+            Some(custom_data.join("workspace").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            inherited.instructions_file.as_deref(),
+            Some(default_instr.as_path())
+        );
+
+        // Agent with explicit cwd/instructions_file overrides the config.yaml defaults
+        let overridden = apply_server_agent_config(
+            &plan.targets[0],
+            Some(&AgentConfig {
+                cwd: Some("/tmp/override-repo".to_string()),
+                instructions_file: Some("/tmp/custom-agent.md".to_string()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(overridden.cwd.as_deref(), Some("/tmp/override-repo"));
+        assert_eq!(
+            overridden.instructions_file.as_deref(),
+            Some(std::path::Path::new("/tmp/custom-agent.md"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

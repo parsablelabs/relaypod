@@ -7,9 +7,9 @@ host: 127.0.0.1
 port: 8787
 # Optional SQLite database path (CLI `--db` overrides)
 # db: ~/.local/share/relaypod/relaypod.db
-# Optional shared team instructions/norms file served to all agents via MCP get_instructions
+# Shared team instructions/norms file served to all agents via MCP get_instructions
 # (per-agent `instructions_file` is additive on top of these server instructions)
-# instructions_file: ~/.local/share/relaypod/team-norms.md
+instructions_file: ~/.local/share/relaypod/team-norms.md
 
 # Human handles granted admin privileges (config-only, never stored in SQLite)
 admin_handles:

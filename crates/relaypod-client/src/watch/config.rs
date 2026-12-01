@@ -61,6 +61,15 @@ pub const DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS: usize = 6;
 pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
 pub const DEFAULT_SERVER_PORT: u16 = 8787;
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8787";
+pub const DEFAULT_DATA_DIR: &str = "~/.local/share/relaypod";
+pub const DEFAULT_TEAM_NORMS_FILENAME: &str = "team-norms.md";
+pub const DEFAULT_AGENT_INSTRUCTIONS_FILENAME: &str = "agent-instructions.md";
+
+/// Starter server-side team norms seeded to `~/.local/share/relaypod/team-norms.md`.
+pub const DEFAULT_TEAM_NORMS_MD: &str = include_str!("../../../../config/team-norms.md");
+/// Starter client-side agent instructions seeded to `<data_dir>/agent-instructions.md`.
+pub const DEFAULT_AGENT_INSTRUCTIONS_MD: &str =
+    include_str!("../../../../config/agent-instructions.example.md");
 
 /// Client configuration stored at `~/.config/relaypod/config.yaml`.
 /// Shared by the desktop UI (`relaypod-ui`), CLI (`relaypod`), and watcher (`relaypod watch`).
@@ -70,8 +79,35 @@ pub struct RelayPodConfig {
     pub url: Option<String>,
     /// Optional human bearer token (for UI auto-login and CLI commands; `RELAYPOD_TOKEN` overrides).
     pub token: Option<String>,
+    /// Required base data directory for local RelayPod state (`sessions.json`), default agent
+    /// workspace (`<data_dir>/workspace`), and starter instructions files.
+    pub data_dir: String,
+    /// Optional default local agent instructions file inherited by watched agents unless
+    /// overridden by per-agent `instructions_file` in agent settings.
+    pub instructions_file: Option<String>,
     /// Local agent watcher settings and agent tokens.
     pub watcher: WatchConfig,
+}
+
+impl RelayPodConfig {
+    /// Resolves the configured `data_dir` (expanding `~`).
+    pub fn resolved_data_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(super::expand_tilde(self.data_dir.trim()))
+    }
+
+    /// Resolves the default agent workspace directory (`<data_dir>/workspace`).
+    pub fn default_workspace_dir(&self) -> std::path::PathBuf {
+        self.resolved_data_dir().join("workspace")
+    }
+
+    /// Resolves the explicitly configured `instructions_file` (expanding `~`), if any.
+    pub fn resolved_instructions_file(&self) -> Option<std::path::PathBuf> {
+        self.instructions_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| std::path::PathBuf::from(super::expand_tilde(p)))
+    }
 }
 
 /// Server configuration stored at `~/.config/relaypod/server.yaml` (used only by `relaypod serve`).
@@ -261,11 +297,12 @@ pub fn parse_server_config_yaml(input: &str) -> Result<ServerConfig> {
 }
 
 /// Lightweight, dependency-free YAML parser for `~/.config/relaypod/config.yaml` (client / UI / watcher).
-/// Supports top-level `url`, `token`, and `watcher:` (`global_max_sessions`,
-/// `max_consecutive_agent_turns`, `agent_tokens:` flat `name: token` map), single/double quoted
-/// strings, `#` comments, and `${ENV_VAR}` expansion.
+/// Supports top-level `url`, `token`, `data_dir`, `instructions_file`, and `watcher:`
+/// (`global_max_sessions`, `max_consecutive_agent_turns`, `agent_tokens:` flat `name: token` map),
+/// single/double quoted strings, `#` comments, and `${ENV_VAR}` expansion.
 pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
     let mut cfg = RelayPodConfig::default();
+    let mut data_dir: Option<String> = None;
 
     #[derive(Debug, PartialEq, Eq)]
     enum Section {
@@ -328,6 +365,19 @@ pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
                         cfg.token = Some(resolved);
                     }
                 }
+                "data_dir" => {
+                    let resolved = expand_env_vars(&unquote_yaml(val));
+                    if resolved.is_empty() {
+                        return Err(anyhow!("line {line_no}: `data_dir` cannot be empty"));
+                    }
+                    data_dir = Some(resolved);
+                }
+                "instructions_file" => {
+                    let resolved = expand_env_vars(&unquote_yaml(val));
+                    if !resolved.is_empty() {
+                        cfg.instructions_file = Some(resolved);
+                    }
+                }
                 "watcher" => {
                     if !val.is_empty() {
                         return Err(anyhow!(
@@ -338,7 +388,7 @@ pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
                 }
                 other => {
                     return Err(anyhow!(
-                        "line {line_no}: unknown top-level key `{other}` in config.yaml (expected `url`, `token`, or `watcher`; server settings belong in server.yaml)"
+                        "line {line_no}: unknown top-level key `{other}` in config.yaml (expected `url`, `token`, `data_dir`, `instructions_file`, or `watcher`; server settings belong in server.yaml)"
                     ));
                 }
             },
@@ -405,6 +455,10 @@ pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
             }
         }
     }
+
+    cfg.data_dir = data_dir.ok_or_else(|| {
+        anyhow!("missing required top-level key `data_dir` in config.yaml")
+    })?;
 
     Ok(cfg)
 }
@@ -571,8 +625,9 @@ pub fn insert_watcher_token_yaml(
         existing.lines().map(ToString::to_string).collect()
     };
 
-    // Locate top-level `watcher:` section and check whether top-level `url:` is already set.
+    // Locate top-level `watcher:` section and check whether top-level `url:` / `data_dir:` are set.
     let mut has_root_url = false;
+    let mut has_root_data_dir = false;
     let mut watcher_start: Option<usize> = None;
     let mut watcher_end: usize = lines.len();
     for (idx, raw) in lines.iter().enumerate() {
@@ -583,14 +638,17 @@ pub fn insert_watcher_token_yaml(
         let (_, cols) = leading_whitespace(stripped);
         if cols == 0 {
             if let Some((key, _)) = split_key_value(stripped.trim()) {
-                if unquote_yaml(key) == "url" {
+                let k = unquote_yaml(key);
+                if k == "url" {
                     has_root_url = true;
+                } else if k == "data_dir" {
+                    has_root_data_dir = true;
                 }
                 if watcher_start.is_some() {
                     watcher_end = idx;
                     break;
                 }
-                if key == "watcher" {
+                if k == "watcher" {
                     watcher_start = Some(idx);
                 }
             }
@@ -604,6 +662,9 @@ pub fn insert_watcher_token_yaml(
                     lines.push(String::new());
                 }
                 lines.push(format!("url: {}", yaml_scalar(url)));
+            }
+            if !has_root_data_dir {
+                lines.push(format!("data_dir: {DEFAULT_DATA_DIR}"));
             }
             if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
                 lines.push(String::new());
@@ -997,6 +1058,7 @@ pub fn upsert_client_connection_yaml(
 
     let mut url_idx: Option<usize> = None;
     let mut token_idx: Option<usize> = None;
+    let mut data_dir_idx: Option<usize> = None;
     let mut watcher_idx: Option<usize> = None;
 
     for (idx, raw) in lines.iter().enumerate() {
@@ -1011,6 +1073,7 @@ pub fn upsert_client_connection_yaml(
                 match unquote_yaml(key).as_str() {
                     "url" => url_idx = Some(idx),
                     "token" => token_idx = Some(idx),
+                    "data_dir" => data_dir_idx = Some(idx),
                     "watcher" if watcher_idx.is_none() => watcher_idx = Some(idx),
                     _ => {}
                 }
@@ -1030,6 +1093,11 @@ pub fn upsert_client_connection_yaml(
                 *t_idx += 1;
             }
         }
+        if let Some(ref mut d_idx) = data_dir_idx {
+            if *d_idx >= insert_at {
+                *d_idx += 1;
+            }
+        }
         if let Some(ref mut w_idx) = watcher_idx {
             if *w_idx >= insert_at {
                 *w_idx += 1;
@@ -1047,7 +1115,27 @@ pub fn upsert_client_connection_yaml(
                 .or(watcher_idx)
                 .unwrap_or(lines.len());
             lines.insert(insert_at, token_line);
+            token_idx = Some(insert_at);
+            if let Some(ref mut d_idx) = data_dir_idx {
+                if *d_idx >= insert_at {
+                    *d_idx += 1;
+                }
+            }
+            if let Some(ref mut w_idx) = watcher_idx {
+                if *w_idx >= insert_at {
+                    *w_idx += 1;
+                }
+            }
         }
+    }
+
+    if data_dir_idx.is_none() {
+        let insert_at = token_idx
+            .or(url_idx)
+            .map(|i| i + 1)
+            .or(watcher_idx)
+            .unwrap_or(lines.len());
+        lines.insert(insert_at, format!("data_dir: {DEFAULT_DATA_DIR}"));
     }
 
     let mut out = lines.join("\n");
@@ -1108,6 +1196,15 @@ pub fn update_client_token_in_config(path: &Path, new_token: &str) -> Result<boo
 
 /// Renders the starter client `~/.config/relaypod/config.yaml` for first-time initialization.
 pub fn render_starter_config_yaml() -> String {
+    render_starter_config_yaml_with_data_dir(DEFAULT_DATA_DIR)
+}
+
+fn render_starter_config_yaml_with_data_dir(data_dir: &str) -> String {
+    let default_instructions = format!(
+        "{}/{}",
+        data_dir.trim_end_matches('/'),
+        DEFAULT_AGENT_INSTRUCTIONS_FILENAME
+    );
     format!(
         "# RelayPod client configuration\n\
          # Used by: RelayPod desktop UI, `relaypod` CLI, and `relaypod watch`\n\
@@ -1115,6 +1212,11 @@ pub fn render_starter_config_yaml() -> String {
          url: {DEFAULT_SERVER_URL}\n\
          # Human bearer token (env RELAYPOD_TOKEN takes precedence)\n\
          # token: rp_...\n\
+         # Local data directory (stores sessions.json and default agent workspace at <data_dir>/workspace)\n\
+         # Agents without an explicit Working directory (cwd) inherit <data_dir>/workspace.\n\
+         data_dir: {}\n\
+         # Default local agent instructions file (comment out to disable; per-agent Instructions file overrides)\n\
+         instructions_file: {}\n\
          \n\
          watcher:\n\
          \x20\x20global_max_sessions: 10\n\
@@ -1124,7 +1226,9 @@ pub fn render_starter_config_yaml() -> String {
          \x20\x20# All other agent settings (runner, harness, args, cwd, cooldown_secs, etc.)\n\
          \x20\x20# are stored in the server DB and editable live in the RelayPod UI.\n\
          \x20\x20# agent_tokens:\n\
-         \x20\x20#   mbp-codex: ${{RELAYPOD_CODEX_TOKEN}}\n"
+         \x20\x20#   mbp-codex: ${{RELAYPOD_CODEX_TOKEN}}\n",
+        yaml_scalar(data_dir),
+        yaml_scalar(&default_instructions)
     )
 }
 
@@ -1142,9 +1246,10 @@ pub fn render_starter_server_config_yaml(admin_handle: &str) -> String {
          \n\
          host: {DEFAULT_SERVER_HOST}\n\
          port: {DEFAULT_SERVER_PORT}\n\
-         # db: ~/.local/share/relaypod/relaypod.db\n\
-         # Optional shared team instructions/norms file served to all agents via MCP get_instructions\n\
-         # instructions_file: ~/.local/share/relaypod/team-norms.md\n\
+         # db: {DEFAULT_DATA_DIR}/relaypod.db\n\
+         # Shared team instructions/norms file served to all agents via MCP get_instructions\n\
+         # (per-agent `instructions_file` is additive on top of these server instructions)\n\
+         instructions_file: {DEFAULT_DATA_DIR}/{DEFAULT_TEAM_NORMS_FILENAME}\n\
          \n\
          # Human handles granted admin privileges (config-only, never stored in SQLite)\n\
          admin_handles:\n\
@@ -1153,8 +1258,25 @@ pub fn render_starter_server_config_yaml(admin_handle: &str) -> String {
     )
 }
 
-/// Ensures `config_dir` (0700), `data_dir/workspace`, and a starter client
-/// `config_dir/config.yaml` (0600) exist. Existing `config.yaml` files are never overwritten.
+fn seed_file_if_missing(path: &Path, contents: &str) -> Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for {}",
+                path.display()
+            )
+        })?;
+    }
+    std::fs::write(path, contents)
+        .with_context(|| format!("failed to seed default file {}", path.display()))?;
+    Ok(true)
+}
+
+/// Ensures `config_dir` (0700), `<data_dir>/workspace`, `<data_dir>/agent-instructions.md`, and a
+/// starter client `config_dir/config.yaml` (0600) exist. Existing files are never overwritten.
 /// Returns `(config_path, created_config)`.
 pub fn ensure_relaypod_home_in(
     config_dir: &Path,
@@ -1172,7 +1294,17 @@ pub fn ensure_relaypod_home_in(
         let _ = std::fs::set_permissions(config_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let workspace_dir = data_dir.join("workspace");
+    let config_path = config_dir.join("config.yaml");
+    let effective_data_dir = if config_path.exists() {
+        load_config_file(&config_path)
+            .ok()
+            .map(|cfg| cfg.resolved_data_dir())
+            .unwrap_or_else(|| data_dir.to_path_buf())
+    } else {
+        data_dir.to_path_buf()
+    };
+
+    let workspace_dir = effective_data_dir.join("workspace");
     std::fs::create_dir_all(&workspace_dir).with_context(|| {
         format!(
             "failed to create RelayPod workspace dir {}",
@@ -1180,18 +1312,27 @@ pub fn ensure_relaypod_home_in(
         )
     })?;
 
-    let config_path = config_dir.join("config.yaml");
+    seed_file_if_missing(
+        &effective_data_dir.join(DEFAULT_AGENT_INSTRUCTIONS_FILENAME),
+        DEFAULT_AGENT_INSTRUCTIONS_MD,
+    )?;
+
     if config_path.exists() {
         return Ok((config_path, false));
     }
 
-    let starter = render_starter_config_yaml();
+    let data_dir_str = if super::default_data_dir().ok().as_deref() == Some(data_dir) {
+        DEFAULT_DATA_DIR.to_string()
+    } else {
+        data_dir.to_string_lossy().into_owned()
+    };
+    let starter = render_starter_config_yaml_with_data_dir(&data_dir_str);
     write_config_atomic(&config_path, &starter)?;
     Ok((config_path, true))
 }
 
-/// Ensures `~/.config/relaypod/`, `~/.local/share/relaypod/workspace/`, and a starter client
-/// `~/.config/relaypod/config.yaml` exist on disk without overwriting an existing config.
+/// Ensures `~/.config/relaypod/`, `<data_dir>/workspace/`, `<data_dir>/agent-instructions.md`, and
+/// a starter client `~/.config/relaypod/config.yaml` exist on disk without overwriting existing files.
 pub fn ensure_default_config() -> Result<(std::path::PathBuf, bool)> {
     let config_dir = super::default_config_dir()?;
     let data_dir = super::default_data_dir()?;
@@ -1232,13 +1373,28 @@ pub fn ensure_server_config_in(
     Ok((server_path, true))
 }
 
-/// Ensures `~/.config/relaypod/` and a starter `~/.config/relaypod/server.yaml` exist on disk without overwriting
-/// an existing `server.yaml`.
+/// Ensures `config_dir/server.yaml` and `data_dir/team-norms.md` exist without overwriting
+/// existing files. Returns `(server_config_path, created_config)`.
+pub fn ensure_server_home_in(
+    config_dir: &Path,
+    data_dir: &Path,
+    admin_handle: Option<&str>,
+) -> Result<(std::path::PathBuf, bool)> {
+    seed_file_if_missing(
+        &data_dir.join(DEFAULT_TEAM_NORMS_FILENAME),
+        DEFAULT_TEAM_NORMS_MD,
+    )?;
+    ensure_server_config_in(config_dir, admin_handle)
+}
+
+/// Ensures `~/.config/relaypod/server.yaml` and `~/.local/share/relaypod/team-norms.md` exist on
+/// disk without overwriting existing files.
 pub fn ensure_default_server_config(
     admin_handle: Option<&str>,
 ) -> Result<(std::path::PathBuf, bool)> {
-    let base_dir = super::default_config_dir()?;
-    ensure_server_config_in(&base_dir, admin_handle)
+    let config_dir = super::default_config_dir()?;
+    let data_dir = super::default_data_dir()?;
+    ensure_server_home_in(&config_dir, &data_dir, admin_handle)
 }
 
 #[cfg(test)]
@@ -1250,6 +1406,7 @@ mod tests {
         let yaml = r#"
 url: http://127.0.0.1:8787
 token: rp_human_secret
+data_dir: ~/.local/share/relaypod
 
 watcher:
   global_max_sessions: 4
@@ -1260,6 +1417,7 @@ watcher:
         let cfg = parse_yaml_config(yaml).unwrap();
         assert_eq!(cfg.url.as_deref(), Some("http://127.0.0.1:8787"));
         assert_eq!(cfg.token.as_deref(), Some("rp_human_secret"));
+        assert_eq!(cfg.data_dir, "~/.local/share/relaypod");
         assert_eq!(cfg.watcher.global_max_sessions, Some(4));
         assert_eq!(
             cfg.watcher.max_consecutive_agent_turns,
@@ -1323,6 +1481,7 @@ admin_handles:
         std::env::set_var("RELAYPOD_TEST_TOKEN_VAR", "rp_from_env");
         let yaml = r#"
 url: http://127.0.0.1:8787
+data_dir: ~/.local/share/relaypod
 watcher:
   agent_tokens:
     bot: ${RELAYPOD_TEST_TOKEN_VAR}
@@ -1337,13 +1496,13 @@ watcher:
     #[test]
     fn parses_max_consecutive_agent_turns() {
         let custom = parse_yaml_config(
-            "watcher:\n  max_consecutive_agent_turns: 10\n  agent_tokens:\n    bot: rp_1\n",
+            "data_dir: ~/.local/share/relaypod\nwatcher:\n  max_consecutive_agent_turns: 10\n  agent_tokens:\n    bot: rp_1\n",
         )
         .unwrap();
         assert_eq!(custom.watcher.max_consecutive_agent_turns, Some(10));
 
         let disabled = parse_yaml_config(
-            "watcher:\n  max_consecutive_agent_turns: 0\n  agent_tokens:\n    bot: rp_1\n",
+            "data_dir: ~/.local/share/relaypod\nwatcher:\n  max_consecutive_agent_turns: 0\n  agent_tokens:\n    bot: rp_1\n",
         )
         .unwrap();
         assert_eq!(disabled.watcher.max_consecutive_agent_turns, None);
@@ -1351,7 +1510,7 @@ watcher:
 
     #[test]
     fn parses_tab_indented_config() {
-        let yaml = "url: http://127.0.0.1:8787\n\nwatcher:\n\tagent_tokens:\n\t  bot: rp_123\n";
+        let yaml = "url: http://127.0.0.1:8787\ndata_dir: ~/.local/share/relaypod\n\nwatcher:\n\tagent_tokens:\n\t  bot: rp_123\n";
         let cfg = parse_yaml_config(yaml).expect("tab-indented config should parse");
         assert_eq!(cfg.url.as_deref(), Some("http://127.0.0.1:8787"));
         assert_eq!(
@@ -1414,7 +1573,7 @@ watcher:
         );
 
         // 4. Tab-indented config
-        let tabbed = "url: http://127.0.0.1:8787\n\nwatcher:\n\tagent_tokens:\n\t  bot: rp_123\n";
+        let tabbed = "url: http://127.0.0.1:8787\ndata_dir: ~/.local/share/relaypod\n\nwatcher:\n\tagent_tokens:\n\t  bot: rp_123\n";
         let from_tabbed = insert_watcher_token_yaml(
             tabbed,
             "http://127.0.0.1:8787",
@@ -1462,6 +1621,7 @@ watcher:
     #[test]
     fn updates_watcher_token_in_yaml() {
         let yaml = r#"url: http://127.0.0.1:8787
+data_dir: ~/.local/share/relaypod
 
 watcher:
   agent_tokens:
@@ -1497,6 +1657,7 @@ watcher:
     #[test]
     fn removes_watcher_token_from_yaml() {
         let yaml = r#"url: http://127.0.0.1:8787
+data_dir: ~/.local/share/relaypod
 
 watcher:
   agent_tokens:
@@ -1541,11 +1702,22 @@ watcher:
         assert!(created);
         assert!(cfg_path.is_file());
         assert!(data_dir.join("workspace").is_dir());
+        let agent_instr_path = data_dir.join(DEFAULT_AGENT_INSTRUCTIONS_FILENAME);
+        assert!(agent_instr_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&agent_instr_path).unwrap(),
+            DEFAULT_AGENT_INSTRUCTIONS_MD
+        );
+        std::fs::write(&agent_instr_path, "custom local instructions").unwrap();
 
         let raw = std::fs::read_to_string(&cfg_path).unwrap();
         let parsed = parse_yaml_config(&raw).unwrap();
         assert_eq!(parsed.url.as_deref(), Some("http://127.0.0.1:8787"));
         assert!(parsed.token.is_none());
+        assert_eq!(
+            parsed.resolved_instructions_file().as_deref(),
+            Some(agent_instr_path.as_path())
+        );
         assert!(parsed.watcher.agent_tokens.is_empty());
 
         let with_tok =
@@ -1553,25 +1725,89 @@ watcher:
         std::fs::write(&cfg_path, &with_tok).unwrap();
         let (_, created_again) = ensure_relaypod_home_in(&cfg_dir, &data_dir).unwrap();
         assert!(!created_again);
+        assert_eq!(
+            std::fs::read_to_string(&agent_instr_path).unwrap(),
+            "custom local instructions"
+        );
         let after = parse_yaml_config(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(
             after.watcher.agent_tokens.get("claude").map(String::as_str),
             Some("rp_abc")
         );
 
-        // Server server.yaml
-        let (srv_path, srv_created) = ensure_server_config_in(&cfg_dir, Some("alice")).unwrap();
+        // Server server.yaml + team-norms.md
+        let (srv_path, srv_created) =
+            ensure_server_home_in(&cfg_dir, &data_dir, Some("alice")).unwrap();
         assert!(srv_created);
         assert!(srv_path.is_file());
+        let team_norms_path = data_dir.join(DEFAULT_TEAM_NORMS_FILENAME);
+        assert!(team_norms_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&team_norms_path).unwrap(),
+            DEFAULT_TEAM_NORMS_MD
+        );
+        std::fs::write(&team_norms_path, "custom team norms").unwrap();
         let srv = load_server_config_file(&srv_path).unwrap();
         assert_eq!(srv.host, "127.0.0.1");
         assert_eq!(srv.port, 8787);
+        assert_eq!(
+            srv.instructions_file.as_deref(),
+            Some("~/.local/share/relaypod/team-norms.md")
+        );
         assert_eq!(srv.admin_handles, vec!["alice"]);
 
-        let (_, srv_created_again) = ensure_server_config_in(&cfg_dir, Some("bob")).unwrap();
+        let (_, srv_created_again) =
+            ensure_server_home_in(&cfg_dir, &data_dir, Some("bob")).unwrap();
         assert!(!srv_created_again);
+        assert_eq!(
+            std::fs::read_to_string(&team_norms_path).unwrap(),
+            "custom team norms"
+        );
         let srv_after = load_server_config_file(&srv_path).unwrap();
         assert_eq!(srv_after.admin_handles, vec!["alice"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_preserves_and_initializes_custom_data_dir() {
+        let base =
+            std::env::temp_dir().join(format!("relaypod-data-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_dir = base.join("config");
+        let default_data = base.join("default-data");
+        let custom_data = base.join("custom-data");
+
+        let yaml = format!(
+            "url: http://127.0.0.1:8787\ndata_dir: {}\nwatcher:\n  agent_tokens:\n    bot: rp_123\n",
+            custom_data.display()
+        );
+        let parsed = parse_yaml_config(&yaml).unwrap();
+        assert_eq!(parsed.data_dir, custom_data.to_string_lossy().as_ref());
+        assert_eq!(parsed.resolved_data_dir(), custom_data);
+        assert_eq!(
+            parsed.default_workspace_dir(),
+            custom_data.join("workspace")
+        );
+
+        // Missing or empty data_dir is rejected
+        assert!(parse_yaml_config("url: http://127.0.0.1:8787\n").is_err());
+        assert!(parse_yaml_config("url: http://127.0.0.1:8787\ndata_dir:\n").is_err());
+
+        let updated =
+            upsert_client_connection_yaml(&yaml, "http://127.0.0.1:9999", Some("rp_human"))
+                .unwrap();
+        let reparsed = parse_yaml_config(&updated).unwrap();
+        assert_eq!(reparsed.url.as_deref(), Some("http://127.0.0.1:9999"));
+        assert_eq!(reparsed.token.as_deref(), Some("rp_human"));
+        assert_eq!(reparsed.data_dir, custom_data.to_string_lossy().as_ref());
+
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.yaml"), &yaml).unwrap();
+        let (_, created) = ensure_relaypod_home_in(&cfg_dir, &default_data).unwrap();
+        assert!(!created);
+        assert!(custom_data.join("workspace").is_dir());
+        assert!(!default_data.join("workspace").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

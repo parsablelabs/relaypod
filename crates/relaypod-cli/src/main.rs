@@ -150,7 +150,7 @@ struct IdentityCreateArgs {
     /// Custom shell command when using --runner exec without --agent-type
     #[arg(long)]
     exec: Option<String>,
-    /// Working directory for the agent (defaults to ~/.local/share/relaypod/workspace)
+    /// Working directory override for the agent (defaults to <data_dir>/workspace from config.yaml)
     #[arg(long)]
     cwd: Option<String>,
     /// Extra CLI flags forwarded to the agent (stored in DB and applied on new sessions)
@@ -694,10 +694,7 @@ async fn main() -> Result<()> {
                             },
                         };
 
-                        let resolved_cwd = Some(
-                            cwd.clone()
-                                .unwrap_or_else(|| relaypod_core::DEFAULT_AGENT_CWD.to_string()),
-                        );
+                        let resolved_cwd = cwd.clone();
                         let cfg_path = match config {
                             Some(p) => p.clone(),
                             None => watch::default_config_path()?,

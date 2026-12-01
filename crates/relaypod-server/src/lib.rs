@@ -613,9 +613,6 @@ async fn create_identity(
                 }
             }
         }
-        if cfg.cwd.is_none() {
-            cfg.cwd = Some(relaypod_core::DEFAULT_AGENT_CWD.to_string());
-        }
     }
     let mut created = state.store.create_identity(req)?;
     state.hydrate_identity(&mut created.identity);

@@ -3,6 +3,7 @@ set -eu
 
 REPO="parsablelabs/relaypod"
 INSTALL_DIR="${RELAYPOD_INSTALL_DIR:-$HOME/.local/bin}"
+DATA_DIR="${RELAYPOD_DATA_DIR:-$HOME/.local/share/relaypod}"
 VERSION="${RELAYPOD_VERSION:-}"
 CLI_ONLY=0
 
@@ -19,6 +20,7 @@ Usage:
 Environment variables:
   RELAYPOD_VERSION      Release tag to install (defaults to latest release)
   RELAYPOD_INSTALL_DIR  Destination directory (defaults to \$HOME/.local/bin)
+  RELAYPOD_DATA_DIR     Data directory for default instructions & workspace (defaults to \$HOME/.local/share/relaypod)
 EOF
 }
 
@@ -129,8 +131,15 @@ if [ ! -f "$BIN_SRC" ]; then
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$DATA_DIR" "${DATA_DIR}/workspace"
 install -m 755 "$BIN_SRC" "${INSTALL_DIR}/relaypod"
+
+if [ -f "${EXTRACT_DIR}/team-norms.md" ] && [ ! -f "${DATA_DIR}/team-norms.md" ]; then
+  install -m 644 "${EXTRACT_DIR}/team-norms.md" "${DATA_DIR}/team-norms.md"
+fi
+if [ -f "${EXTRACT_DIR}/agent-instructions.md" ] && [ ! -f "${DATA_DIR}/agent-instructions.md" ]; then
+  install -m 644 "${EXTRACT_DIR}/agent-instructions.md" "${DATA_DIR}/agent-instructions.md"
+fi
 
 if [ "$OS" = "linux" ] && [ "$CLI_ONLY" -eq 0 ] && [ -f "${EXTRACT_DIR}/relaypod-ui" ]; then
   APP_DIR="${HOME}/.local/share/applications"

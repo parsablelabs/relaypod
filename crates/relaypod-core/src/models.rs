@@ -31,9 +31,6 @@ impl FromStr for IdentityKind {
     }
 }
 
-/// Default working directory for newly registered agents when no explicit `cwd` is provided.
-pub const DEFAULT_AGENT_CWD: &str = "~/.local/share/relaypod/workspace";
-
 /// JSON-serialized configuration and routing metadata for an AI agent identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -105,7 +102,7 @@ pub struct Identity {
     pub online: bool,
     #[serde(default)]
     pub busy: bool,
-    /// Dynamically populated by the server from `config.yaml` (`admin_handles`); never persisted in DB.
+    /// Dynamically populated by the server from `server.yaml` (`admin_handles`); never persisted in DB.
     #[serde(default)]
     pub is_admin: bool,
     /// Optional agent runner/harness/args/description configuration (stored as JSON in SQLite).

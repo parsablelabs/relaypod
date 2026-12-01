@@ -6,6 +6,12 @@ url: http://127.0.0.1:8787
 # Optional human bearer token for UI auto-login and CLI commands
 # (environment variable RELAYPOD_TOKEN takes precedence)
 # token: rp_...
+# Required local data directory.
+# Stores watcher session state at <data_dir>/sessions.json and default agent workspace at
+# <data_dir>/workspace (overridable per agent via Working directory / `cwd`).
+data_dir: ~/.local/share/relaypod
+# Default local agent instructions file (comment out to disable; per-agent Instructions file overrides)
+instructions_file: ~/.local/share/relaypod/agent-instructions.md
 
 watcher:
   # Optional global max concurrent open sessions across all handles (LRU eviction for Herdr; 0/omit = unlimited)

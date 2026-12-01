@@ -112,7 +112,7 @@ Authenticated WebSocket stream broadcasting JSON events:
 A single `relaypod` binary supports running the server, acting as a stdio MCP server, and providing ergonomic CLI commands.
 
 ### Configuration
-Via environment variables (or `~/.config/relaypod/config.toml`):
+Via environment variables (or `~/.config/relaypod/config.yaml`):
 - `RELAYPOD_URL` (e.g. `http://127.0.0.1:8787`)
 - `RELAYPOD_TOKEN` (agent or human bearer token)
 

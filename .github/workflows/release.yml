@@ -63,7 +63,8 @@ jobs:
           STAGE="dist/relaypod-${TAG}-macos-${{ matrix.arch }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/relaypod" "$STAGE/"
-          cp LICENSE README.md config/config.example.yaml config/server.example.yaml "$STAGE/"
+          cp LICENSE README.md config/config.example.yaml config/server.example.yaml config/team-norms.md "$STAGE/"
+          cp config/agent-instructions.example.md "$STAGE/agent-instructions.md"
           tar -C dist -czf "dist/relaypod-${TAG}-macos-${{ matrix.arch }}.tar.gz" "relaypod-${TAG}-macos-${{ matrix.arch }}"
 
       - name: Build RelayPod.app and DMG (UI)
@@ -76,6 +77,8 @@ jobs:
 
           cp "target/${{ matrix.target }}/release/relaypod-ui" "$APP/Contents/MacOS/relaypod-ui"
           chmod +x "$APP/Contents/MacOS/relaypod-ui"
+          cp config/team-norms.md "$APP/Contents/Resources/team-norms.md"
+          cp config/agent-instructions.example.md "$APP/Contents/Resources/agent-instructions.md"
 
           # Generate .icns from assets/icon-256.png
           ICONSET="dist/RelayPod.iconset"
@@ -177,7 +180,8 @@ jobs:
           cp target/release/relaypod "$STAGE/"
           cp target/release/relaypod-ui "$STAGE/"
           cp assets/icon-256.png "$STAGE/relaypod.png"
-          cp LICENSE README.md config/config.example.yaml config/server.example.yaml "$STAGE/"
+          cp LICENSE README.md config/config.example.yaml config/server.example.yaml config/team-norms.md "$STAGE/"
+          cp config/agent-instructions.example.md "$STAGE/agent-instructions.md"
 
           cat > "$STAGE/install.sh" <<'EOF'
           #!/usr/bin/env bash
@@ -185,13 +189,20 @@ jobs:
 
           SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
           BIN_DIR="${HOME}/.local/bin"
+          DATA_DIR="${RELAYPOD_DATA_DIR:-${HOME}/.local/share/relaypod}"
           APP_DIR="${HOME}/.local/share/applications"
           ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
 
-          mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+          mkdir -p "$BIN_DIR" "$DATA_DIR" "$DATA_DIR/workspace" "$APP_DIR" "$ICON_DIR"
           install -m 755 "$SCRIPT_DIR/relaypod" "$BIN_DIR/relaypod"
           install -m 755 "$SCRIPT_DIR/relaypod-ui" "$BIN_DIR/relaypod-ui"
           install -m 644 "$SCRIPT_DIR/relaypod.png" "$ICON_DIR/relaypod.png"
+          if [ -f "$SCRIPT_DIR/team-norms.md" ] && [ ! -f "$DATA_DIR/team-norms.md" ]; then
+            install -m 644 "$SCRIPT_DIR/team-norms.md" "$DATA_DIR/team-norms.md"
+          fi
+          if [ -f "$SCRIPT_DIR/agent-instructions.md" ] && [ ! -f "$DATA_DIR/agent-instructions.md" ]; then
+            install -m 644 "$SCRIPT_DIR/agent-instructions.md" "$DATA_DIR/agent-instructions.md"
+          fi
 
           cat > "$APP_DIR/relaypod.desktop" <<DESKTOP
           [Desktop Entry]

@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use super::{
-    default_config_candidates, resolve_config_path, resolve_targets, watch_single_target,
+    default_config_candidates, resolve_config_path, resolve_watch_plan, watch_single_target,
     SessionStore, WatchOptions,
 };
 
@@ -334,8 +334,8 @@ impl WatcherSupervisor {
             no_drain: false,
         };
 
-        let targets = match resolve_targets(&opts) {
-            Ok(targets) => targets,
+        let plan = match resolve_watch_plan(&opts) {
+            Ok(plan) => plan,
             Err(err) => {
                 let mut logs = prior_logs;
                 push_capped(&mut logs, format!("Failed to load watcher config: {err}"));
@@ -352,7 +352,7 @@ impl WatcherSupervisor {
             }
         };
 
-        if targets.is_empty() {
+        if plan.targets.is_empty() {
             let snap = WatcherSnapshot {
                 running: false,
                 config_path: resolved_path,
@@ -365,7 +365,7 @@ impl WatcherSupervisor {
             return;
         }
 
-        let token_names: Vec<String> = targets.iter().map(|t| t.label.clone()).collect();
+        let token_names: Vec<String> = plan.targets.iter().map(|t| t.label.clone()).collect();
         let reporter =
             WatcherReporter::new(resolved_path, token_names, Arc::clone(&self.on_update));
         {
@@ -379,27 +379,33 @@ impl WatcherSupervisor {
         }
         reporter.push_log(format!(
             "Starting local watcher for {} agent(s)",
-            targets.len()
+            plan.targets.len()
         ));
 
         let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
-        let sessions = SessionStore::load_default();
+        let sessions = SessionStore::load_in(&plan.data_dir);
 
         info!(
             "Starting embedded RelayPod watcher for {} target(s)",
-            targets.len()
+            plan.targets.len()
         );
 
-        let mut tasks = Vec::with_capacity(targets.len());
-        for target in targets {
+        let mut tasks = Vec::with_capacity(plan.targets.len());
+        for target in plan.targets {
             let sessions_clone = sessions.clone();
+            let default_workspace = plan.default_workspace.clone();
             let rep_clone = reporter.clone();
             let rx_clone = shutdown_rx.clone();
             let label = target.label.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(err) =
-                    watch_single_target(target, sessions_clone, Some(rep_clone.clone()), rx_clone)
-                        .await
+                if let Err(err) = watch_single_target(
+                    target,
+                    sessions_clone,
+                    default_workspace,
+                    Some(rep_clone.clone()),
+                    rx_clone,
+                )
+                .await
                 {
                     let msg = format!("{err:#}");
                     error!(target = %label, error = %msg, "embedded watcher exited with error");

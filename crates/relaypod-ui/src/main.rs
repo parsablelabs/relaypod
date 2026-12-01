@@ -12,7 +12,7 @@ use relaypod_client::{
 };
 use relaypod_core::{
     ActivityState, AgentConfig, Channel, CreatedIdentity, Identity, IdentityKind, Message,
-    UpdateChannelRequest, UpdateIdentityRequest, DEFAULT_AGENT_CWD,
+    UpdateChannelRequest, UpdateIdentityRequest,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -100,7 +100,7 @@ impl AgentEditDraft {
             harness: String::new(),
             args: String::new(),
             exec: String::new(),
-            cwd: DEFAULT_AGENT_CWD.to_string(),
+            cwd: String::new(),
             prompt: String::new(),
             instructions_file: String::new(),
             max_sessions: String::new(),
@@ -172,12 +172,17 @@ impl AgentEditDraft {
         } else {
             Some(self.args.clone())
         };
+        let cwd = if is_create && self.cwd.trim().is_empty() {
+            None
+        } else {
+            Some(self.cwd.clone())
+        };
         AgentConfig {
             runner: Some(self.runner.clone()),
             harness: Some(self.harness.clone()),
             args,
             exec: Some(self.exec.clone()),
-            cwd: Some(self.cwd.clone()),
+            cwd,
             prompt: Some(self.prompt.clone()),
             instructions_file: Some(self.instructions_file.clone()),
             max_sessions: parsed_max,
@@ -228,7 +233,7 @@ impl AgentEditDraft {
         ui.label("Working directory (cwd)");
         ui.add(
             egui::TextEdit::singleline(&mut self.cwd)
-                .hint_text(DEFAULT_AGENT_CWD)
+                .hint_text("<data_dir>/workspace (from config.yaml)")
                 .desired_width(f32::INFINITY),
         );
 
@@ -277,7 +282,7 @@ impl AgentEditDraft {
                 ui.label("Instructions file");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.instructions_file)
-                        .hint_text("~/.local/share/relaypod/instructions.md")
+                        .hint_text("Default from config.yaml (instructions_file)")
                         .desired_width(f32::INFINITY),
                 );
                 ui.label("Custom prompt template");

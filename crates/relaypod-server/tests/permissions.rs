@@ -12,7 +12,7 @@ async fn enforces_human_and_config_admin_permission_matrix() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let admin = store.bootstrap("admin").unwrap().unwrap();
 
-    // Only `admin` is listed in `admin_handles` (defined from config.yaml, not DB).
+    // Only `admin` is listed in `admin_handles` (defined from server.yaml, not DB).
     let state = AppState::with_config(Arc::clone(&store), ["admin"], None);
     let app = build_router(state);
 
