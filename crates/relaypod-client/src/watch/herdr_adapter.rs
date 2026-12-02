@@ -16,6 +16,14 @@ use super::{
 
 const SESSION_PREFIX: &str = "herdr:";
 const DEFAULT_HERDR_WORKSPACE: &str = "relaypod";
+const READY_STATE_TIMEOUT_MS: &str = "30000";
+const ACTIVATION_TIMEOUT_MS: &str = "5000";
+const QUIESCENCE_POLL_INTERVAL_MS: u64 = 700;
+const QUIESCENCE_MAX_WAIT_MS: u64 = 10_000;
+const VERIFY_TEXT_POLL_INTERVAL_MS: u64 = 250;
+const VERIFY_TEXT_MAX_POLLS: usize = 8;
+const MAX_PROMPT_SEND_ATTEMPTS: usize = 5;
+const MAX_ENTER_ATTEMPTS: usize = 3;
 
 /// Adapter that launches and drives interactive coding agents inside `herdr` panes.
 ///
@@ -144,12 +152,12 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
         )
     };
 
-    // TODO: come back to this, maybe there is a better way
-    // Give a freshly started TUI (e.g. `agy`, `claude`, `codex`) a brief moment to finish
-    // binding its input loop before sending the very first prompt.
-    if !is_resume {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    }
+    // Step 1: Ensure the pane is ready (`idle` or `done`, resolving `blocked` if needed)
+    // and wait for terminal output to go quiet on fresh panes before typing anything.
+    let baseline_screen = match wait_for_herdr_pane_ready(ctx, &pane_id, !is_resume).await? {
+        PaneReadyState::Ready { baseline_screen } => baseline_screen,
+        PaneReadyState::Blocked => return Ok(DispatchOutcome::blocked()),
+    };
 
     info!(
         handle = %ctx.handle,
@@ -160,23 +168,21 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
         "Submitting prompt to Herdr agent"
     );
 
-    let prompt_resp =
-        submit_herdr_prompt_with_retry(ctx.handle, &pane_id, &prompt, !is_resume).await?;
-
-    let mut settled_status = match extract_agent_status(&prompt_resp) {
-        Some(status) => status.to_string(),
-        None => {
-            warn!(
-                handle = %ctx.handle,
-                pane_id = %pane_id,
-                response = %prompt_resp,
-                "Could not extract agent_status from `herdr agent prompt` response; falling back to `herdr agent get`"
-            );
-            get_herdr_agent_status(&pane_id)
-                .await
-                .unwrap_or_else(|_| "unknown".to_string())
-        }
+    // Step 2: Type prompt via `pane send-text`, verify it appears on screen, then send `enter`
+    // and wait for the agent turn to activate and settle.
+    let settled_status = match submit_herdr_prompt_verified(
+        ctx,
+        &pane_id,
+        &prompt,
+        !is_resume,
+        baseline_screen,
+    )
+    .await?
+    {
+        PromptSubmitOutcome::Settled(status) => status,
+        PromptSubmitOutcome::Blocked => return Ok(DispatchOutcome::blocked()),
     };
+
     info!(
         handle = %ctx.handle,
         thread_id = %ctx.thread_id,
@@ -185,50 +191,12 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
         "Herdr agent prompt settled"
     );
 
-    while settled_status == "blocked" {
-        warn!(
-            handle = %ctx.handle,
-            thread_id = %ctx.thread_id,
-            pane_id = %pane_id,
-            "Herdr agent is blocked waiting for human input/approval in Herdr"
-        );
-        let peek = read_herdr_blocked_peek(&pane_id).await;
-        (ctx.on_activity)(ActivityUpdate::blocked(Some(pane_id.clone()), peek));
-
-        let next_status = match wait_for_herdr_unblock(&pane_id).await {
-            Ok(status) => status,
-            Err(err) => {
-                warn!(
-                    handle = %ctx.handle,
-                    thread_id = %ctx.thread_id,
-                    pane_id = %pane_id,
-                    error = %err,
-                    "Stopped waiting for blocked Herdr pane"
-                );
-                return Ok(DispatchOutcome::blocked());
-            }
-        };
-
-        if next_status == "working" {
-            (ctx.on_activity)(ActivityUpdate::working());
-            settled_status = match wait_for_herdr_settle(&pane_id).await {
-                Ok(status) => status,
-                Err(err) => {
-                    warn!(
-                        handle = %ctx.handle,
-                        thread_id = %ctx.thread_id,
-                        pane_id = %pane_id,
-                        error = %err,
-                        "Failed waiting for unblocked Herdr pane to settle"
-                    );
-                    return Ok(DispatchOutcome::blocked());
-                }
-            };
-        } else if next_status == "idle" || next_status == "done" {
-            settled_status = next_status;
-        } else {
-            return Ok(DispatchOutcome::blocked());
-        }
+    if settled_status == "blocked"
+        && wait_through_blocked_states(ctx, &pane_id, settled_status)
+            .await
+            .is_none()
+    {
+        return Ok(DispatchOutcome::blocked());
     }
 
     ctx.sessions
@@ -237,42 +205,315 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
     Ok(DispatchOutcome::ok())
 }
 
-async fn submit_herdr_prompt_with_retry(
-    handle: &str,
+enum PaneReadyState {
+    Ready { baseline_screen: String },
+    Blocked,
+}
+
+enum PromptSubmitOutcome {
+    Settled(String),
+    Blocked,
+}
+
+pub(crate) fn is_ready_status(status: &str) -> bool {
+    status == "idle" || status == "done"
+}
+
+/// Handles the `blocked` -> human approval -> `working` -> settle loop.
+/// Returns `Some(status)` once the pane settles into `idle` or `done`,
+/// or `None` if waiting stopped/failed and the caller should return `DispatchOutcome::blocked()`.
+async fn wait_through_blocked_states(
+    ctx: &DispatchContext<'_>,
+    pane_id: &str,
+    mut status: String,
+) -> Option<String> {
+    while status == "blocked" {
+        warn!(
+            handle = %ctx.handle,
+            thread_id = %ctx.thread_id,
+            pane_id = %pane_id,
+            "Herdr agent is blocked waiting for human input/approval in Herdr"
+        );
+        let peek = read_herdr_blocked_peek(pane_id).await;
+        (ctx.on_activity)(ActivityUpdate::blocked(Some(pane_id.to_string()), peek));
+
+        let next_status = match wait_for_herdr_unblock(pane_id).await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    handle = %ctx.handle,
+                    thread_id = %ctx.thread_id,
+                    pane_id = %pane_id,
+                    error = %err,
+                    "Stopped waiting for blocked Herdr pane"
+                );
+                return None;
+            }
+        };
+
+        if next_status == "working" {
+            (ctx.on_activity)(ActivityUpdate::working());
+            status = match wait_for_herdr_settle(pane_id).await {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(
+                        handle = %ctx.handle,
+                        thread_id = %ctx.thread_id,
+                        pane_id = %pane_id,
+                        error = %err,
+                        "Failed waiting for unblocked Herdr pane to settle"
+                    );
+                    return None;
+                }
+            };
+        } else if is_ready_status(&next_status) {
+            status = next_status;
+        } else {
+            return None;
+        }
+    }
+
+    Some(status)
+}
+
+/// Step 1: Wait until the Herdr pane is in a ready state (`idle` or `done`, resolving `blocked`
+/// through the human-approval loop) and, when `probe_quiescence` is true, probe visible screen
+/// snapshots until no more updates are occurring.
+async fn wait_for_herdr_pane_ready(
+    ctx: &DispatchContext<'_>,
+    pane_id: &str,
+    probe_quiescence: bool,
+) -> Result<PaneReadyState> {
+    let mut status = wait_for_herdr_ready_or_blocked(pane_id, READY_STATE_TIMEOUT_MS).await?;
+    if status == "blocked" {
+        match wait_through_blocked_states(ctx, pane_id, status).await {
+            Some(settled) => status = settled,
+            None => return Ok(PaneReadyState::Blocked),
+        }
+    }
+    if !is_ready_status(&status) {
+        return Err(anyhow!(
+            "Herdr pane {pane_id} did not reach idle/done before prompt submission (status: {status})"
+        ));
+    }
+
+    if !probe_quiescence {
+        let baseline = read_herdr_visible_screen(pane_id).await.unwrap_or_default();
+        return Ok(PaneReadyState::Ready {
+            baseline_screen: baseline,
+        });
+    }
+
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(QUIESCENCE_MAX_WAIT_MS);
+    let poll_interval = std::time::Duration::from_millis(QUIESCENCE_POLL_INTERVAL_MS);
+
+    let mut prev_snapshot = read_herdr_visible_screen(pane_id).await.unwrap_or_default();
+    loop {
+        tokio::time::sleep(poll_interval).await;
+
+        let current_status = get_herdr_agent_status(pane_id)
+            .await
+            .unwrap_or_else(|_| "unknown".to_string());
+        if current_status == "blocked" {
+            match wait_through_blocked_states(ctx, pane_id, current_status).await {
+                Some(_) => {
+                    prev_snapshot = read_herdr_visible_screen(pane_id).await.unwrap_or_default();
+                    continue;
+                }
+                None => return Ok(PaneReadyState::Blocked),
+            }
+        }
+        if !is_ready_status(&current_status) {
+            info!(
+                handle = %ctx.handle,
+                pane_id = %pane_id,
+                status = %current_status,
+                "Herdr pane became busy during startup quiescence check; waiting for ready state"
+            );
+            let next = wait_for_herdr_ready_or_blocked(pane_id, READY_STATE_TIMEOUT_MS).await?;
+            if next == "blocked"
+                && wait_through_blocked_states(ctx, pane_id, next)
+                    .await
+                    .is_none()
+            {
+                return Ok(PaneReadyState::Blocked);
+            }
+            prev_snapshot = read_herdr_visible_screen(pane_id).await.unwrap_or_default();
+            continue;
+        }
+
+        let next_snapshot = read_herdr_visible_screen(pane_id).await.unwrap_or_default();
+        if next_snapshot == prev_snapshot {
+            info!(
+                handle = %ctx.handle,
+                pane_id = %pane_id,
+                status = %current_status,
+                "Herdr pane screen is quiet and ready for prompt submission"
+            );
+            return Ok(PaneReadyState::Ready {
+                baseline_screen: next_snapshot,
+            });
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                handle = %ctx.handle,
+                pane_id = %pane_id,
+                status = %current_status,
+                "Herdr pane screen still updating after quiescence timeout; proceeding with verified submission"
+            );
+            return Ok(PaneReadyState::Ready {
+                baseline_screen: next_snapshot,
+            });
+        }
+
+        prev_snapshot = next_snapshot;
+    }
+}
+
+/// Step 2: Send literal prompt text via `herdr pane send-text`, verify it appears in the visible
+/// terminal output, then send `enter` via `herdr agent send-keys` and wait for activation + settle.
+async fn submit_herdr_prompt_verified(
+    ctx: &DispatchContext<'_>,
     pane_id: &str,
     prompt: &str,
     is_fresh_pane: bool,
-) -> Result<Value> {
-    let max_attempts = 3;
-    let mut last_err: Option<anyhow::Error> = None;
+    mut baseline_screen: String,
+) -> Result<PromptSubmitOutcome> {
+    let mut verified_screen: Option<String> = None;
 
-    for attempt in 1..=max_attempts {
-        match run_herdr_json(&["agent", "prompt", pane_id, prompt, "--wait"]).await {
-            Ok(val) => return Ok(val),
-            Err(err) => {
-                let msg = format!("{err:#}");
-                let stalled = msg.contains("agent_prompt_stalled");
-                if stalled && attempt < max_attempts {
-                    warn!(
-                        handle = %handle,
-                        pane_id = %pane_id,
-                        attempt = attempt,
-                        "Herdr agent prompt stalled (TUI may still be initializing or showing a banner); retrying"
-                    );
-                    if is_fresh_pane && attempt == 1 {
-                        // Dismiss any startup announcement banner (e.g. `esc to dismiss`) before retrying.
-                        let _ = run_herdr_json(&["agent", "send-keys", pane_id, "esc"]).await;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    last_err = Some(err);
-                    continue;
+    for attempt in 1..=MAX_PROMPT_SEND_ATTEMPTS {
+        if attempt > 1 {
+            match wait_for_herdr_pane_ready(ctx, pane_id, true).await? {
+                PaneReadyState::Ready {
+                    baseline_screen: fresh_baseline,
+                } => baseline_screen = fresh_baseline,
+                PaneReadyState::Blocked => return Ok(PromptSubmitOutcome::Blocked),
+            }
+        }
+
+        run_herdr_text(&["pane", "send-text", pane_id, prompt])
+            .await
+            .with_context(|| format!("failed to send prompt text to Herdr pane {pane_id}"))?;
+
+        let mut landed_screen: Option<String> = None;
+        for _ in 0..VERIFY_TEXT_MAX_POLLS {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                VERIFY_TEXT_POLL_INTERVAL_MS,
+            ))
+            .await;
+            if let Ok(screen) = read_herdr_visible_screen(pane_id).await {
+                if prompt_visible_on_screen(&screen, &baseline_screen, prompt) {
+                    landed_screen = Some(screen);
+                    break;
                 }
-                return Err(err);
+            }
+        }
+
+        if let Some(screen) = landed_screen {
+            verified_screen = Some(screen);
+            break;
+        }
+
+        let current_status = get_herdr_agent_status(pane_id)
+            .await
+            .unwrap_or_else(|_| "unknown".to_string());
+        if current_status == "blocked" {
+            return Ok(PromptSubmitOutcome::Blocked);
+        }
+        if current_status == "working" {
+            info!(
+                handle = %ctx.handle,
+                pane_id = %pane_id,
+                attempt = attempt,
+                "Herdr pane transitioned to working after send-text; waiting for settle"
+            );
+            let settled = wait_for_herdr_settle(pane_id).await?;
+            return Ok(PromptSubmitOutcome::Settled(settled));
+        }
+
+        if attempt < MAX_PROMPT_SEND_ATTEMPTS {
+            warn!(
+                handle = %ctx.handle,
+                pane_id = %pane_id,
+                attempt = attempt,
+                status = %current_status,
+                "Prompt text did not appear in Herdr pane after send-text; retrying"
+            );
+            if is_fresh_pane && attempt == 1 {
+                // Dismiss any startup announcement banner (e.g. `esc to dismiss`) before retrying.
+                let _ = run_herdr_text(&["agent", "send-keys", pane_id, "esc"]).await;
+            }
+            let backoff_ms = (1000 * attempt as u64).min(3000);
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
+    let before_enter_screen = verified_screen.ok_or_else(|| {
+        anyhow!(
+            "prompt text did not appear in Herdr pane {pane_id} after {MAX_PROMPT_SEND_ATTEMPTS} attempts"
+        )
+    })?;
+
+    for enter_attempt in 1..=MAX_ENTER_ATTEMPTS {
+        run_herdr_text(&["agent", "send-keys", pane_id, "enter"])
+            .await
+            .with_context(|| format!("failed to send Enter to Herdr pane {pane_id}"))?;
+
+        match wait_for_herdr_activation(pane_id, ACTIVATION_TIMEOUT_MS).await {
+            Ok(status) if status == "working" => {
+                let settled = wait_for_herdr_settle(pane_id).await?;
+                return Ok(PromptSubmitOutcome::Settled(settled));
+            }
+            Ok(status) if status == "blocked" => {
+                return Ok(PromptSubmitOutcome::Settled(status));
+            }
+            Ok(status) => {
+                return Ok(PromptSubmitOutcome::Settled(status));
+            }
+            Err(_) => {
+                let status = get_herdr_agent_status(pane_id)
+                    .await
+                    .unwrap_or_else(|_| "unknown".to_string());
+                if status == "working" {
+                    let settled = wait_for_herdr_settle(pane_id).await?;
+                    return Ok(PromptSubmitOutcome::Settled(settled));
+                }
+                if status == "blocked" {
+                    return Ok(PromptSubmitOutcome::Settled(status));
+                }
+                if is_ready_status(&status) {
+                    let after_enter_screen = read_herdr_visible_screen(pane_id)
+                        .await
+                        .unwrap_or_else(|_| before_enter_screen.clone());
+                    if after_enter_screen != before_enter_screen {
+                        info!(
+                            handle = %ctx.handle,
+                            pane_id = %pane_id,
+                            status = %status,
+                            "Herdr pane screen updated and settled after Enter"
+                        );
+                        return Ok(PromptSubmitOutcome::Settled(status));
+                    }
+                }
+                if enter_attempt < MAX_ENTER_ATTEMPTS {
+                    warn!(
+                        handle = %ctx.handle,
+                        pane_id = %pane_id,
+                        enter_attempt = enter_attempt,
+                        status = %status,
+                        "Herdr pane did not activate after Enter and screen is unchanged; retrying Enter"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
             }
         }
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow!("failed to submit prompt to Herdr pane {pane_id}")))
+    Err(anyhow!(
+        "prompt appeared in Herdr pane {pane_id} but did not submit after {MAX_ENTER_ATTEMPTS} Enter attempts"
+    ))
 }
 
 /// Enforces per-handle `max_sessions` and top-level `global_max_sessions` before spawning a new
@@ -582,6 +823,130 @@ async fn wait_for_herdr_settle(pane_id: &str) -> Result<String> {
         Some(status) => Ok(status.to_string()),
         None => get_herdr_agent_status(pane_id).await,
     }
+}
+
+/// Waits until a Herdr pane reaches a ready (`idle` or `done`) or `blocked` state.
+async fn wait_for_herdr_ready_or_blocked(pane_id: &str, timeout_ms: &str) -> Result<String> {
+    let val = run_herdr_json(&[
+        "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "blocked",
+        "--timeout", timeout_ms,
+    ])
+    .await?;
+    match extract_agent_status(&val) {
+        Some(status) => Ok(status.to_string()),
+        None => get_herdr_agent_status(pane_id).await,
+    }
+}
+
+/// Waits briefly after pressing Enter for the pane to leave `idle`/`done` into `working` or `blocked`.
+/// Intentionally omits `idle` and `done` so a pane starting in `done` does not match immediately.
+async fn wait_for_herdr_activation(pane_id: &str, timeout_ms: &str) -> Result<String> {
+    let val = run_herdr_json(&[
+        "agent", "wait", pane_id, "--until", "working", "--until", "blocked", "--timeout",
+        timeout_ms,
+    ])
+    .await?;
+    match extract_agent_status(&val) {
+        Some(status) => Ok(status.to_string()),
+        None => get_herdr_agent_status(pane_id).await,
+    }
+}
+
+/// Reads and normalizes the current visible terminal viewport of a Herdr pane.
+async fn read_herdr_visible_screen(pane_id: &str) -> Result<String> {
+    let raw = run_herdr_text(&["agent", "read", pane_id, "--source", "visible"]).await?;
+    Ok(normalize_visible_snapshot(&raw))
+}
+
+pub(crate) fn normalize_visible_snapshot(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().map(str::trim_end).collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extracts distinctive substrings from a prompt to verify it appeared in a TUI input box
+/// even when the TUI wraps lines or horizontally scrolls long single-line input.
+pub(crate) fn extract_prompt_needles(prompt: &str) -> Vec<String> {
+    let norm = collapse_whitespace(prompt);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.len() <= 48 {
+        return vec![norm];
+    }
+
+    let mut needles: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        let trimmed = candidate.trim().to_string();
+        if !trimmed.is_empty() && !needles.contains(&trimmed) {
+            needles.push(trimmed);
+        }
+    };
+
+    // Distinctive RelayPod metadata tokens (e.g. `ack_unread_id="..."`, `message_id="..."`)
+    // are unlikely to collide with TUI chrome and stay unique across turns.
+    for key in ["ack_unread_id=\"", "message_id=\""] {
+        if let Some(start) = norm.find(key) {
+            let after_key = &norm[start + key.len()..];
+            if let Some(end_quote) = after_key.find('"') {
+                let value = &after_key[..end_quote];
+                if value.len() >= 4 {
+                    push_unique(format!("{key}{value}\""));
+                }
+            }
+        }
+    }
+
+    // Tail slice: remains visible when a single-line TUI input scrolls horizontally.
+    let tail_start = chars.len().saturating_sub(40);
+    let tail_raw: String = chars[tail_start..].iter().collect();
+    let tail = tail_raw
+        .find(' ')
+        .map(|idx| tail_raw[idx + 1..].trim())
+        .filter(|s| s.chars().count() >= 16)
+        .unwrap_or(tail_raw.trim());
+    push_unique(tail.to_string());
+
+    // Head slice: remains visible when a TUI truncates the end of a long input.
+    let head_raw: String = chars[..40].iter().collect();
+    let head = head_raw
+        .rfind(' ')
+        .map(|idx| head_raw[..idx].trim())
+        .filter(|s| s.chars().count() >= 16)
+        .unwrap_or(head_raw.trim());
+    push_unique(head.to_string());
+
+    needles
+}
+
+/// Returns `true` if `screen` shows newly entered text from `prompt` compared to `baseline`.
+pub(crate) fn prompt_visible_on_screen(screen: &str, baseline: &str, prompt: &str) -> bool {
+    let norm_screen = collapse_whitespace(screen);
+    let norm_baseline = collapse_whitespace(baseline);
+    if norm_screen == norm_baseline {
+        return false;
+    }
+
+    for needle in extract_prompt_needles(prompt) {
+        let after = norm_screen.matches(needle.as_str()).count();
+        let before = norm_baseline.matches(needle.as_str()).count();
+        if after > before {
+            return true;
+        }
+    }
+
+    // Fallback for TUIs that collapse long input into a `[Pasted ...]` chip.
+    let screen_lower = norm_screen.to_ascii_lowercase();
+    let baseline_lower = norm_baseline.to_ascii_lowercase();
+    screen_lower.matches("[pasted").count() > baseline_lower.matches("[pasted").count()
 }
 
 const MAX_PEEK_LINES: usize = 16;
@@ -1105,5 +1470,76 @@ mod tests {
             resume_delta.contains("read_thread with message_id=\"m1\" and after_message_id=\"m1\"")
         );
         assert!(resume_delta.contains("respond to message m2"));
+    }
+
+    #[test]
+    fn recognizes_ready_statuses_for_idle_and_done() {
+        assert!(is_ready_status("idle"));
+        assert!(is_ready_status("done"));
+        assert!(!is_ready_status("working"));
+        assert!(!is_ready_status("blocked"));
+        assert!(!is_ready_status("unknown"));
+    }
+
+    #[test]
+    fn normalizes_visible_snapshots_for_quiescence() {
+        let a = "Header   \n\n> prompt   \n   \n";
+        let b = "Header\n\n> prompt";
+        assert_eq!(normalize_visible_snapshot(a), normalize_visible_snapshot(b));
+    }
+
+    #[test]
+    fn verifies_prompt_visibility_across_wrapping_scrolling_and_resumes() {
+        let prompt = "You are agy-local. New RelayPod message in channel backend (thread t1, unread u200) from alice. Call RelayPod MCP read_thread with message_id=\"t1\" and respond to message m200. Reply with post_message (channel=\"backend\", parent_id=\"t1\"). Include ack_unread_id=\"u200\". Use RelayPod MCP tools.";
+        let empty_baseline = "Welcome to agy\n> ";
+
+        // Unchanged screen -> false
+        assert!(!prompt_visible_on_screen(
+            empty_baseline,
+            empty_baseline,
+            prompt
+        ));
+
+        // Wrapped across lines in input box -> true
+        let wrapped_screen = "Welcome to agy\n> You are agy-local. New RelayPod message in channel backend\n  Call RelayPod MCP read_thread with message_id=\"t1\"\n  Include ack_unread_id=\"u200\". Use RelayPod MCP tools.";
+        assert!(prompt_visible_on_screen(
+            wrapped_screen,
+            empty_baseline,
+            prompt
+        ));
+
+        // Horizontally scrolled single-line input showing only tail -> true
+        let scrolled_screen = "Welcome to agy\n> ...Include ack_unread_id=\"u200\". Use RelayPod MCP tools.";
+        assert!(prompt_visible_on_screen(
+            scrolled_screen,
+            empty_baseline,
+            prompt
+        ));
+
+        // Resumed pane where turn 1 already shows `Use RelayPod MCP tools.` in history:
+        // unrelated spinner/footer change must NOT falsely match turn 2's prompt.
+        let resume_baseline = "You: Follow-up ... Include ack_unread_id=\"u100\". Use RelayPod MCP tools.\nAgent: Done!\n> ";
+        let unrelated_change = "You: Follow-up ... Include ack_unread_id=\"u100\". Use RelayPod MCP tools.\nAgent: Done!\n> \n12:01";
+        assert!(!prompt_visible_on_screen(
+            unrelated_change,
+            resume_baseline,
+            prompt
+        ));
+
+        // Once turn 2's prompt actually lands on resumed pane -> true
+        let resume_with_turn2 = "You: Follow-up ... Include ack_unread_id=\"u100\". Use RelayPod MCP tools.\nAgent: Done!\n> ...Include ack_unread_id=\"u200\". Use RelayPod MCP tools.";
+        assert!(prompt_visible_on_screen(
+            resume_with_turn2,
+            resume_baseline,
+            prompt
+        ));
+
+        // Collapsed paste chip fallback -> true
+        let pasted_chip_screen = "Welcome to agy\n> [Pasted text #1 +280 chars]";
+        assert!(prompt_visible_on_screen(
+            pasted_chip_screen,
+            empty_baseline,
+            prompt
+        ));
     }
 }
