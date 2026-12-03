@@ -57,12 +57,13 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }} -p relaypod-cli -p relaypod-ui
 
-      - name: Package CLI/server tarball
+      - name: Package macOS tarball (CLI + UI)
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           STAGE="dist/relaypod-${TAG}-macos-${{ matrix.arch }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/relaypod" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/relaypod-ui" "$STAGE/"
           cp LICENSE README.md config/config.example.yaml config/server.example.yaml config/team-norms.md "$STAGE/"
           cp config/agent-instructions.example.md "$STAGE/agent-instructions.md"
           tar -C dist -czf "dist/relaypod-${TAG}-macos-${{ matrix.arch }}.tar.gz" "relaypod-${TAG}-macos-${{ matrix.arch }}"

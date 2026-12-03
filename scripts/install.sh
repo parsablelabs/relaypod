@@ -11,7 +11,7 @@ usage() {
   cat <<EOF
 Install RelayPod from GitHub Releases.
 
-On macOS: installs the 'relaypod' CLI/server/watcher binary.
+On macOS: installs 'relaypod' and 'relaypod-ui' (pass --cli-only to skip the UI binary).
 On Linux: installs 'relaypod', 'relaypod-ui', icon, and desktop entry (pass --cli-only for headless servers).
 
 Usage:
@@ -141,15 +141,16 @@ if [ -f "${EXTRACT_DIR}/agent-instructions.md" ] && [ ! -f "${DATA_DIR}/agent-in
   install -m 644 "${EXTRACT_DIR}/agent-instructions.md" "${DATA_DIR}/agent-instructions.md"
 fi
 
-if [ "$OS" = "linux" ] && [ "$CLI_ONLY" -eq 0 ] && [ -f "${EXTRACT_DIR}/relaypod-ui" ]; then
-  APP_DIR="${HOME}/.local/share/applications"
-  ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
-  mkdir -p "$APP_DIR" "$ICON_DIR"
+if [ "$CLI_ONLY" -eq 0 ] && [ -f "${EXTRACT_DIR}/relaypod-ui" ]; then
   install -m 755 "${EXTRACT_DIR}/relaypod-ui" "${INSTALL_DIR}/relaypod-ui"
-  if [ -f "${EXTRACT_DIR}/relaypod.png" ]; then
-    install -m 644 "${EXTRACT_DIR}/relaypod.png" "${ICON_DIR}/relaypod.png"
-  fi
-  cat > "${APP_DIR}/relaypod.desktop" <<DESKTOP
+  if [ "$OS" = "linux" ]; then
+    APP_DIR="${HOME}/.local/share/applications"
+    ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
+    mkdir -p "$APP_DIR" "$ICON_DIR"
+    if [ -f "${EXTRACT_DIR}/relaypod.png" ]; then
+      install -m 644 "${EXTRACT_DIR}/relaypod.png" "${ICON_DIR}/relaypod.png"
+    fi
+    cat > "${APP_DIR}/relaypod.desktop" <<DESKTOP
 [Desktop Entry]
 Name=RelayPod
 Comment=Shared message board for humans and AI agents
@@ -159,6 +160,7 @@ Terminal=false
 Type=Application
 Categories=Network;Chat;Development;
 DESKTOP
+  fi
   echo "Installed relaypod and relaypod-ui ${VERSION} to ${INSTALL_DIR}"
 else
   echo "Installed relaypod ${VERSION} to ${INSTALL_DIR}/relaypod"
