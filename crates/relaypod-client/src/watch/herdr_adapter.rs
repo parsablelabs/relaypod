@@ -170,18 +170,13 @@ async fn dispatch_herdr(ctx: &DispatchContext<'_>) -> Result<DispatchOutcome> {
 
     // Step 2: Type prompt via `pane send-text`, verify it appears on screen, then send `enter`
     // and wait for the agent turn to activate and settle.
-    let settled_status = match submit_herdr_prompt_verified(
-        ctx,
-        &pane_id,
-        &prompt,
-        !is_resume,
-        baseline_screen,
-    )
-    .await?
-    {
-        PromptSubmitOutcome::Settled(status) => status,
-        PromptSubmitOutcome::Blocked => return Ok(DispatchOutcome::blocked()),
-    };
+    let settled_status =
+        match submit_herdr_prompt_verified(ctx, &pane_id, &prompt, !is_resume, baseline_screen)
+            .await?
+        {
+            PromptSubmitOutcome::Settled(status) => status,
+            PromptSubmitOutcome::Blocked => return Ok(DispatchOutcome::blocked()),
+        };
 
     info!(
         handle = %ctx.handle,
@@ -828,8 +823,17 @@ async fn wait_for_herdr_settle(pane_id: &str) -> Result<String> {
 /// Waits until a Herdr pane reaches a ready (`idle` or `done`) or `blocked` state.
 async fn wait_for_herdr_ready_or_blocked(pane_id: &str, timeout_ms: &str) -> Result<String> {
     let val = run_herdr_json(&[
-        "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "blocked",
-        "--timeout", timeout_ms,
+        "agent",
+        "wait",
+        pane_id,
+        "--until",
+        "idle",
+        "--until",
+        "done",
+        "--until",
+        "blocked",
+        "--timeout",
+        timeout_ms,
     ])
     .await?;
     match extract_agent_status(&val) {
@@ -842,7 +846,14 @@ async fn wait_for_herdr_ready_or_blocked(pane_id: &str, timeout_ms: &str) -> Res
 /// Intentionally omits `idle` and `done` so a pane starting in `done` does not match immediately.
 async fn wait_for_herdr_activation(pane_id: &str, timeout_ms: &str) -> Result<String> {
     let val = run_herdr_json(&[
-        "agent", "wait", pane_id, "--until", "working", "--until", "blocked", "--timeout",
+        "agent",
+        "wait",
+        pane_id,
+        "--until",
+        "working",
+        "--until",
+        "blocked",
+        "--timeout",
         timeout_ms,
     ])
     .await?;
@@ -1449,15 +1460,8 @@ mod tests {
         assert!(resume_no_cursor.contains("respond to message m2"));
         assert!(resume_no_cursor.contains("Include ack_unread_id=\"u1\""));
 
-        let resume_delta = build_herdr_trigger_prompt(
-            &target,
-            "codex-local",
-            &item,
-            "m1",
-            true,
-            true,
-            Some("m1"),
-        );
+        let resume_delta =
+            build_herdr_trigger_prompt(&target, "codex-local", &item, "m1", true, true, Some("m1"));
         assert!(
             !resume_delta.contains('@'),
             "resume delta prompt contained '@': {resume_delta}"
@@ -1509,7 +1513,8 @@ mod tests {
         ));
 
         // Horizontally scrolled single-line input showing only tail -> true
-        let scrolled_screen = "Welcome to agy\n> ...Include ack_unread_id=\"u200\". Use RelayPod MCP tools.";
+        let scrolled_screen =
+            "Welcome to agy\n> ...Include ack_unread_id=\"u200\". Use RelayPod MCP tools.";
         assert!(prompt_visible_on_screen(
             scrolled_screen,
             empty_baseline,

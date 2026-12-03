@@ -6,9 +6,7 @@ pub mod supervisor;
 
 use crate::{run_live_ws_loop_with_outgoing, RelayPodClient, DEFAULT_PING_INTERVAL};
 use anyhow::{anyhow, Context, Result};
-use relaypod_core::{
-    ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent,
-};
+use relaypod_core::{ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -458,8 +456,8 @@ pub(crate) fn resolve_watch_plan(opts: &WatchOptions) -> Result<ResolvedWatchPla
                 .default_token
                 .clone()
                 .ok_or_else(|| anyhow!("RELAYPOD_TOKEN (or --token) is required with --exec"))?;
-            let data_dir = default_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("relaypod"));
+            let data_dir =
+                default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("relaypod"));
             let default_workspace = data_dir.join("workspace");
             let default_cwd = default_workspace.to_string_lossy().into_owned();
             return Ok(ResolvedWatchPlan {
@@ -1741,10 +1739,8 @@ mod tests {
 
     #[test]
     fn session_store_persists_last_message_id_and_loads_legacy_entries() {
-        let dir = std::env::temp_dir().join(format!(
-            "relaypod-session-watermark-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("relaypod-session-watermark-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sessions.json");
@@ -1758,7 +1754,10 @@ mod tests {
 
         store.set_last_message_id("id1", "t1", "m2".into());
         assert_eq!(store.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
-        assert_eq!(store.get_last_message_id("id1", "t1").as_deref(), Some("m2"));
+        assert_eq!(
+            store.get_last_message_id("id1", "t1").as_deref(),
+            Some("m2")
+        );
 
         // Reload from disk and verify both pane ID and watermark persisted.
         let reloaded = SessionStore::load_from(path.clone());

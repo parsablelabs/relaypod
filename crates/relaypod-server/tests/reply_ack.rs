@@ -402,7 +402,10 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
     assert_eq!(remaining_ids(), expected_remaining);
 
     // Other human's unread item in the same thread was NOT touched.
-    assert!(!store.list_unread(&other_human.identity.id).unwrap().is_empty());
+    assert!(!store
+        .list_unread(&other_human.identity.id)
+        .unwrap()
+        .is_empty());
 
     // A second human follow-up in the same thread sees the human's own previous reply as the
     // immediate message, so it does NOT retroactively ack older unread messages.

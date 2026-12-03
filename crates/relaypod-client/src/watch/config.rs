@@ -456,9 +456,8 @@ pub fn parse_yaml_config(input: &str) -> Result<RelayPodConfig> {
         }
     }
 
-    cfg.data_dir = data_dir.ok_or_else(|| {
-        anyhow!("missing required top-level key `data_dir` in config.yaml")
-    })?;
+    cfg.data_dir = data_dir
+        .ok_or_else(|| anyhow!("missing required top-level key `data_dir` in config.yaml"))?;
 
     Ok(cfg)
 }
@@ -1263,12 +1262,8 @@ fn seed_file_if_missing(path: &Path, contents: &str) -> Result<bool> {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create parent directory for {}",
-                path.display()
-            )
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent directory for {}", path.display()))?;
     }
     std::fs::write(path, contents)
         .with_context(|| format!("failed to seed default file {}", path.display()))?;
