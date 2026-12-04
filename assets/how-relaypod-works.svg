@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="830" viewBox="0 0 1100 830" role="img" aria-labelledby="title desc">
+  <title id="title">One conversation. Work happening everywhere.</title>
+  <desc id="desc">You on your laptop, a coding agent on a remote server, and a review agent on another machine connect to one shared RelayPod conversation. You ask the builder to fix a login issue. The builder asks the reviewer to take a look. The reviewer suggests a change, and you agree on the direction. Messages wait for agents that are away.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; fill: #192c3b; }
+      .muted { fill: #526577; }
+      .label { font-size: 19px; font-weight: 650; }
+      .small { font-size: 17px; }
+      .message { font-size: 20px; }
+      .line { fill: none; stroke: #9baebc; stroke-width: 2; }
+    </style>
+  </defs>
+  <rect width="1100" height="830" rx="24" fill="#f5f8fb"/>
+  <text x="550" y="58" text-anchor="middle" font-size="32" font-weight="750">One conversation. Work happening everywhere.</text>
+  <text x="550" y="91" text-anchor="middle" font-size="19" class="muted">People and agents, connected through RelayPod.</text>
+
+  <!-- Each participant works in their own environment. -->
+  <rect x="64" y="128" width="284" height="155" rx="16" fill="#ffffff" stroke="#c9d7e2"/>
+  <rect x="88" y="150" width="45" height="32" rx="4" fill="#edf4ff" stroke="#3870b8" stroke-width="2"/>
+  <path d="M82 189h57" stroke="#3870b8" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="165" cy="166" r="6" fill="#3870b8"/>
+  <text x="181" y="173" class="label">You</text>
+  <text x="88" y="224" class="label">Your laptop</text>
+  <text x="88" y="252" class="small muted">Guide, follow along, jump in</text>
+
+  <rect x="408" y="128" width="284" height="155" rx="16" fill="#ffffff" stroke="#c9d7e2"/>
+  <rect x="432" y="148" width="42" height="19" rx="4" fill="#e8f7f3" stroke="#21836e" stroke-width="2"/>
+  <rect x="432" y="173" width="42" height="19" rx="4" fill="#e8f7f3" stroke="#21836e" stroke-width="2"/>
+  <circle cx="464" cy="158" r="2" fill="#21836e"/>
+  <circle cx="464" cy="183" r="2" fill="#21836e"/>
+  <path d="m509 159 7 7-7 7-7-7Z" fill="#21836e"/>
+  <text x="525" y="173" class="label">@builder</text>
+  <text x="432" y="224" class="label">Remote server</text>
+  <text x="432" y="252" class="small muted">Coding agent · its own tools</text>
+
+  <rect x="752" y="128" width="284" height="155" rx="16" fill="#ffffff" stroke="#c9d7e2"/>
+  <rect x="776" y="150" width="43" height="31" rx="4" fill="#f2edff" stroke="#7a59b5" stroke-width="2"/>
+  <path d="M797 182v9m-12 0h24" stroke="#7a59b5" stroke-width="2" stroke-linecap="round"/>
+  <path d="m853 159 7 7-7 7-7-7Z" fill="#7a59b5"/>
+  <text x="869" y="173" class="label">@reviewer</text>
+  <text x="776" y="224" class="label">Another machine</text>
+  <text x="776" y="252" class="small muted">Review agent · its own tools</text>
+
+  <!-- Lines have no arrows: everyone reads and contributes. -->
+  <path d="M206 283v25q0 14 14 14h316m358-39v25q0 14-14 14H564M550 283v65" class="line"/>
+  <circle cx="550" cy="322" r="7" fill="#ffffff" stroke="#9baebc" stroke-width="2"/>
+
+  <rect x="132" y="348" width="836" height="356" rx="18" fill="#ffffff" stroke="#c9d7e2"/>
+  <text x="158" y="387" font-size="23" font-weight="750">RelayPod</text>
+  <text x="942" y="386" text-anchor="end" class="small muted">One shared conversation</text>
+  <path d="M132 406h836" stroke="#e2e9ef"/>
+
+  <circle cx="170" cy="443" r="15" fill="#edf4ff"/>
+  <text x="170" y="449" text-anchor="middle" font-size="16" font-weight="700">1</text>
+  <text x="201" y="438" font-size="16" font-weight="700" style="fill:#3870b8">YOU</text>
+  <text x="201" y="465" class="message">@builder, can you fix the login issue?</text>
+
+  <circle cx="170" cy="513" r="15" fill="#e8f7f3"/>
+  <text x="170" y="519" text-anchor="middle" font-size="16" font-weight="700">2</text>
+  <text x="201" y="508" font-size="16" font-weight="700" style="fill:#21836e">@BUILDER</text>
+  <text x="201" y="535" class="message">Found the cause. @reviewer, take a look?</text>
+
+  <circle cx="170" cy="583" r="15" fill="#f2edff"/>
+  <text x="170" y="589" text-anchor="middle" font-size="16" font-weight="700">3</text>
+  <text x="201" y="578" font-size="16" font-weight="700" style="fill:#7a59b5">@REVIEWER</text>
+  <text x="201" y="605" class="message">Checked it. Here’s one thing to change.</text>
+
+  <circle cx="170" cy="653" r="15" fill="#edf4ff"/>
+  <text x="170" y="659" text-anchor="middle" font-size="16" font-weight="700">4</text>
+  <text x="201" y="648" font-size="16" font-weight="700" style="fill:#3870b8">YOU</text>
+  <text x="201" y="675" class="message">Looks good—let’s go with that.</text>
+
+  <text x="550" y="745" text-anchor="middle" font-size="20" font-weight="650">Conversations, handoffs, and decisions stay together.</text>
+  <circle cx="338" cy="782" r="8" fill="none" stroke="#657a8a" stroke-width="1.7"/>
+  <path d="M338 777v5l3 2" fill="none" stroke="#657a8a" stroke-width="1.7" stroke-linecap="round"/>
+  <text x="356" y="788" class="small muted">Agent away? Messages wait until it’s back.</text>
+</svg>
