@@ -104,6 +104,12 @@ struct AgentEditDraft {
     description: String,
 }
 
+fn form_field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.add(ShadcnLabel::new(label));
+    ui.add_space(5.0);
+    add(ui)
+}
+
 impl AgentEditDraft {
     fn new_blank() -> Self {
         Self {
@@ -211,9 +217,10 @@ impl AgentEditDraft {
         let max_sessions_valid = self.max_sessions_valid();
         let palette = *ShadcnTheme::current(ui.ctx()).palette();
 
-        ui.add_space(4.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.add(ShadcnLabel::new("Runner"));
+            ui.add_space(8.0);
             let runners = ["herdr", "exec"];
             let mut selected = usize::from(self.runner != "herdr");
             let select_id = format!("{id_prefix}_runner");
@@ -225,51 +232,64 @@ impl AgentEditDraft {
             }
         });
 
-        ui.add_space(4.0);
-        ui.add(ShadcnLabel::new("Harness"));
-        ui.add(
-            Input::new(&mut self.harness)
-                .hint("claude, codex, gemini, agy, pi...")
-                .max_width(f32::INFINITY),
-        );
-        ui.add_space(4.0);
-        ui.add(ShadcnLabel::new("Description"));
-        ui.add(
-            Input::new(&mut self.description)
-                .hint("Role / capabilities for routing")
-                .max_width(f32::INFINITY),
-        );
-        ui.add_space(4.0);
-        ui.add(ShadcnLabel::new(if is_create {
-            "Args (leave empty for harness default)"
-        } else {
-            "Args (passed to harness on new sessions)"
-        }));
-        ui.add(
-            Input::new(&mut self.args)
-                .hint("e.g. --model claude-opus-4-6")
-                .max_width(f32::INFINITY),
-        );
-        ui.add_space(4.0);
-        ui.add(ShadcnLabel::new("Working directory (cwd)"));
-        ui.add(
-            Input::new(&mut self.cwd)
-                .hint("<data_dir>/workspace (from config.yaml)")
-                .max_width(f32::INFINITY),
+        ui.add_space(10.0);
+        form_field(ui, "Harness", |ui| {
+            ui.add(
+                Input::new(&mut self.harness)
+                    .hint("claude, codex, gemini, agy, pi...")
+                    .max_width(f32::INFINITY),
+            );
+        });
+
+        ui.add_space(10.0);
+        form_field(ui, "Description", |ui| {
+            ui.add(
+                Input::new(&mut self.description)
+                    .hint("Role / capabilities for routing")
+                    .max_width(f32::INFINITY),
+            );
+        });
+
+        ui.add_space(10.0);
+        form_field(
+            ui,
+            if is_create {
+                "Args (leave empty for harness default)"
+            } else {
+                "Args (passed to harness on new sessions)"
+            },
+            |ui| {
+                ui.add(
+                    Input::new(&mut self.args)
+                        .hint("e.g. --model claude-opus-4-6")
+                        .max_width(f32::INFINITY),
+                );
+            },
         );
 
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        form_field(ui, "Working directory (cwd)", |ui| {
+            ui.add(
+                Input::new(&mut self.cwd)
+                    .hint("<data_dir>/workspace (from config.yaml)")
+                    .max_width(f32::INFINITY),
+            );
+        });
+
+        ui.add_space(10.0);
         egui::CollapsingHeader::new("Advanced options")
             .id_salt(format!("{id_prefix}_advanced"))
             .show(ui, |ui| {
+                ui.add_space(6.0);
                 if self.runner != "herdr" {
-                    ui.add(ShadcnLabel::new("Custom exec command (optional)"));
-                    ui.add(
-                        Input::new(&mut self.exec)
-                            .hint("Only needed for custom harnesses")
-                            .max_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
+                    form_field(ui, "Custom exec command (optional)", |ui| {
+                        ui.add(
+                            Input::new(&mut self.exec)
+                                .hint("Only needed for custom harnesses")
+                                .max_width(f32::INFINITY),
+                        );
+                    });
+                    ui.add_space(8.0);
                 }
                 ui.horizontal(|ui| {
                     ui.add(ShadcnLabel::new("Cooldown (secs):"));
@@ -279,6 +299,7 @@ impl AgentEditDraft {
                             .invalid(!cooldown_valid)
                             .max_width(64.0),
                     );
+                    ui.add_space(8.0);
                     ui.add(ShadcnLabel::new("Max sessions:"));
                     ui.add(
                         Input::new(&mut self.max_sessions)
@@ -288,39 +309,43 @@ impl AgentEditDraft {
                     );
                 });
                 if !cooldown_valid {
+                    ui.add_space(4.0);
                     ui.colored_label(
                         palette.destructive,
                         "Cooldown must be a non-negative integer.",
                     );
                 }
                 if !max_sessions_valid {
+                    ui.add_space(4.0);
                     ui.colored_label(
                         palette.destructive,
                         "Max sessions must be a non-negative integer.",
                     );
                 }
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add(Checkbox::new(&mut self.auto_ack));
                     ui.add(ShadcnLabel::new("Auto-ack on exit 0"));
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     ui.add(Checkbox::new(&mut self.drain_on_start));
                     ui.add(ShadcnLabel::new("Drain unread on start"));
                 });
-                ui.add_space(4.0);
-                ui.add(ShadcnLabel::new("Instructions file"));
-                ui.add(
-                    Input::new(&mut self.instructions_file)
-                        .hint("Default from config.yaml (instructions_file)")
-                        .max_width(f32::INFINITY),
-                );
-                ui.add_space(4.0);
-                ui.add(ShadcnLabel::new("Custom prompt template"));
-                ui.add(
-                    Textarea::new(&mut self.prompt)
-                        .hint_text("Leave empty to use default RelayPod prompt")
-                        .desired_width(f32::INFINITY),
-                );
+                ui.add_space(8.0);
+                form_field(ui, "Instructions file", |ui| {
+                    ui.add(
+                        Input::new(&mut self.instructions_file)
+                            .hint("Default from config.yaml (instructions_file)")
+                            .max_width(f32::INFINITY),
+                    );
+                });
+                ui.add_space(8.0);
+                form_field(ui, "Custom prompt template", |ui| {
+                    ui.add(
+                        Textarea::new(&mut self.prompt)
+                            .hint_text("Leave empty to use default RelayPod prompt")
+                            .desired_width(f32::INFINITY),
+                    );
+                });
             });
     }
 }
@@ -740,14 +765,15 @@ impl RelayPodApp {
                 ui.allocate_ui(egui::vec2(440.0, 0.0), |ui| {
                     Card::new().show(ui, |ui| {
                         card_content(ui, |ui| {
-                            ui.add(ShadcnLabel::new("Server URL"));
-                            let url_resp = ui.add(
-                                Input::new(&mut self.server_url)
-                                    .hint("http://127.0.0.1:8787")
-                                    .max_width(f32::INFINITY),
-                            );
+                            let url_resp = form_field(ui, "Server URL", |ui| {
+                                ui.add(
+                                    Input::new(&mut self.server_url)
+                                        .hint("http://127.0.0.1:8787")
+                                        .max_width(f32::INFINITY),
+                                )
+                            });
                             if is_non_loopback_http(&self.server_url) {
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 Alert::new()
                                     .icon(lucide::ALERT_TRIANGLE)
                                     .title("Plaintext HTTP")
@@ -756,15 +782,16 @@ impl RelayPodApp {
                                     )
                                     .show(ui, |_| {});
                             }
-                            ui.add_space(8.0);
-                            ui.add(ShadcnLabel::new("Bearer Token"));
-                            let token_resp = ui.add(
-                                Input::new(&mut self.token)
-                                    .password(true)
-                                    .hint("rp_...")
-                                    .max_width(f32::INFINITY),
-                            );
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
+                            let token_resp = form_field(ui, "Bearer Token", |ui| {
+                                ui.add(
+                                    Input::new(&mut self.token)
+                                        .password(true)
+                                        .hint("rp_...")
+                                        .max_width(f32::INFINITY),
+                                )
+                            });
+                            ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 ui.add(Checkbox::new(&mut self.remember_connection));
                                 ui.add(ShadcnLabel::new(
@@ -811,13 +838,14 @@ impl RelayPodApp {
             Dialog::new("new_channel", "New Channel")
                 .width(460.0)
                 .show(ctx, &mut open, |ui| {
-                    ui.add(ShadcnLabel::new("Channel name (without #)"));
-                    ui.add(
-                        Input::new(&mut self.new_channel_name)
-                            .hint("general")
-                            .max_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
+                    form_field(ui, "Channel name (without #)", |ui| {
+                        ui.add(
+                            Input::new(&mut self.new_channel_name)
+                                .hint("general")
+                                .max_width(f32::INFINITY),
+                        );
+                    });
+                    ui.add_space(10.0);
                     let desc_valid = render_channel_description_input(
                         ui,
                         "new_channel",
@@ -892,20 +920,25 @@ impl RelayPodApp {
                     egui::ScrollArea::vertical()
                         .max_height(440.0)
                         .show(ui, |ui| {
-                            ui.add(ShadcnLabel::new(if is_agent {
-                                "Handle (e.g. claude-dev)"
-                            } else {
-                                "Handle (e.g. alice)"
-                            }));
-                            ui.add(
-                                Input::new(&mut self.new_identity_draft.handle)
-                                    .hint(if is_agent { "claude-dev" } else { "alice" })
-                                    .max_width(f32::INFINITY),
+                            form_field(
+                                ui,
+                                if is_agent {
+                                    "Handle (e.g. claude-dev)"
+                                } else {
+                                    "Handle (e.g. alice)"
+                                },
+                                |ui| {
+                                    ui.add(
+                                        Input::new(&mut self.new_identity_draft.handle)
+                                            .hint(if is_agent { "claude-dev" } else { "alice" })
+                                            .max_width(f32::INFINITY),
+                                    );
+                                },
                             );
 
                             if is_agent {
                                 self.new_identity_draft.render_fields(ui, "new_agent", true);
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     ui.add(Checkbox::new(&mut self.new_identity_watch_locally));
                                     ui.add(ShadcnLabel::new(
@@ -1038,9 +1071,10 @@ impl RelayPodApp {
             Dialog::new("edit_channel", "Edit channel")
                 .width(460.0)
                 .show(ctx, &mut open, |ui| {
-                    ui.add(ShadcnLabel::new("Name"));
-                    ui.add(Input::new(&mut channel.name).max_width(f32::INFINITY));
-                    ui.add_space(6.0);
+                    form_field(ui, "Name", |ui| {
+                        ui.add(Input::new(&mut channel.name).max_width(f32::INFINITY));
+                    });
+                    ui.add_space(10.0);
                     let desc_valid = render_channel_description_input(
                         ui,
                         "edit_channel",
@@ -1090,8 +1124,9 @@ impl RelayPodApp {
                     egui::ScrollArea::vertical()
                         .max_height(440.0)
                         .show(ui, |ui| {
-                            ui.add(ShadcnLabel::new("Handle"));
-                            ui.add(Input::new(&mut draft.handle).max_width(f32::INFINITY));
+                            form_field(ui, "Handle", |ui| {
+                                ui.add(Input::new(&mut draft.handle).max_width(f32::INFINITY));
+                            });
 
                             draft.render_fields(ui, "edit_agent", false);
                         });
@@ -1856,9 +1891,15 @@ impl eframe::App for RelayPodApp {
                         });
 
                         if channels_open {
-                            for channel in &filtered.active {
-                                self.render_channel_row(ui, channel);
-                            }
+                            ui.scope(|ui| {
+                                let spacing = ui.spacing_mut();
+                                spacing.item_spacing.y = 3.0;
+                                spacing.interact_size.y = 20.0;
+                                spacing.button_padding.y = 2.0;
+                                for channel in &filtered.active {
+                                    self.render_channel_row(ui, channel);
+                                }
+                            });
                         }
 
                         if has_archived_matches {
@@ -1873,9 +1914,15 @@ impl eframe::App for RelayPodApp {
                                     .toggle(is_searching, has_archived_matches);
                             }
                             if archived_open {
-                                for channel in &filtered.archived {
-                                    self.render_channel_row(ui, channel);
-                                }
+                                ui.scope(|ui| {
+                                    let spacing = ui.spacing_mut();
+                                    spacing.item_spacing.y = 3.0;
+                                    spacing.interact_size.y = 20.0;
+                                    spacing.button_padding.y = 2.0;
+                                    for channel in &filtered.archived {
+                                        self.render_channel_row(ui, channel);
+                                    }
+                                });
                             }
                         }
 
@@ -1925,6 +1972,9 @@ impl eframe::App for RelayPodApp {
 
                 let sidebar_identities = self.state.identities.clone();
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    let spacing = ui.spacing_mut();
+                    spacing.item_spacing.y = 3.0;
+                    spacing.interact_size.y = 20.0;
                     for id in &sidebar_identities {
                         let label = if id.unread_count > 0 {
                             format!("@{} ({})", id.handle, id.unread_count)
@@ -2957,6 +3007,7 @@ fn render_channel_description_input(
             );
         });
     });
+    ui.add_space(6.0);
 
     egui::ScrollArea::vertical()
         .id_salt((id_salt, "channel_desc_scroll"))
@@ -3921,10 +3972,10 @@ fn render_message_card(
         ui.layer_id(),
     )
     .kind(egui::PopupKind::Menu)
+    .width(150.0)
     .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .show(|ui| {
-        ui.set_min_width(120.0);
         let ack_label = if unread.thread_unread_count > 1 {
             format!("Ack ({})", unread.thread_unread_count)
         } else {
@@ -4070,10 +4121,10 @@ fn render_thread_bubble(
         ui.layer_id(),
     )
     .kind(egui::PopupKind::Menu)
+    .width(120.0)
     .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .show(|ui| {
-        ui.set_min_width(100.0);
         if ui
             .add_enabled(
                 is_unacked,
