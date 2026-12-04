@@ -3444,13 +3444,21 @@ fn render_activity_banner(ui: &mut egui::Ui, handles: &[String], state: Activity
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            let max_w = ui.available_width();
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
+            ui.horizontal_top(|ui| {
                 draw_activity_dots(ui, state);
-                ui.label(
-                    egui::RichText::new(format_workers_label(handles, state))
-                        .size(12.0)
-                        .color(text_color),
-                );
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_workers_label(handles, state))
+                                .size(12.0)
+                                .color(text_color),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         });
 }
@@ -3521,54 +3529,65 @@ fn render_blocked_banner(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                draw_activity_dots(ui, ActivityState::Blocked);
-                let header_label = match approval {
-                    Some(req) => format!("@{} needs approval: {}", worker.handle, req.summary),
-                    None => format_workers_label(
-                        std::slice::from_ref(&worker.handle),
-                        ActivityState::Blocked,
-                    ),
-                };
-                ui.label(
-                    egui::RichText::new(header_label)
-                        .size(12.0)
-                        .color(text_color),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if can_focus_locally {
-                        if let Some(ref pane_id) = worker.pane_id {
-                            if ui
-                                .add(
-                                    ShadcnButton::new("Focus in Herdr")
-                                        .variant(ButtonVariant::Outline)
-                                        .size(ButtonSize::Xs),
-                                )
-                                .on_hover_text(format!("Focus pane {pane_id} in Herdr"))
-                                .clicked()
-                            {
-                                action =
-                                    Some(ActivityBannerAction::FocusHerdrPane(pane_id.clone()));
-                            }
-                        }
-                    }
-                    if detail_text.is_some() {
-                        let toggle_label = if peek_open { "Hide peek" } else { "Peek" };
+            let max_w = ui.available_width();
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
+            let header_label = match approval {
+                Some(req) => format!("@{} needs approval: {}", worker.handle, req.summary),
+                None => format_workers_label(
+                    std::slice::from_ref(&worker.handle),
+                    ActivityState::Blocked,
+                ),
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if can_focus_locally {
+                    if let Some(ref pane_id) = worker.pane_id {
                         if ui
                             .add(
-                                ShadcnButton::new(toggle_label)
-                                    .variant(ButtonVariant::Ghost)
+                                ShadcnButton::new("Focus in Herdr")
+                                    .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Xs),
                             )
-                            .on_hover_text("Toggle read-only preview of the blocking prompt")
+                            .on_hover_text(format!("Focus pane {pane_id} in Herdr"))
                             .clicked()
                         {
-                            peek_open = !peek_open;
-                            ui.data_mut(|d| d.insert_temp(peek_id, peek_open));
+                            action = Some(ActivityBannerAction::FocusHerdrPane(pane_id.clone()));
                         }
                     }
-                });
+                }
+                if detail_text.is_some() {
+                    let toggle_label = if peek_open { "Hide peek" } else { "Peek" };
+                    if ui
+                        .add(
+                            ShadcnButton::new(toggle_label)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Xs),
+                        )
+                        .on_hover_text("Toggle read-only preview of the blocking prompt")
+                        .clicked()
+                    {
+                        peek_open = !peek_open;
+                        ui.data_mut(|d| d.insert_temp(peek_id, peek_open));
+                    }
+                }
+                let text_w = ui.available_width().max(1.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_w, 0.0),
+                    egui::Layout::left_to_right(egui::Align::TOP),
+                    |ui| {
+                        draw_activity_dots(ui, ActivityState::Blocked);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(header_label)
+                                        .size(12.0)
+                                        .color(text_color),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                );
             });
 
             if let Some(req) = approval {
@@ -3709,25 +3728,41 @@ fn render_working_progress_banner(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                draw_activity_dots(ui, ActivityState::Working);
-                ui.label(egui::RichText::new(step_label).size(12.0).color(text_color));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_label = if live_open { "Hide live" } else { "Live" };
-                    if ui
-                        .add(
-                            ShadcnButton::new(toggle_label)
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Xs),
-                        )
-                        .on_hover_text("Toggle live streaming progress from this agent")
-                        .clicked()
-                    {
-                        live_open = !live_open;
-                        ui.data_mut(|d| d.insert_temp(live_id, live_open));
-                    }
-                });
+            let max_w = ui.available_width();
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                let toggle_label = if live_open { "Hide live" } else { "Live" };
+                if ui
+                    .add(
+                        ShadcnButton::new(toggle_label)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Xs),
+                    )
+                    .on_hover_text("Toggle live streaming progress from this agent")
+                    .clicked()
+                {
+                    live_open = !live_open;
+                    ui.data_mut(|d| d.insert_temp(live_id, live_open));
+                }
+                let text_w = ui.available_width().max(1.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_w, 0.0),
+                    egui::Layout::left_to_right(egui::Align::TOP),
+                    |ui| {
+                        draw_activity_dots(ui, ActivityState::Working);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&step_label)
+                                        .size(12.0)
+                                        .color(text_color),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                );
             });
 
             if live_open && !body_text.is_empty() {
@@ -5115,6 +5150,74 @@ mod tests {
         assert!(
             egui::Popup::is_id_open(&ctx, popup_id),
             "expected context menu to remain open on subsequent frames"
+        );
+    }
+
+    #[test]
+    fn blocked_banner_wraps_long_summary_within_card_bounds() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let msg = Message {
+            id: "m-long-approval".into(),
+            channel_id: "c1".into(),
+            parent_id: None,
+            author_id: "u1".into(),
+            author_handle: "martek".into(),
+            author_kind: IdentityKind::Human,
+            body: "Check this".into(),
+            created_at: 1,
+            reply_count: 0,
+        };
+        let worker = ActiveWorker {
+            identity_id: "agent-1".into(),
+            handle: "marcin-mbp-agy".into(),
+            channel_id: "c1".into(),
+            thread_id: Some("m-long-approval".into()),
+            state: ActivityState::Blocked,
+            pane_id: None,
+            detail: Some("full detail".into()),
+        };
+        let approval = ApprovalRequest {
+            request_id: "req-1".into(),
+            identity_id: "agent-1".into(),
+            handle: "marcin-mbp-agy".into(),
+            channel_id: "c1".into(),
+            thread_id: Some("m-long-approval".into()),
+            summary: "git -C /Users/martek/.relaypod/workspace/relaypod-reply-auto-ack remote -v; git -C /Users/martek/.relaypod/workspace/relaypod-reply-auto-ack status --short && cargo test --workspace".into(),
+            detail: Some("full detail".into()),
+        };
+        let watcher = watch::WatcherSnapshot::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 400.0));
+        let mut content_right = 0.0_f32;
+
+        run_test_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_message_card(
+                        ui,
+                        &msg,
+                        false,
+                        std::slice::from_ref(&worker),
+                        std::slice::from_ref(&approval),
+                        CardUnreadState {
+                            self_unacked: false,
+                            thread_unread_count: 0,
+                        },
+                        &watcher,
+                    );
+                    content_right = ui.min_rect().right();
+                });
+            },
+        );
+
+        assert!(
+            content_right <= screen.right() + 0.5,
+            "expected blocked banner to wrap inside {screen:?}, got right edge {content_right}"
         );
     }
 }
