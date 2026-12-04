@@ -289,6 +289,7 @@ pub enum ActivityState {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approve,
+    ApproveForSession,
     Deny,
 }
 

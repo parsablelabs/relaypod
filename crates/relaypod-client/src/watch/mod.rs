@@ -1211,16 +1211,29 @@ async fn dispatch_unread_item(
         detail: None,
     });
 
+    let progress_aware = adapter.progress_aware(target);
+    let last_activity_state = Mutex::new(ActivityState::Working);
     let on_activity = |update: ActivityUpdate| {
+        let detail = if update.state == ActivityState::Working && !progress_aware {
+            None
+        } else {
+            update.detail
+        };
         let _ = ws_out_tx.send(WsClientMessage::Activity {
             channel_id: item.channel_id.clone(),
             thread_id: Some(thread_id.clone()),
             active: true,
             state: update.state,
             pane_id: update.pane_id,
-            detail: update.detail,
+            detail,
         });
-        (env.on_activity_change)(update.state);
+        let mut prev = last_activity_state
+            .lock()
+            .expect("activity state lock poisoned");
+        if *prev != update.state {
+            *prev = update.state;
+            (env.on_activity_change)(update.state);
+        }
     };
 
     let ctx = DispatchContext {

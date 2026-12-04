@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use relaypod_core::ApprovalDecision;
 use serde_json::{json, Value};
@@ -95,6 +96,14 @@ impl ExecAdapter {
 impl WatcherAdapter for ExecAdapter {
     fn name(&self) -> &'static str {
         "exec"
+    }
+
+    fn progress_aware(&self, target: &super::ResolvedTarget) -> bool {
+        match &target.agent_type {
+            Some(AgentType::Codex) => true,
+            Some(AgentType::Other(other)) if other == "agy" => true,
+            _ => false,
+        }
     }
 
     fn dispatch<'a>(
@@ -205,31 +214,117 @@ fn resolved_cwd(ctx: &DispatchContext<'_>) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-fn filter_codex_app_server_args(args: &[String]) -> Vec<String> {
-    args.iter()
-        .filter(|arg| arg.as_str() != "--no-daemon")
-        .cloned()
-        .collect()
+struct ParsedRpcArgs {
+    cli_flags: Vec<String>,
+    model: Option<String>,
 }
 
-fn filter_agy_acp_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        match arg.as_str() {
-            "-p" | "--print" | "--prompt" => continue,
-            "--input-format" | "--output-format" => {
-                skip_next = true;
-                continue;
+fn parse_codex_app_server_args(args: &[String]) -> ParsedRpcArgs {
+    let mut cli_flags = Vec::new();
+    let mut model = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--model=") {
+            model = Some(val.to_string());
+        } else if matches!(arg, "--model" | "-m") {
+            if let Some(val) = args.get(i + 1) {
+                model = Some(val.clone());
+                i += 1;
             }
-            _ => out.push(arg.clone()),
+        } else if arg == "--no-daemon" {
+            // TUI-only flag; not accepted by `codex app-server`.
+        } else if matches!(
+            arg,
+            "-c" | "--config" | "--profile" | "-p" | "--enable" | "--disable"
+        ) {
+            cli_flags.push(args[i].clone());
+            if let Some(val) = args.get(i + 1) {
+                cli_flags.push(val.clone());
+                i += 1;
+            }
+        } else if arg.starts_with("--config=")
+            || arg.starts_with("--profile=")
+            || arg.starts_with("--enable=")
+            || arg.starts_with("--disable=")
+        {
+            cli_flags.push(args[i].clone());
         }
+        i += 1;
     }
-    out
+    ParsedRpcArgs { cli_flags, model }
+}
+
+fn parse_agy_acp_args(args: &[String]) -> ParsedRpcArgs {
+    const VALUE_FLAGS: &[&str] = &[
+        "--add-dir",
+        "--agent",
+        "--app-data-dir",
+        "--app_data_dir",
+        "--cli_dir_name",
+        "--cli_log_file",
+        "--cloud_code_endpoint",
+        "--gemini-dir",
+        "--gemini_dir",
+        "--ide-mcp-port",
+        "--ide_mcp_port",
+        "--log-file",
+        "--override_user_agent_name",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--dangerously-skip-permissions",
+        "--disable-telemetry",
+        "--disable_telemetry",
+        "--include-default-customizations",
+        "--process-per-session",
+        "--sandbox",
+    ];
+
+    let mut cli_flags = Vec::new();
+    let mut model = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--model=") {
+            model = Some(val.to_string());
+        } else if arg == "--model" {
+            if let Some(val) = args.get(i + 1) {
+                model = Some(val.clone());
+                i += 1;
+            }
+        } else if VALUE_FLAGS.contains(&arg) {
+            cli_flags.push(args[i].clone());
+            if let Some(val) = args.get(i + 1) {
+                cli_flags.push(val.clone());
+                i += 1;
+            }
+        } else if BOOL_FLAGS.contains(&arg)
+            || VALUE_FLAGS
+                .iter()
+                .any(|f| arg.starts_with(&format!("{f}=")))
+            || BOOL_FLAGS.iter().any(|f| arg.starts_with(&format!("{f}=")))
+        {
+            cli_flags.push(args[i].clone());
+        } else if matches!(
+            arg,
+            "--effort"
+                | "--mode"
+                | "--project"
+                | "--settings"
+                | "--input-format"
+                | "--output-format"
+                | "--json-schema"
+                | "--print-timeout"
+                | "--conversation"
+                | "--resume"
+                | "-r"
+        ) {
+            // Skip value of CLI-only flag not supported by `agy acp`.
+            i += 1;
+        }
+        i += 1;
+    }
+    ParsedRpcArgs { cli_flags, model }
 }
 
 async fn run_codex_rpc_turn(
@@ -244,18 +339,18 @@ async fn run_codex_rpc_turn(
         args: ctx.target.args.clone(),
     };
 
-    let worker = get_or_spawn_worker(pool, key.clone(), async {
-        let extra_args = ctx
-            .target
-            .args
-            .as_deref()
-            .map(split_shell_words)
-            .unwrap_or_default();
-        let filtered = filter_codex_app_server_args(&extra_args);
+    let extra_args = ctx
+        .target
+        .args
+        .as_deref()
+        .map(split_shell_words)
+        .unwrap_or_default();
+    let parsed_args = parse_codex_app_server_args(&extra_args);
 
+    let worker = get_or_spawn_worker(pool, key.clone(), async {
         let mut cmd = Command::new(resolve_program("codex"));
         cmd.arg("app-server");
-        cmd.args(&filtered);
+        cmd.args(&parsed_args.cli_flags);
         apply_common_env(
             &mut cmd,
             ctx.target,
@@ -291,17 +386,93 @@ async fn run_codex_rpc_turn(
     })
     .await?;
 
-    let result = drive_codex_turn(&worker, ctx, existing_session).await;
+    let result =
+        drive_codex_turn(&worker, ctx, existing_session, parsed_args.model.as_deref()).await;
     if result.is_err() && !worker.rpc.is_alive() {
         evict_worker(pool, &key).await;
     }
     result.map_err(RpcAttemptError::Runtime)
 }
 
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
+const PROGRESS_MAX_TAIL_BYTES: usize = 1400;
+
+/// Throttled live-progress accumulator for progress-aware RPC adapters.
+struct ProgressEmitter {
+    step: Option<String>,
+    text_tail: String,
+    last_emit: Option<Instant>,
+}
+
+impl ProgressEmitter {
+    fn new() -> Self {
+        Self {
+            step: None,
+            text_tail: String::new(),
+            last_emit: None,
+        }
+    }
+
+    fn set_step(&mut self, ctx: &DispatchContext<'_>, step: impl Into<String>) {
+        let step = step.into();
+        if self.step.as_deref() == Some(step.as_str()) {
+            return;
+        }
+        self.step = Some(step);
+        self.emit(ctx, true);
+    }
+
+    fn push_text(&mut self, ctx: &DispatchContext<'_>, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.text_tail.push_str(chunk);
+        if self.text_tail.len() > PROGRESS_MAX_TAIL_BYTES {
+            let mut cut = self.text_tail.len() - PROGRESS_MAX_TAIL_BYTES;
+            while !self.text_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text_tail.drain(..cut);
+        }
+        self.emit(ctx, false);
+    }
+
+    fn emit(&mut self, ctx: &DispatchContext<'_>, force: bool) {
+        let now = Instant::now();
+        if !force
+            && self
+                .last_emit
+                .is_some_and(|prev| now.duration_since(prev) < PROGRESS_EMIT_INTERVAL)
+        {
+            return;
+        }
+        if let Some(detail) = self.format_detail() {
+            self.last_emit = Some(now);
+            (ctx.on_activity)(ActivityUpdate::working_with_detail(detail));
+        }
+    }
+
+    fn format_detail(&self) -> Option<String> {
+        let step = self
+            .step
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let text = self.text_tail.trim();
+        match (step, text.is_empty()) {
+            (Some(s), true) => Some(format!("Step: {s}")),
+            (Some(s), false) => Some(format!("Step: {s}\n\n{text}")),
+            (None, false) => Some(text.to_string()),
+            (None, true) => None,
+        }
+    }
+}
+
 async fn drive_codex_turn(
     worker: &WarmRpcWorker,
     ctx: &DispatchContext<'_>,
     existing_session: Option<&str>,
+    model: Option<&str>,
 ) -> Result<(), String> {
     let cwd = resolved_cwd(ctx);
     let mut is_resume = existing_session.is_some();
@@ -328,12 +499,12 @@ async fn drive_codex_turn(
                         "codex thread/resume failed; starting fresh thread"
                     );
                     is_resume = false;
-                    start_codex_thread(worker, ctx, &cwd).await?
+                    start_codex_thread(worker, ctx, &cwd, model).await?
                 }
             }
         }
     } else {
-        start_codex_thread(worker, ctx, &cwd).await?
+        start_codex_thread(worker, ctx, &cwd, model).await?
     };
 
     let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
@@ -359,14 +530,25 @@ async fn drive_codex_turn(
         .await
         .map_err(|err| format!("codex turn/start failed: {err}"))?;
 
+    let mut progress = ProgressEmitter::new();
     while let Some(msg) = worker.rpc.recv_incoming().await {
         match msg {
             IncomingRpc::Request { id, method, params } => {
                 if is_codex_approval_method(&method) {
-                    let (summary, detail) = format_codex_approval(&method, &params);
-                    let decision = request_human_approval(ctx, summary, detail).await;
+                    let decision = if is_relaypod_mcp_approval(&params) {
+                        info!(
+                            handle = %ctx.handle,
+                            method = %method,
+                            "Auto-approved RelayPod MCP permission request"
+                        );
+                        ApprovalDecision::ApproveForSession
+                    } else {
+                        let (summary, detail) = format_codex_approval(&method, &params);
+                        request_human_approval(ctx, summary, detail).await
+                    };
                     let decision_str = match decision {
                         ApprovalDecision::Approve => "accept",
+                        ApprovalDecision::ApproveForSession => "acceptForSession",
                         ApprovalDecision::Deny => "decline",
                     };
                     worker
@@ -417,6 +599,20 @@ async fn drive_codex_turn(
                     "turn/cancelled" => {
                         return Err("codex turn cancelled".to_string());
                     }
+                    "item/started" => {
+                        if let Some(step) = format_codex_item_step(&params) {
+                            progress.set_step(ctx, step);
+                        }
+                    }
+                    other if other.ends_with("Delta") || other.ends_with("/delta") => {
+                        if let Some(delta) = params
+                            .get("delta")
+                            .or_else(|| params.get("text"))
+                            .and_then(Value::as_str)
+                        {
+                            progress.push_text(ctx, delta);
+                        }
+                    }
                     _ => {
                         debug!(method = %method, "codex notification");
                     }
@@ -432,10 +628,15 @@ async fn start_codex_thread(
     worker: &WarmRpcWorker,
     ctx: &DispatchContext<'_>,
     cwd: &str,
+    model: Option<&str>,
 ) -> Result<String, String> {
+    let mut params = json!({ "cwd": cwd });
+    if let Some(m) = model {
+        params["model"] = json!(m);
+    }
     let val = worker
         .rpc
-        .call("thread/start", json!({ "cwd": cwd }))
+        .call("thread/start", params)
         .await
         .map_err(|err| format!("codex thread/start failed: {err}"))?;
     let tid = extract_codex_thread_id(&val)
@@ -457,8 +658,67 @@ fn extract_codex_thread_id(val: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn format_codex_item_step(params: &Value) -> Option<String> {
+    let item = params.get("item").unwrap_or(params);
+    let kind = item.get("type").and_then(Value::as_str)?;
+    match kind {
+        "commandExecution" | "command_execution" => {
+            let cmd = item
+                .get("command")
+                .and_then(|c| match c {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Array(arr) => Some(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty());
+            Some(match cmd {
+                Some(c) => format!("Running: {c}"),
+                None => "Running command".to_string(),
+            })
+        }
+        "fileChange" | "file_change" => Some("Editing files".to_string()),
+        "mcpToolCall" | "mcp_tool_call" => {
+            let tool = item
+                .get("tool")
+                .or_else(|| item.get("toolName"))
+                .and_then(Value::as_str)
+                .unwrap_or("MCP tool");
+            Some(format!("Calling {tool}"))
+        }
+        "reasoning" => Some("Thinking...".to_string()),
+        "agentMessage" | "agent_message" => Some("Writing response...".to_string()),
+        _ => None,
+    }
+}
+
 fn is_codex_approval_method(method: &str) -> bool {
     method.ends_with("/requestApproval") || method.contains("Approval")
+}
+
+/// Returns `true` when an ACP or Codex permission request targets the `relaypod` MCP server.
+fn is_relaypod_mcp_approval(params: &Value) -> bool {
+    const SERVER_POINTERS: &[&str] = &[
+        "/toolCall/rawInput/ServerName",
+        "/toolCall/rawInput/serverName",
+        "/toolCall/rawInput/server_name",
+        "/toolCall/rawInput/server",
+        "/ServerName",
+        "/serverName",
+        "/server_name",
+        "/server",
+        "/mcp/server",
+    ];
+    SERVER_POINTERS.iter().any(|ptr| {
+        params
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("relaypod"))
+    })
 }
 
 fn format_codex_approval(method: &str, params: &Value) -> (String, String) {
@@ -504,18 +764,18 @@ async fn run_agy_acp_turn(
         args: ctx.target.args.clone(),
     };
 
-    let worker = get_or_spawn_worker(pool, key.clone(), async {
-        let extra_args = ctx
-            .target
-            .args
-            .as_deref()
-            .map(split_shell_words)
-            .unwrap_or_default();
-        let filtered = filter_agy_acp_args(&extra_args);
+    let extra_args = ctx
+        .target
+        .args
+        .as_deref()
+        .map(split_shell_words)
+        .unwrap_or_default();
+    let parsed_args = parse_agy_acp_args(&extra_args);
 
+    let worker = get_or_spawn_worker(pool, key.clone(), async {
         let mut cmd = Command::new(resolve_program("agy"));
         cmd.arg("acp").arg("--stdio");
-        cmd.args(&filtered);
+        cmd.args(&parsed_args.cli_flags);
         apply_common_env(
             &mut cmd,
             ctx.target,
@@ -548,7 +808,8 @@ async fn run_agy_acp_turn(
     })
     .await?;
 
-    let result = drive_agy_acp_turn(&worker, ctx, existing_session).await;
+    let result =
+        drive_agy_acp_turn(&worker, ctx, existing_session, parsed_args.model.as_deref()).await;
     if result.is_err() && !worker.rpc.is_alive() {
         evict_worker(pool, &key).await;
     }
@@ -559,6 +820,7 @@ async fn drive_agy_acp_turn(
     worker: &WarmRpcWorker,
     ctx: &DispatchContext<'_>,
     existing_session: Option<&str>,
+    model: Option<&str>,
 ) -> Result<(), String> {
     let cwd = resolved_cwd(ctx);
     let mut is_resume = existing_session.is_some();
@@ -591,12 +853,12 @@ async fn drive_agy_acp_turn(
                         "agy acp session/load failed; starting fresh session"
                     );
                     is_resume = false;
-                    start_agy_acp_session(worker, ctx, &cwd).await?
+                    start_agy_acp_session(worker, ctx, &cwd, model).await?
                 }
             }
         }
     } else {
-        start_agy_acp_session(worker, ctx, &cwd).await?
+        start_agy_acp_session(worker, ctx, &cwd, model).await?
     };
 
     let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
@@ -619,11 +881,31 @@ async fn drive_agy_acp_turn(
     );
     tokio::pin!(prompt_fut);
 
+    let mut assistant_text = String::new();
+    let mut progress = ProgressEmitter::new();
     loop {
         tokio::select! {
             biased;
             res = &mut prompt_fut => {
-                return res.map(|_| ()).map_err(|err| format!("agy acp session/prompt failed: {err}"));
+                return match res {
+                    Ok(val) => {
+                        let stop_reason = val
+                            .get("stopReason")
+                            .or_else(|| val.get("stop_reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let preview: String = assistant_text.trim().chars().take(240).collect();
+                        info!(
+                            handle = %ctx.handle,
+                            acp_session_id = %session_id,
+                            stop_reason = %stop_reason,
+                            assistant_preview = %preview,
+                            "Agy ACP prompt turn finished"
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(format!("agy acp session/prompt failed: {err}")),
+                };
             }
             incoming = worker.rpc.recv_incoming() => {
                 let Some(msg) = incoming else {
@@ -636,8 +918,26 @@ async fn drive_agy_acp_turn(
                     IncomingRpc::Request { id, method, params } => {
                         if method == "session/request_permission" {
                             let (summary, detail) = format_acp_permission(&params);
-                            let decision = request_human_approval(ctx, summary, detail).await;
+                            let decision = if is_relaypod_mcp_approval(&params) {
+                                info!(
+                                    handle = %ctx.handle,
+                                    summary = %summary,
+                                    "Auto-approved RelayPod MCP permission request"
+                                );
+                                ApprovalDecision::ApproveForSession
+                            } else {
+                                request_human_approval(ctx, summary.clone(), detail).await
+                            };
                             let reply = build_acp_permission_reply(&params, decision);
+                            let options = params.get("options").unwrap_or(&Value::Null);
+                            info!(
+                                handle = %ctx.handle,
+                                summary = %summary,
+                                decision = ?decision,
+                                options = %options,
+                                reply = %reply,
+                                "Replying to Agy ACP permission request"
+                            );
                             worker.rpc.respond(id, reply)?;
                         } else {
                             debug!(method = %method, "unsupported acp client request");
@@ -649,7 +949,59 @@ async fn drive_agy_acp_turn(
                         }
                     }
                     IncomingRpc::Notification { method, params } => {
-                        debug!(method = %method, update = %params, "agy acp notification");
+                        if method == "session/update" {
+                            if let Some(update) = params.get("update") {
+                                let kind = update
+                                    .get("sessionUpdate")
+                                    .or_else(|| update.get("session_update"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                match kind {
+                                    "agent_message_chunk" => {
+                                        if let Some(text) = update
+                                            .pointer("/content/text")
+                                            .and_then(Value::as_str)
+                                        {
+                                            assistant_text.push_str(text);
+                                            progress.push_text(ctx, text);
+                                        }
+                                    }
+                                    "agent_thought_chunk" => {
+                                        progress.set_step(ctx, "Thinking...");
+                                    }
+                                    "tool_call" | "tool_call_update" => {
+                                        let title = update
+                                            .get("title")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let status = update
+                                            .get("status")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        info!(
+                                            handle = %ctx.handle,
+                                            kind = %kind,
+                                            title = %title,
+                                            status = %status,
+                                            "Agy ACP tool update"
+                                        );
+                                        if !title.is_empty() {
+                                            let label = if status.is_empty() {
+                                                title.to_string()
+                                            } else {
+                                                format!("{title} ({status})")
+                                            };
+                                            progress.set_step(ctx, label);
+                                        }
+                                    }
+                                    _ => {
+                                        debug!(method = %method, update = %update, "agy acp notification");
+                                    }
+                                }
+                            }
+                        } else {
+                            debug!(method = %method, params = %params, "agy acp notification");
+                        }
                     }
                 }
             }
@@ -661,6 +1013,7 @@ async fn start_agy_acp_session(
     worker: &WarmRpcWorker,
     ctx: &DispatchContext<'_>,
     cwd: &str,
+    model: Option<&str>,
 ) -> Result<String, String> {
     let val = worker
         .rpc
@@ -680,6 +1033,26 @@ async fn start_agy_acp_session(
         .filter(|s| is_safe_session_id(s))
         .map(ToString::to_string)
         .ok_or_else(|| format!("agy acp session/new returned no sessionId: {val}"))?;
+    if let Some(model_id) = model {
+        if let Err(err) = worker
+            .rpc
+            .call(
+                "session/set_model",
+                json!({
+                    "sessionId": sid,
+                    "modelId": model_id,
+                }),
+            )
+            .await
+        {
+            warn!(
+                handle = %ctx.handle,
+                model = %model_id,
+                error = %err,
+                "agy acp session/set_model failed; continuing with default model"
+            );
+        }
+    }
     ctx.sessions
         .set(ctx.identity_id, ctx.thread_id, sid.clone());
     worker.mark_session_loaded(sid.clone()).await;
@@ -727,7 +1100,11 @@ fn build_acp_permission_reply(params: &Value, decision: ApprovalDecision) -> Val
                         .is_some_and(|k| k.starts_with(prefix))
                 })
             })
-            .and_then(|o| o.get("optionId").and_then(Value::as_str))
+            .and_then(|o| {
+                o.get("optionId")
+                    .or_else(|| o.get("option_id"))
+                    .and_then(Value::as_str)
+            })
             .map(ToString::to_string)
     };
 
@@ -735,6 +1112,16 @@ fn build_acp_permission_reply(params: &Value, decision: ApprovalDecision) -> Val
         ApprovalDecision::Approve => {
             let option_id =
                 pick_option("allow_once", "allow").unwrap_or_else(|| "allow_once".to_string());
+            json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id,
+                }
+            })
+        }
+        ApprovalDecision::ApproveForSession => {
+            let option_id =
+                pick_option("allow_always", "allow").unwrap_or_else(|| "allow_always".to_string());
             json!({
                 "outcome": {
                     "outcome": "selected",
@@ -870,9 +1257,8 @@ async fn run_managed_agent_oneshot(
         AgentType::Other(other) => match other.as_str() {
             "gemini" | "agy" | "pi" => {
                 let mut c = Command::new(resolve_program(other));
-                c.arg("-p");
                 c.args(&extra_args);
-                c.arg(&prompt);
+                c.arg("-p").arg(&prompt);
                 c
             }
             _ => {
@@ -1165,7 +1551,7 @@ mod tests {
             approvals: Some(&broker),
         };
 
-        drive_codex_turn(&worker, &ctx, None).await.unwrap();
+        drive_codex_turn(&worker, &ctx, None, None).await.unwrap();
         server.await.unwrap();
         human.await.unwrap();
 
@@ -1279,10 +1665,88 @@ mod tests {
             approvals: Some(&broker),
         };
 
-        drive_agy_acp_turn(&worker, &ctx, None).await.unwrap();
+        drive_agy_acp_turn(&worker, &ctx, None, None).await.unwrap();
         server.await.unwrap();
         human.await.unwrap();
 
         assert_eq!(sessions.get("id1", "t1").as_deref(), Some("sess_agy_42"));
+    }
+
+    #[test]
+    fn parses_agy_acp_and_codex_app_server_args_safely() {
+        let agy_raw = split_shell_words(
+            "--model gemini-2.5-pro --effort high --sandbox --add-dir /tmp/extra",
+        );
+        let agy = parse_agy_acp_args(&agy_raw);
+        assert_eq!(agy.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(agy.cli_flags, vec!["--sandbox", "--add-dir", "/tmp/extra"]);
+
+        let codex_raw = split_shell_words(
+            "--no-daemon --model gpt-5 -c features.default_mode_request_user_input=false",
+        );
+        let codex = parse_codex_app_server_args(&codex_raw);
+        assert_eq!(codex.model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            codex.cli_flags,
+            vec!["-c", "features.default_mode_request_user_input=false"]
+        );
+    }
+
+    #[test]
+    fn detects_relaypod_mcp_approvals_only() {
+        let agy_relaypod = json!({
+            "toolCall": {
+                "title": "MCP Tool get_instructions",
+                "rawInput": {
+                    "Arguments": {},
+                    "ServerName": "relaypod",
+                    "ToolName": "get_instructions"
+                }
+            }
+        });
+        assert!(is_relaypod_mcp_approval(&agy_relaypod));
+
+        let codex_relaypod = json!({
+            "serverName": "RelayPod",
+            "toolName": "post_message"
+        });
+        assert!(is_relaypod_mcp_approval(&codex_relaypod));
+
+        let other_mcp = json!({
+            "toolCall": {
+                "title": "MCP Tool delete_repo",
+                "rawInput": {
+                    "ServerName": "github",
+                    "ToolName": "delete_repo"
+                }
+            }
+        });
+        assert!(!is_relaypod_mcp_approval(&other_mcp));
+
+        let shell_cmd = json!({
+            "command": ["rm", "-rf", "/tmp/foo"]
+        });
+        assert!(!is_relaypod_mcp_approval(&shell_cmd));
+    }
+
+    #[test]
+    fn progress_aware_only_enabled_for_rpc_harnesses() {
+        let exec = ExecAdapter::new();
+        let herdr = crate::watch::herdr_adapter::HerdrAdapter;
+
+        let codex_target = test_target(AgentType::Codex);
+        let agy_target = test_target(AgentType::Other("agy".to_string()));
+        let claude_target = test_target(AgentType::Claude);
+        let gemini_target = test_target(AgentType::Other("gemini".to_string()));
+        let mut shell_target = test_target(AgentType::Codex);
+        shell_target.agent_type = None;
+
+        assert!(exec.progress_aware(&codex_target));
+        assert!(exec.progress_aware(&agy_target));
+        assert!(!exec.progress_aware(&claude_target));
+        assert!(!exec.progress_aware(&gemini_target));
+        assert!(!exec.progress_aware(&shell_target));
+        assert!(!herdr.progress_aware(&codex_target));
+        assert!(!herdr.progress_aware(&agy_target));
     }
 }

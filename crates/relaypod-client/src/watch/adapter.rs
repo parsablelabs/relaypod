@@ -117,6 +117,14 @@ impl ActivityUpdate {
         }
     }
 
+    pub fn working_with_detail(detail: impl Into<String>) -> Self {
+        Self {
+            state: ActivityState::Working,
+            pane_id: None,
+            detail: Some(detail.into()),
+        }
+    }
+
     pub fn blocked(pane_id: Option<String>, detail: Option<String>) -> Self {
         Self {
             state: ActivityState::Blocked,
@@ -185,6 +193,15 @@ impl DispatchOutcome {
 /// Future backends (e.g. `tmux`, remote runners) implement this same trait.
 pub trait WatcherAdapter: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Returns `true` if this adapter streams structured live progress updates
+    /// (e.g. tool calls and partial text) while working on `target`.
+    ///
+    /// Adapters that return `false` (such as `HerdrAdapter` or one-shot `-p`
+    /// commands) only report coarse working/blocked states.
+    fn progress_aware(&self, _target: &ResolvedTarget) -> bool {
+        false
+    }
 
     fn dispatch<'a>(
         &'a self,
