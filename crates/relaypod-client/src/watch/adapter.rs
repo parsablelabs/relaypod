@@ -1,10 +1,104 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::RelayPodClient;
-use relaypod_core::{ActivityState, UnreadItem};
+use relaypod_core::{ActivityState, ApprovalDecision, UnreadItem, WsClientMessage};
+use tokio::sync::{mpsc, oneshot};
 
 use super::{ResolvedTarget, SessionStore};
+
+/// Bridges mid-turn harness approval requests over the watcher's WebSocket connection.
+#[derive(Clone)]
+pub struct ApprovalBroker {
+    ws_out_tx: mpsc::UnboundedSender<WsClientMessage>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl ApprovalBroker {
+    pub fn new(ws_out_tx: mpsc::UnboundedSender<WsClientMessage>) -> Self {
+        Self {
+            ws_out_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Sends an approval request to the server and awaits the human decision.
+    ///
+    /// Returns [`ApprovalDecision::Deny`] if the broker is disconnected or cancelled.
+    pub async fn request(
+        &self,
+        channel_id: String,
+        thread_id: Option<String>,
+        summary: String,
+        detail: Option<String>,
+    ) -> ApprovalDecision {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let request_id = format!("apr_{ts_ms}_{seq}");
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().expect("approval broker lock poisoned");
+            guard.insert(request_id.clone(), tx);
+        }
+
+        if self
+            .ws_out_tx
+            .send(WsClientMessage::ApprovalRequested {
+                request_id: request_id.clone(),
+                channel_id,
+                thread_id,
+                summary,
+                detail,
+            })
+            .is_err()
+        {
+            let mut guard = self.pending.lock().expect("approval broker lock poisoned");
+            guard.remove(&request_id);
+            return ApprovalDecision::Deny;
+        }
+
+        match rx.await {
+            Ok(decision) => decision,
+            Err(_) => {
+                let mut guard = self.pending.lock().expect("approval broker lock poisoned");
+                guard.remove(&request_id);
+                ApprovalDecision::Deny
+            }
+        }
+    }
+
+    /// Delivers a human decision for a pending approval request.
+    pub fn resolve(&self, request_id: &str, decision: ApprovalDecision) {
+        let tx = {
+            let mut guard = self.pending.lock().expect("approval broker lock poisoned");
+            guard.remove(request_id)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(decision);
+        }
+    }
+
+    /// Cancels all pending approval requests as denied (e.g. on WS disconnect or shutdown).
+    pub fn cancel_all(&self) {
+        let drained: Vec<oneshot::Sender<ApprovalDecision>> = {
+            let mut guard = self.pending.lock().expect("approval broker lock poisoned");
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in drained {
+            let _ = tx.send(ApprovalDecision::Deny);
+        }
+    }
+}
 
 /// Live activity update reported by a [`WatcherAdapter`] while a dispatch is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +136,7 @@ pub struct DispatchContext<'a> {
     pub thread_id: &'a str,
     pub sessions: &'a SessionStore,
     pub on_activity: &'a (dyn Fn(ActivityUpdate) + Send + Sync),
+    pub approvals: Option<&'a ApprovalBroker>,
 }
 
 /// Result of dispatching one unread item through an adapter.

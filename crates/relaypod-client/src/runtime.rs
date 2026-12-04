@@ -2,9 +2,9 @@ use crate::http::RelayPodClient;
 use crate::watch::{WatcherSnapshot, WatcherSupervisor};
 use crate::ws::{run_live_ws_loop, DEFAULT_PING_INTERVAL};
 use relaypod_core::{
-    AgentConfig, Channel, CreateChannelRequest, CreateIdentityRequest, CreatedIdentity, Identity,
-    IdentityKind, Message, ThreadView, UnreadItem, UpdateChannelRequest, UpdateIdentityRequest,
-    WsEvent,
+    AgentConfig, ApprovalDecision, Channel, CreateChannelRequest, CreateIdentityRequest,
+    CreatedIdentity, Identity, IdentityKind, Message, ThreadView, UnreadItem, UpdateChannelRequest,
+    UpdateIdentityRequest, WsEvent,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -77,6 +77,10 @@ pub enum ClientCommand {
     },
     FocusHerdrPane {
         pane_id: String,
+    },
+    ResolveApproval {
+        request_id: String,
+        decision: ApprovalDecision,
     },
 }
 
@@ -397,6 +401,16 @@ where
                                 Err(e) => {
                                     emit(&event_tx, &notify, ClientEvent::Error(e.to_string()))
                                 }
+                            }
+                        }
+                    }
+                    ClientCommand::ResolveApproval {
+                        request_id,
+                        decision,
+                    } => {
+                        if let Some(c) = &client {
+                            if let Err(e) = c.resolve_approval(&request_id, decision).await {
+                                emit(&event_tx, &notify, ClientEvent::Error(e.to_string()));
                             }
                         }
                     }

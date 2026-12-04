@@ -284,6 +284,33 @@ pub enum ActivityState {
     Blocked,
 }
 
+/// Human decision for a pending agent tool/permission approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+/// Pending mid-turn permission/approval request emitted by an agent harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub identity_id: String,
+    pub handle: String,
+    pub channel_id: String,
+    pub thread_id: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Request body for `POST /api/approvals/{id}/resolve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveApprovalRequest {
+    pub decision: ApprovalDecision,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum WsEvent {
@@ -333,6 +360,15 @@ pub enum WsEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    #[serde(rename = "approval.requested")]
+    ApprovalRequested(ApprovalRequest),
+    #[serde(rename = "approval.resolved")]
+    ApprovalResolved {
+        request_id: String,
+        identity_id: String,
+        decision: ApprovalDecision,
+        resolved_by: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +383,14 @@ pub enum WsClientMessage {
         state: ActivityState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    ApprovalRequested {
+        request_id: String,
+        channel_id: String,
+        thread_id: Option<String>,
+        summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },

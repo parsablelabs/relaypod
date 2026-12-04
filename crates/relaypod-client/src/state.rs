@@ -1,7 +1,8 @@
 use crate::runtime::{ClientCommand, ClientEvent};
 use crate::watch::WatcherSnapshot;
 use relaypod_core::{
-    ActivityState, Channel, CreatedIdentity, Identity, Message, ThreadView, UnreadItem, WsEvent,
+    ActivityState, ApprovalRequest, Channel, CreatedIdentity, Identity, Message, ThreadView,
+    UnreadItem, WsEvent,
 };
 
 /// Follow-up commands or UI signals produced by reducing a `ClientEvent`.
@@ -44,6 +45,7 @@ pub struct WorkspaceState {
     pub messages: Vec<Message>,
     pub active_thread: Option<ThreadView>,
     pub active_workers: Vec<ActiveWorker>,
+    pub pending_approvals: Vec<ApprovalRequest>,
     pub watcher: WatcherSnapshot,
 }
 
@@ -57,6 +59,17 @@ impl WorkspaceState {
         self.active_workers
             .iter()
             .filter(|w| w.channel_id == channel_id && w.thread_id.as_deref() == Some(thread_id))
+            .collect()
+    }
+
+    pub fn approvals_for_worker(&self, worker: &ActiveWorker) -> Vec<&ApprovalRequest> {
+        self.pending_approvals
+            .iter()
+            .filter(|a| {
+                a.identity_id == worker.identity_id
+                    && a.channel_id == worker.channel_id
+                    && a.thread_id == worker.thread_id
+            })
             .collect()
     }
 
@@ -114,6 +127,7 @@ impl WorkspaceState {
                 self.messages.clear();
                 self.active_thread = None;
                 self.active_workers.clear();
+                self.pending_approvals.clear();
             }
             ClientEvent::ChannelMessages {
                 channel_id,
@@ -418,6 +432,15 @@ impl WorkspaceState {
                         detail,
                     });
                 }
+            }
+            WsEvent::ApprovalRequested(req) => {
+                self.pending_approvals
+                    .retain(|existing| existing.request_id != req.request_id);
+                self.pending_approvals.push(req);
+            }
+            WsEvent::ApprovalResolved { request_id, .. } => {
+                self.pending_approvals
+                    .retain(|existing| existing.request_id != request_id);
             }
         }
     }

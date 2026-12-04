@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use relaypod_core::{
-    Channel, CreateChannelRequest, CreateIdentityRequest, CreatedIdentity, Identity, Message,
-    PostMessageRequest, ServerInstructions, ThreadView, UnreadItem, UpdateChannelRequest,
-    UpdateIdentityRequest,
+    ApprovalDecision, Channel, CreateChannelRequest, CreateIdentityRequest, CreatedIdentity,
+    Identity, Message, PostMessageRequest, ResolveApprovalRequest, ServerInstructions, ThreadView,
+    UnreadItem, UpdateChannelRequest, UpdateIdentityRequest,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -298,6 +298,23 @@ impl RelayPodClient {
     pub async fn ack_unread(&self, unread_id: &str) -> Result<()> {
         let url = self.endpoint_url(&["api", "unread", unread_id, "ack"])?;
         let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
+        Self::expect_success(resp).await
+    }
+
+    /// Resolves a pending agent approval request as approved or denied.
+    pub async fn resolve_approval(
+        &self,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        let url = self.endpoint_url(&["api", "approvals", request_id, "resolve"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&ResolveApprovalRequest { decision })
+            .send()
+            .await?;
         Self::expect_success(resp).await
     }
 

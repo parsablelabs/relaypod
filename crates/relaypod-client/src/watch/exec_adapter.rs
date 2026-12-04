@@ -1,24 +1,96 @@
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 
+use relaypod_core::ApprovalDecision;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tracing::{error, info, warn};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{debug, error, info, warn};
 
-use super::adapter::{DispatchContext, DispatchOutcome, WatcherAdapter};
+use super::adapter::{ActivityUpdate, DispatchContext, DispatchOutcome, WatcherAdapter};
 use super::config::AgentType;
+use super::rpc_client::{IncomingRpc, JsonRpcClient};
 use super::supervisor::resolve_program;
 use super::{
     apply_common_env, build_agent_prompt_with_context, render_shell_exec_template,
     split_shell_words,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RpcProtocol {
+    CodexAppServer,
+    AgyAcp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WorkerKey {
+    identity_id: String,
+    protocol: RpcProtocol,
+    cwd: Option<String>,
+    args: Option<String>,
+}
+
+struct WarmRpcWorker {
+    rpc: JsonRpcClient,
+    loaded_sessions: AsyncMutex<HashSet<String>>,
+}
+
+impl WarmRpcWorker {
+    fn new(rpc: JsonRpcClient) -> Self {
+        Self {
+            rpc,
+            loaded_sessions: AsyncMutex::new(HashSet::new()),
+        }
+    }
+
+    async fn is_session_loaded(&self, sid: &str) -> bool {
+        self.loaded_sessions.lock().await.contains(sid)
+    }
+
+    async fn mark_session_loaded(&self, sid: String) {
+        self.loaded_sessions.lock().await.insert(sid);
+    }
+}
+
+enum RpcAttemptError {
+    /// Process failed to start or initialize (safe to fall back to one-shot CLI).
+    Startup(String),
+    /// Turn failed after the protocol session was already running.
+    Runtime(String),
+}
+
+type RpcPool = Arc<AsyncMutex<HashMap<WorkerKey, Arc<WarmRpcWorker>>>>;
+
 /// Adapter that executes headless CLI commands directly:
-/// - Managed `codex exec` / `claude -p` (with JSON session ID capture & resume)
-/// - Managed headless `gemini -p` / `agy -p` / `pi -p`
+/// - Bidirectional JSON-RPC streaming for `codex` (`codex app-server`) and `agy` (`agy acp --stdio`)
+///   with warm process reuse, session persistence, and interactive approval callbacks
+/// - One-shot headless `claude -p` (with JSON session ID capture & resume) and `gemini -p` / `pi -p`
 /// - Custom shell `exec:` commands when `agent_type` is not set
-pub struct ExecAdapter;
+#[derive(Clone, Default)]
+pub struct ExecAdapter {
+    pool: RpcPool,
+}
+
+impl ExecAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cleanly terminates all warm RPC child processes owned by this adapter.
+    pub async fn shutdown(&self) {
+        let workers: Vec<Arc<WarmRpcWorker>> = {
+            let mut guard = self.pool.lock().await;
+            guard.drain().map(|(_, w)| w).collect()
+        };
+        for worker in workers {
+            worker.rpc.shutdown().await;
+        }
+    }
+}
 
 impl WatcherAdapter for ExecAdapter {
     fn name(&self) -> &'static str {
@@ -38,8 +110,46 @@ impl WatcherAdapter for ExecAdapter {
                 .filter(|s| !s.starts_with("herdr:") && is_safe_session_id(s));
 
             let result = match &ctx.target.agent_type {
+                Some(AgentType::Codex) => {
+                    match run_codex_rpc_turn(&self.pool, &ctx, existing_session.as_deref()).await {
+                        Ok(()) => Ok(()),
+                        Err(RpcAttemptError::Startup(err)) => {
+                            warn!(
+                                handle = %ctx.handle,
+                                error = %err,
+                                "codex app-server unavailable; falling back to one-shot `codex exec`"
+                            );
+                            run_managed_agent_oneshot(
+                                &AgentType::Codex,
+                                &ctx,
+                                existing_session.as_deref(),
+                            )
+                            .await
+                        }
+                        Err(RpcAttemptError::Runtime(err)) => Err(err),
+                    }
+                }
+                Some(AgentType::Other(other)) if other == "agy" => {
+                    match run_agy_acp_turn(&self.pool, &ctx, existing_session.as_deref()).await {
+                        Ok(()) => Ok(()),
+                        Err(RpcAttemptError::Startup(err)) => {
+                            warn!(
+                                handle = %ctx.handle,
+                                error = %err,
+                                "agy acp unavailable; falling back to one-shot `agy -p`"
+                            );
+                            run_managed_agent_oneshot(
+                                &AgentType::Other(other.clone()),
+                                &ctx,
+                                existing_session.as_deref(),
+                            )
+                            .await
+                        }
+                        Err(RpcAttemptError::Runtime(err)) => Err(err),
+                    }
+                }
                 Some(agent_type) => {
-                    run_managed_agent(agent_type, &ctx, existing_session.as_deref()).await
+                    run_managed_agent_oneshot(agent_type, &ctx, existing_session.as_deref()).await
                 }
                 None => run_custom_shell(&ctx, existing_session.as_deref()).await,
             };
@@ -50,6 +160,628 @@ impl WatcherAdapter for ExecAdapter {
             }
         })
     }
+}
+
+async fn get_or_spawn_worker(
+    pool: &RpcPool,
+    key: WorkerKey,
+    spawn_and_init: impl Future<Output = Result<WarmRpcWorker, String>>,
+) -> Result<Arc<WarmRpcWorker>, RpcAttemptError> {
+    {
+        let mut guard = pool.lock().await;
+        if let Some(existing) = guard.get(&key) {
+            if existing.rpc.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+            guard.remove(&key);
+        }
+    }
+
+    let worker = Arc::new(spawn_and_init.await.map_err(RpcAttemptError::Startup)?);
+    let mut guard = pool.lock().await;
+    guard.insert(key, Arc::clone(&worker));
+    Ok(worker)
+}
+
+async fn evict_worker(pool: &RpcPool, key: &WorkerKey) {
+    let removed = {
+        let mut guard = pool.lock().await;
+        guard.remove(key)
+    };
+    if let Some(worker) = removed {
+        worker.rpc.shutdown().await;
+    }
+}
+
+fn resolved_cwd(ctx: &DispatchContext<'_>) -> String {
+    ctx.target
+        .cwd
+        .clone()
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| ".".to_string())
+}
+
+fn filter_codex_app_server_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|arg| arg.as_str() != "--no-daemon")
+        .cloned()
+        .collect()
+}
+
+fn filter_agy_acp_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match arg.as_str() {
+            "-p" | "--print" | "--prompt" => continue,
+            "--input-format" | "--output-format" => {
+                skip_next = true;
+                continue;
+            }
+            _ => out.push(arg.clone()),
+        }
+    }
+    out
+}
+
+async fn run_codex_rpc_turn(
+    pool: &RpcPool,
+    ctx: &DispatchContext<'_>,
+    existing_session: Option<&str>,
+) -> Result<(), RpcAttemptError> {
+    let key = WorkerKey {
+        identity_id: ctx.identity_id.to_string(),
+        protocol: RpcProtocol::CodexAppServer,
+        cwd: ctx.target.cwd.clone(),
+        args: ctx.target.args.clone(),
+    };
+
+    let worker = get_or_spawn_worker(pool, key.clone(), async {
+        let extra_args = ctx
+            .target
+            .args
+            .as_deref()
+            .map(split_shell_words)
+            .unwrap_or_default();
+        let filtered = filter_codex_app_server_args(&extra_args);
+
+        let mut cmd = Command::new(resolve_program("codex"));
+        cmd.arg("app-server");
+        cmd.args(&filtered);
+        apply_common_env(
+            &mut cmd,
+            ctx.target,
+            ctx.handle,
+            ctx.item,
+            ctx.thread_id,
+            existing_session,
+        );
+
+        info!(
+            handle = %ctx.handle,
+            cwd = ?ctx.target.cwd,
+            "Starting warm `codex app-server` RPC process"
+        );
+        let rpc = JsonRpcClient::spawn(cmd)?;
+        rpc.call(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "relaypod",
+                    "title": "RelayPod",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": {
+                    "experimentalApi": true,
+                },
+            }),
+        )
+        .await
+        .map_err(|err| format!("codex app-server initialize failed: {err}"))?;
+        let _ = rpc.notify("initialized", None);
+        Ok(WarmRpcWorker::new(rpc))
+    })
+    .await?;
+
+    let result = drive_codex_turn(&worker, ctx, existing_session).await;
+    if result.is_err() && !worker.rpc.is_alive() {
+        evict_worker(pool, &key).await;
+    }
+    result.map_err(RpcAttemptError::Runtime)
+}
+
+async fn drive_codex_turn(
+    worker: &WarmRpcWorker,
+    ctx: &DispatchContext<'_>,
+    existing_session: Option<&str>,
+) -> Result<(), String> {
+    let cwd = resolved_cwd(ctx);
+    let mut is_resume = existing_session.is_some();
+
+    let thread_id = if let Some(sid) = existing_session {
+        if worker.is_session_loaded(sid).await {
+            sid.to_string()
+        } else {
+            match worker
+                .rpc
+                .call("thread/resume", json!({ "threadId": sid, "cwd": cwd }))
+                .await
+            {
+                Ok(val) => {
+                    let resumed = extract_codex_thread_id(&val).unwrap_or_else(|| sid.to_string());
+                    worker.mark_session_loaded(resumed.clone()).await;
+                    resumed
+                }
+                Err(err) => {
+                    warn!(
+                        handle = %ctx.handle,
+                        session_id = %sid,
+                        error = %err,
+                        "codex thread/resume failed; starting fresh thread"
+                    );
+                    is_resume = false;
+                    start_codex_thread(worker, ctx, &cwd).await?
+                }
+            }
+        }
+    } else {
+        start_codex_thread(worker, ctx, &cwd).await?
+    };
+
+    let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
+    worker.rpc.drain_stale_incoming().await;
+
+    info!(
+        handle = %ctx.handle,
+        thread_id = %ctx.thread_id,
+        codex_thread_id = %thread_id,
+        resuming = is_resume,
+        "Starting Codex app-server turn"
+    );
+
+    worker
+        .rpc
+        .call(
+            "turn/start",
+            json!({
+                "threadId": thread_id,
+                "input": [{ "type": "text", "text": prompt }],
+            }),
+        )
+        .await
+        .map_err(|err| format!("codex turn/start failed: {err}"))?;
+
+    while let Some(msg) = worker.rpc.recv_incoming().await {
+        match msg {
+            IncomingRpc::Request { id, method, params } => {
+                if is_codex_approval_method(&method) {
+                    let (summary, detail) = format_codex_approval(&method, &params);
+                    let decision = request_human_approval(ctx, summary, detail).await;
+                    let decision_str = match decision {
+                        ApprovalDecision::Approve => "accept",
+                        ApprovalDecision::Deny => "decline",
+                    };
+                    worker
+                        .rpc
+                        .respond(id, json!({ "decision": decision_str }))?;
+                } else {
+                    debug!(method = %method, "unsupported codex server request");
+                    let _ = worker.rpc.respond_error(
+                        id,
+                        -32601,
+                        &format!("unsupported client method: {method}"),
+                    );
+                }
+            }
+            IncomingRpc::Notification { method, params } => {
+                let notif_thread = params
+                    .get("threadId")
+                    .or_else(|| params.get("thread_id"))
+                    .and_then(Value::as_str);
+                if let Some(nt) = notif_thread {
+                    if nt != thread_id {
+                        continue;
+                    }
+                }
+
+                match method.as_str() {
+                    "turn/completed" => {
+                        let status = params
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        if status == "failed" {
+                            let err_msg = params
+                                .get("error")
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "codex turn failed".to_string());
+                            return Err(err_msg);
+                        }
+                        return Ok(());
+                    }
+                    "turn/failed" => {
+                        let err_msg = params
+                            .get("error")
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "codex turn failed".to_string());
+                        return Err(err_msg);
+                    }
+                    "turn/cancelled" => {
+                        return Err("codex turn cancelled".to_string());
+                    }
+                    _ => {
+                        debug!(method = %method, "codex notification");
+                    }
+                }
+            }
+        }
+    }
+
+    Err("codex app-server exited before turn completed".to_string())
+}
+
+async fn start_codex_thread(
+    worker: &WarmRpcWorker,
+    ctx: &DispatchContext<'_>,
+    cwd: &str,
+) -> Result<String, String> {
+    let val = worker
+        .rpc
+        .call("thread/start", json!({ "cwd": cwd }))
+        .await
+        .map_err(|err| format!("codex thread/start failed: {err}"))?;
+    let tid = extract_codex_thread_id(&val)
+        .ok_or_else(|| format!("codex thread/start returned no thread id: {val}"))?;
+    if is_safe_session_id(&tid) {
+        ctx.sessions
+            .set(ctx.identity_id, ctx.thread_id, tid.clone());
+    }
+    worker.mark_session_loaded(tid.clone()).await;
+    Ok(tid)
+}
+
+fn extract_codex_thread_id(val: &Value) -> Option<String> {
+    val.pointer("/thread/id")
+        .or_else(|| val.get("threadId"))
+        .or_else(|| val.get("thread_id"))
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_session_id(s))
+        .map(ToString::to_string)
+}
+
+fn is_codex_approval_method(method: &str) -> bool {
+    method.ends_with("/requestApproval") || method.contains("Approval")
+}
+
+fn format_codex_approval(method: &str, params: &Value) -> (String, String) {
+    let command_text = params.get("command").and_then(|c| match c {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let parts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    });
+
+    if let Some(cmd) = command_text {
+        let cwd = params.get("cwd").and_then(Value::as_str);
+        let summary = format!("Run command: {cmd}");
+        let detail = match cwd {
+            Some(dir) => format!("Command: {cmd}\nDirectory: {dir}"),
+            None => format!("Command: {cmd}"),
+        };
+        return (summary, detail);
+    }
+
+    if method.contains("fileChange") {
+        let summary = "Approve file changes".to_string();
+        let detail = serde_json::to_string_pretty(params).unwrap_or_else(|_| params.to_string());
+        return (summary, detail);
+    }
+
+    let summary = format!("Approve {method}");
+    let detail = serde_json::to_string_pretty(params).unwrap_or_else(|_| params.to_string());
+    (summary, detail)
+}
+
+async fn run_agy_acp_turn(
+    pool: &RpcPool,
+    ctx: &DispatchContext<'_>,
+    existing_session: Option<&str>,
+) -> Result<(), RpcAttemptError> {
+    let key = WorkerKey {
+        identity_id: ctx.identity_id.to_string(),
+        protocol: RpcProtocol::AgyAcp,
+        cwd: ctx.target.cwd.clone(),
+        args: ctx.target.args.clone(),
+    };
+
+    let worker = get_or_spawn_worker(pool, key.clone(), async {
+        let extra_args = ctx
+            .target
+            .args
+            .as_deref()
+            .map(split_shell_words)
+            .unwrap_or_default();
+        let filtered = filter_agy_acp_args(&extra_args);
+
+        let mut cmd = Command::new(resolve_program("agy"));
+        cmd.arg("acp").arg("--stdio");
+        cmd.args(&filtered);
+        apply_common_env(
+            &mut cmd,
+            ctx.target,
+            ctx.handle,
+            ctx.item,
+            ctx.thread_id,
+            existing_session,
+        );
+
+        info!(
+            handle = %ctx.handle,
+            cwd = ?ctx.target.cwd,
+            "Starting warm `agy acp --stdio` RPC process"
+        );
+        let rpc = JsonRpcClient::spawn(cmd)?;
+        rpc.call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientInfo": {
+                    "name": "relaypod",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "clientCapabilities": {},
+            }),
+        )
+        .await
+        .map_err(|err| format!("agy acp initialize failed: {err}"))?;
+        Ok(WarmRpcWorker::new(rpc))
+    })
+    .await?;
+
+    let result = drive_agy_acp_turn(&worker, ctx, existing_session).await;
+    if result.is_err() && !worker.rpc.is_alive() {
+        evict_worker(pool, &key).await;
+    }
+    result.map_err(RpcAttemptError::Runtime)
+}
+
+async fn drive_agy_acp_turn(
+    worker: &WarmRpcWorker,
+    ctx: &DispatchContext<'_>,
+    existing_session: Option<&str>,
+) -> Result<(), String> {
+    let cwd = resolved_cwd(ctx);
+    let mut is_resume = existing_session.is_some();
+
+    let session_id = if let Some(sid) = existing_session {
+        if worker.is_session_loaded(sid).await {
+            sid.to_string()
+        } else {
+            match worker
+                .rpc
+                .call(
+                    "session/load",
+                    json!({
+                        "sessionId": sid,
+                        "cwd": cwd,
+                        "mcpServers": [],
+                    }),
+                )
+                .await
+            {
+                Ok(_) => {
+                    worker.mark_session_loaded(sid.to_string()).await;
+                    sid.to_string()
+                }
+                Err(err) => {
+                    warn!(
+                        handle = %ctx.handle,
+                        session_id = %sid,
+                        error = %err,
+                        "agy acp session/load failed; starting fresh session"
+                    );
+                    is_resume = false;
+                    start_agy_acp_session(worker, ctx, &cwd).await?
+                }
+            }
+        }
+    } else {
+        start_agy_acp_session(worker, ctx, &cwd).await?
+    };
+
+    let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
+    worker.rpc.drain_stale_incoming().await;
+
+    info!(
+        handle = %ctx.handle,
+        thread_id = %ctx.thread_id,
+        acp_session_id = %session_id,
+        resuming = is_resume,
+        "Starting Agy ACP prompt turn"
+    );
+
+    let prompt_fut = worker.rpc.call(
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": prompt }],
+        }),
+    );
+    tokio::pin!(prompt_fut);
+
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut prompt_fut => {
+                return res.map(|_| ()).map_err(|err| format!("agy acp session/prompt failed: {err}"));
+            }
+            incoming = worker.rpc.recv_incoming() => {
+                let Some(msg) = incoming else {
+                    return prompt_fut
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| "agy acp process exited before prompt completed".to_string());
+                };
+                match msg {
+                    IncomingRpc::Request { id, method, params } => {
+                        if method == "session/request_permission" {
+                            let (summary, detail) = format_acp_permission(&params);
+                            let decision = request_human_approval(ctx, summary, detail).await;
+                            let reply = build_acp_permission_reply(&params, decision);
+                            worker.rpc.respond(id, reply)?;
+                        } else {
+                            debug!(method = %method, "unsupported acp client request");
+                            let _ = worker.rpc.respond_error(
+                                id,
+                                -32601,
+                                &format!("unsupported client method: {method}"),
+                            );
+                        }
+                    }
+                    IncomingRpc::Notification { method, params } => {
+                        debug!(method = %method, update = %params, "agy acp notification");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn start_agy_acp_session(
+    worker: &WarmRpcWorker,
+    ctx: &DispatchContext<'_>,
+    cwd: &str,
+) -> Result<String, String> {
+    let val = worker
+        .rpc
+        .call(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": [],
+            }),
+        )
+        .await
+        .map_err(|err| format!("agy acp session/new failed: {err}"))?;
+    let sid = val
+        .get("sessionId")
+        .or_else(|| val.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_session_id(s))
+        .map(ToString::to_string)
+        .ok_or_else(|| format!("agy acp session/new returned no sessionId: {val}"))?;
+    ctx.sessions
+        .set(ctx.identity_id, ctx.thread_id, sid.clone());
+    worker.mark_session_loaded(sid.clone()).await;
+    Ok(sid)
+}
+
+fn format_acp_permission(params: &Value) -> (String, String) {
+    let tool = params.get("toolCall");
+    let title = tool
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let kind = tool
+        .and_then(|t| t.get("kind"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    let summary = match (title, kind) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(k)) => format!("Approve {k}"),
+        (None, None) => "Permission requested".to_string(),
+    };
+
+    let detail = if let Some(raw_input) = tool.and_then(|t| t.get("rawInput")) {
+        let formatted =
+            serde_json::to_string_pretty(raw_input).unwrap_or_else(|_| raw_input.to_string());
+        format!("{summary}\n\n{formatted}")
+    } else {
+        serde_json::to_string_pretty(params).unwrap_or_else(|_| params.to_string())
+    };
+
+    (summary, detail)
+}
+
+fn build_acp_permission_reply(params: &Value, decision: ApprovalDecision) -> Value {
+    let options = params.get("options").and_then(Value::as_array);
+    let pick_option = |preferred_kind: &str, prefix: &str| -> Option<String> {
+        let opts = options?;
+        opts.iter()
+            .find(|o| o.get("kind").and_then(Value::as_str) == Some(preferred_kind))
+            .or_else(|| {
+                opts.iter().find(|o| {
+                    o.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with(prefix))
+                })
+            })
+            .and_then(|o| o.get("optionId").and_then(Value::as_str))
+            .map(ToString::to_string)
+    };
+
+    match decision {
+        ApprovalDecision::Approve => {
+            let option_id =
+                pick_option("allow_once", "allow").unwrap_or_else(|| "allow_once".to_string());
+            json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id,
+                }
+            })
+        }
+        ApprovalDecision::Deny => {
+            if let Some(option_id) = pick_option("reject_once", "reject") {
+                json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id,
+                    }
+                })
+            } else {
+                json!({
+                    "outcome": {
+                        "outcome": "cancelled",
+                    }
+                })
+            }
+        }
+    }
+}
+
+async fn request_human_approval(
+    ctx: &DispatchContext<'_>,
+    summary: String,
+    detail: String,
+) -> ApprovalDecision {
+    (ctx.on_activity)(ActivityUpdate::blocked(None, Some(detail.clone())));
+    let decision = match ctx.approvals {
+        Some(broker) => {
+            broker
+                .request(
+                    ctx.item.channel_id.clone(),
+                    Some(ctx.thread_id.to_string()),
+                    summary,
+                    Some(detail),
+                )
+                .await
+        }
+        None => ApprovalDecision::Deny,
+    };
+    (ctx.on_activity)(ActivityUpdate::working());
+    decision
 }
 
 async fn run_custom_shell(
@@ -99,7 +831,7 @@ async fn run_custom_shell(
     }
 }
 
-async fn run_managed_agent(
+async fn run_managed_agent_oneshot(
     agent_type: &AgentType,
     ctx: &DispatchContext<'_>,
     existing_session: Option<&str>,
@@ -174,7 +906,7 @@ async fn run_managed_agent(
         unread_id = %ctx.item.id,
         resuming = is_resume,
         session_id = ?existing_session,
-        "Launching managed agent via exec adapter"
+        "Launching managed agent via one-shot exec adapter"
     );
 
     let mut child = match cmd.spawn() {
@@ -247,7 +979,7 @@ pub(crate) fn extract_session_id_from_json_line(
     agent_type: &AgentType,
     line: &str,
 ) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
     let raw = match agent_type {
         AgentType::Codex => val
             .get("thread_id")
@@ -262,6 +994,52 @@ pub(crate) fn extract_session_id_from_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch::adapter::ApprovalBroker;
+    use crate::watch::{ResolvedTarget, RunnerKind, SessionStore};
+    use crate::RelayPodClient;
+    use relaypod_core::{ActivityState, UnreadItem, UnreadReason, WsClientMessage};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::mpsc;
+
+    fn test_target(agent_type: AgentType) -> ResolvedTarget {
+        ResolvedTarget {
+            label: "test".to_string(),
+            runner: RunnerKind::Exec,
+            agent_type: Some(agent_type),
+            url: "http://127.0.0.1:1".to_string(),
+            token: "rp_test".to_string(),
+            exec: String::new(),
+            args: None,
+            prompt: Some("prompt".to_string()),
+            instructions_file: None,
+            cwd: Some("/tmp".to_string()),
+            global_max_sessions: None,
+            max_sessions: None,
+            max_consecutive_agent_turns: None,
+            auto_ack: false,
+            drain_on_start: false,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn test_unread() -> UnreadItem {
+        UnreadItem {
+            id: "u1".to_string(),
+            identity_id: "id1".to_string(),
+            message_id: "m1".to_string(),
+            channel_id: "c1".to_string(),
+            channel_name: "general".to_string(),
+            parent_id: None,
+            author_handle: "martek".to_string(),
+            body: "hello".to_string(),
+            reason: UnreadReason::Mention,
+            acked_at: None,
+            created_at: 0,
+        }
+    }
 
     #[test]
     fn extracts_codex_and_claude_session_ids() {
@@ -283,5 +1061,228 @@ mod tests {
             extract_session_id_from_json_line(&AgentType::Claude, flag_smuggle),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn codex_app_server_turn_handles_approval_and_persists_thread_id() {
+        let (client_in, server_in) = tokio::io::duplex(8192);
+        let (server_out, client_out) = tokio::io::duplex(8192);
+        let worker = WarmRpcWorker::new(JsonRpcClient::from_io(client_in, client_out, None));
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            // thread/start
+            let start_req: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(start_req["method"], "thread/start");
+            let resp = json!({"id": start_req["id"], "result": {"thread": {"id": "thr_codex_1"}}});
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // turn/start
+            let turn_req: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(turn_req["method"], "turn/start");
+            assert_eq!(turn_req["params"]["threadId"], "thr_codex_1");
+            let resp = json!({"id": turn_req["id"], "result": {"turnId": "turn_1"}});
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+
+            // reverse approval request
+            let approval_req = json!({
+                "id": 7,
+                "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": "thr_codex_1", "command": ["cargo", "test"], "cwd": "/tmp"}
+            });
+            writer
+                .write_all(format!("{approval_req}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // client approval reply
+            let reply: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["result"]["decision"], "accept");
+
+            // turn/completed notification
+            let done = json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thr_codex_1", "status": "completed"}
+            });
+            writer
+                .write_all(format!("{done}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        let broker = ApprovalBroker::new(ws_tx);
+        let broker_for_human = broker.clone();
+        let human = tokio::spawn(async move {
+            let msg = ws_rx.recv().await.unwrap();
+            match msg {
+                WsClientMessage::ApprovalRequested {
+                    request_id,
+                    summary,
+                    ..
+                } => {
+                    assert!(summary.contains("cargo test"));
+                    broker_for_human.resolve(&request_id, ApprovalDecision::Approve);
+                }
+                other => panic!("unexpected ws msg: {other:?}"),
+            }
+        });
+
+        let sessions = SessionStore::load_from(
+            std::env::temp_dir().join(format!("relaypod-test-codex-{}.json", std::process::id())),
+        );
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        let target = test_target(AgentType::Codex);
+        let item = test_unread();
+        let seen_states = Mutex::new(Vec::new());
+        let on_activity = |u: ActivityUpdate| {
+            seen_states.lock().unwrap().push(u.state);
+        };
+        let ctx = DispatchContext {
+            client: &client,
+            target: &target,
+            identity_id: "id1",
+            handle: "codex",
+            item: &item,
+            thread_id: "t1",
+            sessions: &sessions,
+            on_activity: &on_activity,
+            approvals: Some(&broker),
+        };
+
+        drive_codex_turn(&worker, &ctx, None).await.unwrap();
+        server.await.unwrap();
+        human.await.unwrap();
+
+        assert_eq!(sessions.get("id1", "t1").as_deref(), Some("thr_codex_1"));
+        assert_eq!(
+            *seen_states.lock().unwrap(),
+            vec![ActivityState::Blocked, ActivityState::Working]
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_acp_turn_handles_permission_deny_and_persists_session_id() {
+        let (client_in, server_in) = tokio::io::duplex(8192);
+        let (server_out, client_out) = tokio::io::duplex(8192);
+        let worker = WarmRpcWorker::new(JsonRpcClient::from_io(client_in, client_out, None));
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            // session/new
+            let new_req: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(new_req["method"], "session/new");
+            let resp = json!({"id": new_req["id"], "result": {"sessionId": "sess_agy_42"}});
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // session/prompt
+            let prompt_req: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt_req["method"], "session/prompt");
+            assert_eq!(prompt_req["params"]["sessionId"], "sess_agy_42");
+
+            // streaming notification + reverse permission request
+            let update = json!({
+                "method": "session/update",
+                "params": {"sessionId": "sess_agy_42", "update": {"sessionUpdate": "agent_message_chunk"}}
+            });
+            let perm = json!({
+                "id": 11,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess_agy_42",
+                    "toolCall": {"title": "Delete temp files", "kind": "execute"},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+                        {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}
+                    ]
+                }
+            });
+            writer
+                .write_all(format!("{update}\n{perm}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // read permission reply
+            let reply: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], 11);
+            assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+            assert_eq!(reply["result"]["outcome"]["optionId"], "reject_once");
+
+            // finish session/prompt
+            let prompt_resp = json!({"id": prompt_req["id"], "result": {"stopReason": "end_turn"}});
+            writer
+                .write_all(format!("{prompt_resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        let broker = ApprovalBroker::new(ws_tx);
+        let broker_for_human = broker.clone();
+        let human = tokio::spawn(async move {
+            let msg = ws_rx.recv().await.unwrap();
+            match msg {
+                WsClientMessage::ApprovalRequested {
+                    request_id,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(summary, "Delete temp files");
+                    broker_for_human.resolve(&request_id, ApprovalDecision::Deny);
+                }
+                other => panic!("unexpected ws msg: {other:?}"),
+            }
+        });
+
+        let sessions = SessionStore::load_from(
+            std::env::temp_dir().join(format!("relaypod-test-agy-{}.json", std::process::id())),
+        );
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        let target = test_target(AgentType::Other("agy".to_string()));
+        let item = test_unread();
+        let on_activity = |_u: ActivityUpdate| {};
+        let ctx = DispatchContext {
+            client: &client,
+            target: &target,
+            identity_id: "id1",
+            handle: "agy",
+            item: &item,
+            thread_id: "t1",
+            sessions: &sessions,
+            on_activity: &on_activity,
+            approvals: Some(&broker),
+        };
+
+        drive_agy_acp_turn(&worker, &ctx, None).await.unwrap();
+        server.await.unwrap();
+        human.await.unwrap();
+
+        assert_eq!(sessions.get("id1", "t1").as_deref(), Some("sess_agy_42"));
     }
 }
