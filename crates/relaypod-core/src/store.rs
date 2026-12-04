@@ -1182,6 +1182,9 @@ fn normalize_agent_config(raw: Option<AgentConfig>) -> CoreResult<Option<AgentCo
         runner,
         harness: normalize_optional_text(cfg.harness, MAX_AGENT_FIELD_LEN, "agent harness")?
             .map(|h| h.to_lowercase()),
+        model: normalize_optional_text(cfg.model, MAX_AGENT_FIELD_LEN, "agent model")?,
+        effort: cfg.effort,
+        permission_level: cfg.permission_level,
         args: normalize_optional_text(cfg.args, MAX_AGENT_ARGS_LEN, "agent args")?,
         exec: normalize_optional_text(cfg.exec, MAX_AGENT_ARGS_LEN, "agent exec")?,
         cwd: normalize_optional_text(cfg.cwd, MAX_AGENT_ARGS_LEN, "agent cwd")?,

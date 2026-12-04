@@ -189,6 +189,15 @@ struct IdentityUpdateArgs {
     /// Harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'pi'); pass "" to clear
     #[arg(long, alias = "agent-type")]
     harness: Option<String>,
+    /// Model override (e.g. 'claude-opus-4-6', 'gpt-5.3-codex'); pass "" to clear
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort level: 'low', 'medium', 'high', 'max'; pass "" to clear
+    #[arg(long)]
+    effort: Option<String>,
+    /// Permission level: 'ask', 'auto_edit', 'full_auto'; pass "" to clear
+    #[arg(long)]
+    permission_level: Option<String>,
     /// Extra CLI flags forwarded to the harness on new sessions; pass "" to clear
     #[arg(long)]
     args: Option<String>,
@@ -740,6 +749,9 @@ async fn main() -> Result<()> {
                         let cfg = AgentConfig {
                             runner: db_runner,
                             harness: db_harness,
+                            model: None,
+                            effort: None,
+                            permission_level: None,
                             args: args.clone(),
                             exec: db_exec,
                             cwd: db_cwd,
@@ -817,6 +829,9 @@ async fn main() -> Result<()> {
                         handle,
                         runner,
                         harness,
+                        model,
+                        effort,
+                        permission_level,
                         args,
                         exec,
                         cwd,
@@ -830,6 +845,9 @@ async fn main() -> Result<()> {
                     } = update_args.as_ref();
                     let has_config_change = runner.is_some()
                         || harness.is_some()
+                        || model.is_some()
+                        || effort.is_some()
+                        || permission_level.is_some()
                         || args.is_some()
                         || exec.is_some()
                         || cwd.is_some()
@@ -842,9 +860,20 @@ async fn main() -> Result<()> {
                         || description.is_some();
                     if handle.is_none() && !has_config_change {
                         return Err(anyhow!(
-                            "specify at least one field to update (e.g. --handle, --runner, --harness, --args, --cooldown-secs, --description)"
+                            "specify at least one field to update (e.g. --handle, --runner, --harness, --model, --effort, --permission-level, --args, --cooldown-secs, --description)"
                         ));
                     }
+
+                    let parsed_effort = match effort.as_deref() {
+                        None => None,
+                        Some(s) if s.trim().is_empty() => Some(None),
+                        Some(s) => Some(Some(s.parse().map_err(|e: String| anyhow!(e))?)),
+                    };
+                    let parsed_permission = match permission_level.as_deref() {
+                        None => None,
+                        Some(s) if s.trim().is_empty() => Some(None),
+                        Some(s) => Some(Some(s.parse().map_err(|e: String| anyhow!(e))?)),
+                    };
 
                     let agent_config = if has_config_change {
                         let all = client.list_identities().await?;
@@ -857,6 +886,10 @@ async fn main() -> Result<()> {
                         Some(AgentConfig {
                             runner: runner.clone().or(existing.runner),
                             harness: harness.clone().or(existing.harness),
+                            model: model.clone().or(existing.model),
+                            effort: parsed_effort.unwrap_or(existing.effort),
+                            permission_level: parsed_permission
+                                .unwrap_or(existing.permission_level),
                             args: args.clone().or(existing.args),
                             exec: exec.clone().or(existing.exec),
                             cwd: cwd.clone().or(existing.cwd),

@@ -31,6 +31,89 @@ impl FromStr for IdentityKind {
     }
 }
 
+/// Reasoning / thinking effort level for an AI agent harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl EffortLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl fmt::Display for EffortLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EffortLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "max" | "xhigh" => Ok(Self::Max),
+            other => Err(format!(
+                "invalid effort level '{other}' (expected low, medium, high, or max)"
+            )),
+        }
+    }
+}
+
+/// Permission / approval policy for an AI agent harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionLevel {
+    Ask,
+    AutoEdit,
+    FullAuto,
+}
+
+impl PermissionLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AutoEdit => "auto_edit",
+            Self::FullAuto => "full_auto",
+        }
+    }
+}
+
+impl fmt::Display for PermissionLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PermissionLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "ask" | "default" => Ok(Self::Ask),
+            "auto_edit" | "auto-edit" | "accept_edits" | "acceptedits" => Ok(Self::AutoEdit),
+            "full_auto" | "full-auto" | "yolo" | "skip" => Ok(Self::FullAuto),
+            other => Err(format!(
+                "invalid permission level '{other}' (expected ask, auto_edit, or full_auto)"
+            )),
+        }
+    }
+}
+
 /// JSON-serialized configuration and routing metadata for an AI agent identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -38,6 +121,12 @@ pub struct AgentConfig {
     pub runner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_level: Option<PermissionLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +153,9 @@ impl AgentConfig {
     pub fn is_empty(&self) -> bool {
         self.runner.is_none()
             && self.harness.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.permission_level.is_none()
             && self.args.is_none()
             && self.exec.is_none()
             && self.cwd.is_none()

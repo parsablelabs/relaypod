@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use relaypod_core::ApprovalDecision;
+use relaypod_core::{ApprovalDecision, EffortLevel, PermissionLevel};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -32,6 +32,9 @@ struct WorkerKey {
     identity_id: String,
     protocol: RpcProtocol,
     cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<EffortLevel>,
+    permission_level: Option<PermissionLevel>,
     args: Option<String>,
 }
 
@@ -217,6 +220,7 @@ fn resolved_cwd(ctx: &DispatchContext<'_>) -> String {
 struct ParsedRpcArgs {
     cli_flags: Vec<String>,
     model: Option<String>,
+    effort: Option<EffortLevel>,
 }
 
 fn parse_codex_app_server_args(args: &[String]) -> ParsedRpcArgs {
@@ -252,7 +256,11 @@ fn parse_codex_app_server_args(args: &[String]) -> ParsedRpcArgs {
         }
         i += 1;
     }
-    ParsedRpcArgs { cli_flags, model }
+    ParsedRpcArgs {
+        cli_flags,
+        model,
+        effort: None,
+    }
 }
 
 fn parse_agy_acp_args(args: &[String]) -> ParsedRpcArgs {
@@ -282,6 +290,7 @@ fn parse_agy_acp_args(args: &[String]) -> ParsedRpcArgs {
 
     let mut cli_flags = Vec::new();
     let mut model = None;
+    let mut effort = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -290,6 +299,13 @@ fn parse_agy_acp_args(args: &[String]) -> ParsedRpcArgs {
         } else if arg == "--model" {
             if let Some(val) = args.get(i + 1) {
                 model = Some(val.clone());
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--effort=") {
+            effort = val.parse().ok();
+        } else if arg == "--effort" {
+            if let Some(val) = args.get(i + 1) {
+                effort = val.parse().ok();
                 i += 1;
             }
         } else if VALUE_FLAGS.contains(&arg) {
@@ -307,8 +323,7 @@ fn parse_agy_acp_args(args: &[String]) -> ParsedRpcArgs {
             cli_flags.push(args[i].clone());
         } else if matches!(
             arg,
-            "--effort"
-                | "--mode"
+            "--mode"
                 | "--project"
                 | "--settings"
                 | "--input-format"
@@ -324,7 +339,11 @@ fn parse_agy_acp_args(args: &[String]) -> ParsedRpcArgs {
         }
         i += 1;
     }
-    ParsedRpcArgs { cli_flags, model }
+    ParsedRpcArgs {
+        cli_flags,
+        model,
+        effort,
+    }
 }
 
 async fn run_codex_rpc_turn(
@@ -336,6 +355,9 @@ async fn run_codex_rpc_turn(
         identity_id: ctx.identity_id.to_string(),
         protocol: RpcProtocol::CodexAppServer,
         cwd: ctx.target.cwd.clone(),
+        model: ctx.target.model.clone(),
+        effort: ctx.target.effort,
+        permission_level: ctx.target.permission_level,
         args: ctx.target.args.clone(),
     };
 
@@ -345,7 +367,26 @@ async fn run_codex_rpc_turn(
         .as_deref()
         .map(split_shell_words)
         .unwrap_or_default();
-    let parsed_args = parse_codex_app_server_args(&extra_args);
+    let mut parsed_args = parse_codex_app_server_args(&extra_args);
+    let effective_model = parsed_args
+        .model
+        .as_deref()
+        .or(ctx.target.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(eff) = ctx.target.effort {
+        let already_set = parsed_args
+            .cli_flags
+            .iter()
+            .any(|f| f.contains("model_reasoning_effort="));
+        if !already_set {
+            parsed_args.cli_flags.push("-c".into());
+            parsed_args.cli_flags.push(format!(
+                "model_reasoning_effort={}",
+                super::codex_effort_value(eff)
+            ));
+        }
+    }
 
     let worker = get_or_spawn_worker(pool, key.clone(), async {
         let mut cmd = Command::new(resolve_program("codex"));
@@ -386,8 +427,14 @@ async fn run_codex_rpc_turn(
     })
     .await?;
 
-    let result =
-        drive_codex_turn(&worker, ctx, existing_session, parsed_args.model.as_deref()).await;
+    let result = drive_codex_turn(
+        &worker,
+        ctx,
+        existing_session,
+        effective_model,
+        ctx.target.permission_level,
+    )
+    .await;
     if result.is_err() && !worker.rpc.is_alive() {
         evict_worker(pool, &key).await;
     }
@@ -473,6 +520,7 @@ async fn drive_codex_turn(
     ctx: &DispatchContext<'_>,
     existing_session: Option<&str>,
     model: Option<&str>,
+    permission_level: Option<PermissionLevel>,
 ) -> Result<(), String> {
     let cwd = resolved_cwd(ctx);
     let mut is_resume = existing_session.is_some();
@@ -499,12 +547,12 @@ async fn drive_codex_turn(
                         "codex thread/resume failed; starting fresh thread"
                     );
                     is_resume = false;
-                    start_codex_thread(worker, ctx, &cwd, model).await?
+                    start_codex_thread(worker, ctx, &cwd, model, permission_level).await?
                 }
             }
         }
     } else {
-        start_codex_thread(worker, ctx, &cwd, model).await?
+        start_codex_thread(worker, ctx, &cwd, model, permission_level).await?
     };
 
     let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
@@ -629,10 +677,20 @@ async fn start_codex_thread(
     ctx: &DispatchContext<'_>,
     cwd: &str,
     model: Option<&str>,
+    permission_level: Option<PermissionLevel>,
 ) -> Result<String, String> {
     let mut params = json!({ "cwd": cwd });
     if let Some(m) = model {
         params["model"] = json!(m);
+    }
+    if let Some(perm) = permission_level {
+        let (approval_policy, sandbox) = match perm {
+            PermissionLevel::Ask => ("on-request", "workspace-write"),
+            PermissionLevel::AutoEdit => ("on-failure", "workspace-write"),
+            PermissionLevel::FullAuto => ("never", "danger-full-access"),
+        };
+        params["approvalPolicy"] = json!(approval_policy);
+        params["sandbox"] = json!(sandbox);
     }
     let val = worker
         .rpc
@@ -761,6 +819,9 @@ async fn run_agy_acp_turn(
         identity_id: ctx.identity_id.to_string(),
         protocol: RpcProtocol::AgyAcp,
         cwd: ctx.target.cwd.clone(),
+        model: ctx.target.model.clone(),
+        effort: ctx.target.effort,
+        permission_level: ctx.target.permission_level,
         args: ctx.target.args.clone(),
     };
 
@@ -770,7 +831,24 @@ async fn run_agy_acp_turn(
         .as_deref()
         .map(split_shell_words)
         .unwrap_or_default();
-    let parsed_args = parse_agy_acp_args(&extra_args);
+    let mut parsed_args = parse_agy_acp_args(&extra_args);
+    let effective_model = parsed_args
+        .model
+        .as_deref()
+        .or(ctx.target.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_effort = parsed_args.effort.or(ctx.target.effort);
+    if ctx.target.permission_level == Some(PermissionLevel::FullAuto)
+        && !parsed_args
+            .cli_flags
+            .iter()
+            .any(|f| f == "--dangerously-skip-permissions")
+    {
+        parsed_args
+            .cli_flags
+            .push("--dangerously-skip-permissions".into());
+    }
 
     let worker = get_or_spawn_worker(pool, key.clone(), async {
         let mut cmd = Command::new(resolve_program("agy"));
@@ -808,8 +886,15 @@ async fn run_agy_acp_turn(
     })
     .await?;
 
-    let result =
-        drive_agy_acp_turn(&worker, ctx, existing_session, parsed_args.model.as_deref()).await;
+    let result = drive_agy_acp_turn(
+        &worker,
+        ctx,
+        existing_session,
+        effective_model,
+        effective_effort,
+        ctx.target.permission_level,
+    )
+    .await;
     if result.is_err() && !worker.rpc.is_alive() {
         evict_worker(pool, &key).await;
     }
@@ -821,6 +906,8 @@ async fn drive_agy_acp_turn(
     ctx: &DispatchContext<'_>,
     existing_session: Option<&str>,
     model: Option<&str>,
+    effort: Option<EffortLevel>,
+    permission_level: Option<PermissionLevel>,
 ) -> Result<(), String> {
     let cwd = resolved_cwd(ctx);
     let mut is_resume = existing_session.is_some();
@@ -853,12 +940,13 @@ async fn drive_agy_acp_turn(
                         "agy acp session/load failed; starting fresh session"
                     );
                     is_resume = false;
-                    start_agy_acp_session(worker, ctx, &cwd, model).await?
+                    start_agy_acp_session(worker, ctx, &cwd, model, effort, permission_level)
+                        .await?
                 }
             }
         }
     } else {
-        start_agy_acp_session(worker, ctx, &cwd, model).await?
+        start_agy_acp_session(worker, ctx, &cwd, model, effort, permission_level).await?
     };
 
     let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
@@ -918,11 +1006,13 @@ async fn drive_agy_acp_turn(
                     IncomingRpc::Request { id, method, params } => {
                         if method == "session/request_permission" {
                             let (summary, detail) = format_acp_permission(&params);
-                            let decision = if is_relaypod_mcp_approval(&params) {
+                            let decision = if is_relaypod_mcp_approval(&params)
+                                || permission_level == Some(PermissionLevel::FullAuto)
+                            {
                                 info!(
                                     handle = %ctx.handle,
                                     summary = %summary,
-                                    "Auto-approved RelayPod MCP permission request"
+                                    "Auto-approved Agy ACP permission request"
                                 );
                                 ApprovalDecision::ApproveForSession
                             } else {
@@ -1014,6 +1104,8 @@ async fn start_agy_acp_session(
     ctx: &DispatchContext<'_>,
     cwd: &str,
     model: Option<&str>,
+    effort: Option<EffortLevel>,
+    permission_level: Option<PermissionLevel>,
 ) -> Result<String, String> {
     let val = worker
         .rpc
@@ -1050,6 +1142,46 @@ async fn start_agy_acp_session(
                 model = %model_id,
                 error = %err,
                 "agy acp session/set_model failed; continuing with default model"
+            );
+        }
+    }
+    if let Some(eff) = effort {
+        if let Err(err) = worker
+            .rpc
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": sid,
+                    "configId": "thought_level",
+                    "value": eff.as_str(),
+                }),
+            )
+            .await
+        {
+            warn!(
+                handle = %ctx.handle,
+                effort = %eff,
+                error = %err,
+                "agy acp session/set_config_option (thought_level) failed; continuing with default effort"
+            );
+        }
+    }
+    if permission_level == Some(PermissionLevel::AutoEdit) {
+        if let Err(err) = worker
+            .rpc
+            .call(
+                "session/set_mode",
+                json!({
+                    "sessionId": sid,
+                    "modeId": "auto_edit",
+                }),
+            )
+            .await
+        {
+            warn!(
+                handle = %ctx.handle,
+                error = %err,
+                "agy acp session/set_mode (auto_edit) failed; continuing with default mode"
             );
         }
     }
@@ -1225,12 +1357,20 @@ async fn run_managed_agent_oneshot(
 ) -> Result<(), String> {
     let is_resume = existing_session.is_some();
     let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
-    let extra_args = ctx
+    let raw_extra_args = ctx
         .target
         .args
         .as_deref()
         .map(split_shell_words)
         .unwrap_or_default();
+    let mut extra_args = super::structured_cli_args(
+        Some(agent_type),
+        ctx.target.model.as_deref(),
+        ctx.target.effort,
+        ctx.target.permission_level,
+        &raw_extra_args,
+    );
+    extra_args.extend(raw_extra_args);
 
     let mut cmd = match agent_type {
         AgentType::Codex => {
@@ -1394,6 +1534,9 @@ mod tests {
             label: "test".to_string(),
             runner: RunnerKind::Exec,
             agent_type: Some(agent_type),
+            model: None,
+            effort: None,
+            permission_level: None,
             url: "http://127.0.0.1:1".to_string(),
             token: "rp_test".to_string(),
             exec: String::new(),
@@ -1551,7 +1694,9 @@ mod tests {
             approvals: Some(&broker),
         };
 
-        drive_codex_turn(&worker, &ctx, None, None).await.unwrap();
+        drive_codex_turn(&worker, &ctx, None, None, None)
+            .await
+            .unwrap();
         server.await.unwrap();
         human.await.unwrap();
 
@@ -1665,7 +1810,9 @@ mod tests {
             approvals: Some(&broker),
         };
 
-        drive_agy_acp_turn(&worker, &ctx, None, None).await.unwrap();
+        drive_agy_acp_turn(&worker, &ctx, None, None, None, None)
+            .await
+            .unwrap();
         server.await.unwrap();
         human.await.unwrap();
 
@@ -1679,6 +1826,7 @@ mod tests {
         );
         let agy = parse_agy_acp_args(&agy_raw);
         assert_eq!(agy.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(agy.effort, Some(EffortLevel::High));
         assert_eq!(agy.cli_flags, vec!["--sandbox", "--add-dir", "/tmp/extra"]);
 
         let codex_raw = split_shell_words(
@@ -1748,5 +1896,73 @@ mod tests {
         assert!(!exec.progress_aware(&shell_target));
         assert!(!herdr.progress_aware(&codex_target));
         assert!(!herdr.progress_aware(&agy_target));
+    }
+
+    #[test]
+    fn structured_cli_args_translates_and_respects_explicit_overrides() {
+        let claude = super::super::structured_cli_args(
+            Some(&AgentType::Claude),
+            Some("claude-opus-4-6"),
+            Some(EffortLevel::High),
+            Some(PermissionLevel::AutoEdit),
+            &[],
+        );
+        assert_eq!(
+            claude,
+            vec![
+                "--model",
+                "claude-opus-4-6",
+                "--effort",
+                "high",
+                "--permission-mode",
+                "acceptEdits",
+            ]
+        );
+
+        let claude_overridden = super::super::structured_cli_args(
+            Some(&AgentType::Claude),
+            Some("claude-opus-4-6"),
+            Some(EffortLevel::High),
+            Some(PermissionLevel::FullAuto),
+            &split_shell_words("--model claude-sonnet-4-6 --permission-mode plan"),
+        );
+        assert_eq!(claude_overridden, vec!["--effort", "high"]);
+
+        let codex = super::super::structured_cli_args(
+            Some(&AgentType::Codex),
+            Some("gpt-5.3-codex"),
+            Some(EffortLevel::Max),
+            Some(PermissionLevel::FullAuto),
+            &[],
+        );
+        assert_eq!(
+            codex,
+            vec![
+                "--model",
+                "gpt-5.3-codex",
+                "-c",
+                "model_reasoning_effort=xhigh",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ]
+        );
+
+        let agy = super::super::structured_cli_args(
+            Some(&AgentType::Other("agy".into())),
+            Some("gemini-4"),
+            Some(EffortLevel::Medium),
+            Some(PermissionLevel::AutoEdit),
+            &[],
+        );
+        assert_eq!(
+            agy,
+            vec![
+                "--model",
+                "gemini-4",
+                "--effort",
+                "medium",
+                "--mode",
+                "auto_edit",
+            ]
+        );
     }
 }

@@ -12,7 +12,8 @@ use relaypod_client::{
 };
 use relaypod_core::{
     ActivityState, AgentConfig, ApprovalDecision, ApprovalRequest, Channel, CreatedIdentity,
-    Identity, IdentityKind, Message, UpdateChannelRequest, UpdateIdentityRequest,
+    EffortLevel, Identity, IdentityKind, Message, PermissionLevel, UpdateChannelRequest,
+    UpdateIdentityRequest,
 };
 use shadcn_egui::components::alert::{Alert, AlertVariant};
 use shadcn_egui::components::badge::{Badge, BadgeVariant};
@@ -92,6 +93,9 @@ struct AgentEditDraft {
     handle: String,
     runner: String,
     harness: String,
+    model: String,
+    effort: Option<EffortLevel>,
+    permission_level: Option<PermissionLevel>,
     args: String,
     exec: String,
     cwd: String,
@@ -117,6 +121,9 @@ impl AgentEditDraft {
             handle: String::new(),
             runner: "herdr".to_string(),
             harness: String::new(),
+            model: String::new(),
+            effort: None,
+            permission_level: None,
             args: String::new(),
             exec: String::new(),
             cwd: String::new(),
@@ -139,6 +146,9 @@ impl AgentEditDraft {
                 .and_then(|c| c.runner.clone())
                 .unwrap_or_else(|| "herdr".to_string()),
             harness: cfg.and_then(|c| c.harness.clone()).unwrap_or_default(),
+            model: cfg.and_then(|c| c.model.clone()).unwrap_or_default(),
+            effort: cfg.and_then(|c| c.effort),
+            permission_level: cfg.and_then(|c| c.permission_level),
             args: cfg.and_then(|c| c.args.clone()).unwrap_or_default(),
             exec: cfg.and_then(|c| c.exec.clone()).unwrap_or_default(),
             cwd: cfg.and_then(|c| c.cwd.clone()).unwrap_or_default(),
@@ -196,9 +206,17 @@ impl AgentEditDraft {
         } else {
             Some(self.cwd.clone())
         };
+        let model = if self.model.trim().is_empty() {
+            None
+        } else {
+            Some(self.model.clone())
+        };
         AgentConfig {
             runner: Some(self.runner.clone()),
             harness: Some(self.harness.clone()),
+            model,
+            effort: self.effort,
+            permission_level: self.permission_level,
             args,
             exec: Some(self.exec.clone()),
             cwd,
@@ -242,6 +260,65 @@ impl AgentEditDraft {
         });
 
         ui.add_space(10.0);
+        form_field(ui, "Model (optional)", |ui| {
+            ui.add(
+                Input::new(&mut self.model)
+                    .hint("e.g. claude-opus-4-6, gpt-5.3-codex")
+                    .max_width(f32::INFINITY),
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add(ShadcnLabel::new("Effort"));
+            ui.add_space(6.0);
+            let effort_labels = ["Default", "Low", "Medium", "High", "Max"];
+            let mut effort_idx = match self.effort {
+                None => 0,
+                Some(EffortLevel::Low) => 1,
+                Some(EffortLevel::Medium) => 2,
+                Some(EffortLevel::High) => 3,
+                Some(EffortLevel::Max) => 4,
+            };
+            let effort_id = format!("{id_prefix}_effort");
+            if ui
+                .add(Select::new(&effort_id, &mut effort_idx, &effort_labels).size(SelectSize::Sm))
+                .changed()
+            {
+                self.effort = match effort_idx {
+                    1 => Some(EffortLevel::Low),
+                    2 => Some(EffortLevel::Medium),
+                    3 => Some(EffortLevel::High),
+                    4 => Some(EffortLevel::Max),
+                    _ => None,
+                };
+            }
+
+            ui.add_space(12.0);
+            ui.add(ShadcnLabel::new("Permissions"));
+            ui.add_space(6.0);
+            let perm_labels = ["Default", "Ask", "Auto-edit", "Full auto"];
+            let mut perm_idx = match self.permission_level {
+                None => 0,
+                Some(PermissionLevel::Ask) => 1,
+                Some(PermissionLevel::AutoEdit) => 2,
+                Some(PermissionLevel::FullAuto) => 3,
+            };
+            let perm_id = format!("{id_prefix}_permissions");
+            if ui
+                .add(Select::new(&perm_id, &mut perm_idx, &perm_labels).size(SelectSize::Sm))
+                .changed()
+            {
+                self.permission_level = match perm_idx {
+                    1 => Some(PermissionLevel::Ask),
+                    2 => Some(PermissionLevel::AutoEdit),
+                    3 => Some(PermissionLevel::FullAuto),
+                    _ => None,
+                };
+            }
+        });
+
+        ui.add_space(10.0);
         form_field(ui, "Description", |ui| {
             ui.add(
                 Input::new(&mut self.description)
@@ -254,14 +331,14 @@ impl AgentEditDraft {
         form_field(
             ui,
             if is_create {
-                "Args (leave empty for harness default)"
+                "Extra args (optional, power users)"
             } else {
-                "Args (passed to harness on new sessions)"
+                "Extra args (passed to harness on new sessions)"
             },
             |ui| {
                 ui.add(
                     Input::new(&mut self.args)
-                        .hint("e.g. --model claude-opus-4-6")
+                        .hint("Additional CLI flags for this harness")
                         .max_width(f32::INFINITY),
                 );
             },
@@ -2582,6 +2659,20 @@ fn format_agent_config_tooltip(cfg: &AgentConfig) -> String {
     }
     if let Some(ref h) = cfg.harness {
         lines.push(format!("Harness: {h}"));
+    }
+    if let Some(ref m) = cfg.model {
+        lines.push(format!("Model: {m}"));
+    }
+    if let Some(e) = cfg.effort {
+        lines.push(format!("Effort: {e}"));
+    }
+    if let Some(p) = cfg.permission_level {
+        let label = match p {
+            PermissionLevel::Ask => "ask",
+            PermissionLevel::AutoEdit => "auto-edit",
+            PermissionLevel::FullAuto => "full-auto",
+        };
+        lines.push(format!("Permissions: {label}"));
     }
     if let Some(ref d) = cfg.description {
         lines.push(format!("Role: {d}"));

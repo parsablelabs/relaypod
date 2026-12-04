@@ -7,7 +7,10 @@ pub mod supervisor;
 
 use crate::{run_live_ws_loop_with_outgoing, RelayPodClient, DEFAULT_PING_INTERVAL};
 use anyhow::{anyhow, Context, Result};
-use relaypod_core::{ActivityState, AgentConfig, Channel, UnreadItem, WsClientMessage, WsEvent};
+use relaypod_core::{
+    ActivityState, AgentConfig, Channel, EffortLevel, PermissionLevel, UnreadItem, WsClientMessage,
+    WsEvent,
+};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -123,6 +126,9 @@ pub struct ResolvedTarget {
     pub label: String,
     pub runner: RunnerKind,
     pub agent_type: Option<AgentType>,
+    pub model: Option<String>,
+    pub effort: Option<EffortLevel>,
+    pub permission_level: Option<PermissionLevel>,
     pub url: String,
     pub token: String,
     pub exec: String,
@@ -466,6 +472,9 @@ pub(crate) fn resolve_watch_plan(opts: &WatchOptions) -> Result<ResolvedWatchPla
                     label: "cli".to_string(),
                     runner: RunnerKind::Exec,
                     agent_type: None,
+                    model: None,
+                    effort: None,
+                    permission_level: None,
                     url: opts.default_url.clone(),
                     token,
                     exec: exec_cmd.clone(),
@@ -542,6 +551,9 @@ pub(crate) fn resolve_watch_plan(opts: &WatchOptions) -> Result<ResolvedWatchPla
             label: name,
             runner,
             agent_type: None,
+            model: None,
+            effort: None,
+            permission_level: None,
             url: url.clone(),
             token,
             exec,
@@ -589,6 +601,15 @@ fn apply_server_agent_config(
             if let Some(parsed) = AgentType::parse(h) {
                 effective.agent_type = Some(parsed);
             }
+        }
+        if let Some(ref model) = cfg.model {
+            effective.model = Some(model.clone());
+        }
+        if let Some(effort) = cfg.effort {
+            effective.effort = Some(effort);
+        }
+        if let Some(permission_level) = cfg.permission_level {
+            effective.permission_level = Some(permission_level);
         }
         if let Some(ref args) = cfg.args {
             effective.args = Some(args.clone());
@@ -639,6 +660,190 @@ fn format_runner_and_harness(target: &ResolvedTarget) -> (Option<String>, Option
         .as_ref()
         .map(|at| at.as_herdr_kind().to_string());
     (Some(runner.to_string()), harness)
+}
+
+pub(crate) fn codex_effort_value(effort: EffortLevel) -> &'static str {
+    match effort {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Max => "xhigh",
+    }
+}
+
+fn args_contain_flag(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        flags
+            .iter()
+            .any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
+    })
+}
+
+fn args_contain_codex_config_key(args: &[String], key: &str) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-c" | "--config") {
+            if let Some(val) = args.get(i + 1) {
+                if val.starts_with(&format!("{key}=")) {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--config=") {
+            if val.starts_with(&format!("{key}=")) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Translates structured `model`, `effort`, and `permission_level` settings into
+/// harness-native CLI flags, skipping any setting already explicitly supplied in `existing_args`.
+pub(crate) fn structured_cli_args(
+    agent_type: Option<&AgentType>,
+    model: Option<&str>,
+    effort: Option<EffortLevel>,
+    permission_level: Option<PermissionLevel>,
+    existing_args: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let model = model.map(str::trim).filter(|s| !s.is_empty());
+
+    match agent_type {
+        Some(AgentType::Claude) => {
+            if let Some(m) = model {
+                if !args_contain_flag(existing_args, &["--model", "-m"]) {
+                    out.push("--model".into());
+                    out.push(m.into());
+                }
+            }
+            if let Some(eff) = effort {
+                if !args_contain_flag(existing_args, &["--effort"]) {
+                    out.push("--effort".into());
+                    out.push(eff.as_str().into());
+                }
+            }
+            if let Some(perm) = permission_level {
+                if !args_contain_flag(
+                    existing_args,
+                    &["--permission-mode", "--dangerously-skip-permissions"],
+                ) {
+                    match perm {
+                        PermissionLevel::Ask => {
+                            out.push("--permission-mode".into());
+                            out.push("default".into());
+                        }
+                        PermissionLevel::AutoEdit => {
+                            out.push("--permission-mode".into());
+                            out.push("acceptEdits".into());
+                        }
+                        PermissionLevel::FullAuto => {
+                            out.push("--dangerously-skip-permissions".into());
+                        }
+                    }
+                }
+            }
+        }
+        Some(AgentType::Codex) => {
+            if let Some(m) = model {
+                if !args_contain_flag(existing_args, &["--model", "-m"]) {
+                    out.push("--model".into());
+                    out.push(m.into());
+                }
+            }
+            if let Some(eff) = effort {
+                if !args_contain_codex_config_key(existing_args, "model_reasoning_effort") {
+                    out.push("-c".into());
+                    out.push(format!(
+                        "model_reasoning_effort={}",
+                        codex_effort_value(eff)
+                    ));
+                }
+            }
+            if let Some(perm) = permission_level {
+                if !args_contain_flag(
+                    existing_args,
+                    &[
+                        "-a",
+                        "--ask-for-approval",
+                        "--full-auto",
+                        "--dangerously-bypass-approvals-and-sandbox",
+                    ],
+                ) {
+                    match perm {
+                        PermissionLevel::Ask => {
+                            out.push("-a".into());
+                            out.push("on-request".into());
+                        }
+                        PermissionLevel::AutoEdit => {
+                            out.push("-a".into());
+                            out.push("on-failure".into());
+                        }
+                        PermissionLevel::FullAuto => {
+                            out.push("--dangerously-bypass-approvals-and-sandbox".into());
+                        }
+                    }
+                }
+            }
+        }
+        Some(AgentType::Other(kind)) if kind.eq_ignore_ascii_case("agy") => {
+            if let Some(m) = model {
+                if !args_contain_flag(existing_args, &["--model", "-m"]) {
+                    out.push("--model".into());
+                    out.push(m.into());
+                }
+            }
+            if let Some(eff) = effort {
+                if !args_contain_flag(existing_args, &["--effort"]) {
+                    out.push("--effort".into());
+                    out.push(eff.as_str().into());
+                }
+            }
+            if let Some(perm) = permission_level {
+                if !args_contain_flag(existing_args, &["--mode", "--dangerously-skip-permissions"])
+                {
+                    match perm {
+                        PermissionLevel::Ask => {}
+                        PermissionLevel::AutoEdit => {
+                            out.push("--mode".into());
+                            out.push("auto_edit".into());
+                        }
+                        PermissionLevel::FullAuto => {
+                            out.push("--dangerously-skip-permissions".into());
+                        }
+                    }
+                }
+            }
+        }
+        Some(AgentType::Other(kind)) if kind.eq_ignore_ascii_case("gemini") => {
+            if let Some(m) = model {
+                if !args_contain_flag(existing_args, &["--model", "-m"]) {
+                    out.push("--model".into());
+                    out.push(m.into());
+                }
+            }
+            if permission_level == Some(PermissionLevel::FullAuto)
+                && !args_contain_flag(existing_args, &["--yolo", "-y"])
+            {
+                out.push("--yolo".into());
+            }
+        }
+        _ => {
+            if let Some(m) = model {
+                if !args_contain_flag(existing_args, &["--model", "-m"]) {
+                    out.push("--model".into());
+                    out.push(m.into());
+                }
+            }
+        }
+    }
+
+    out
 }
 
 #[derive(Default)]
@@ -1961,6 +2166,9 @@ mod tests {
             label: "codex".into(),
             runner: RunnerKind::Herdr,
             agent_type: Some(AgentType::Codex),
+            model: None,
+            effort: None,
+            permission_level: None,
             url: "http://127.0.0.1:8787".into(),
             token: "rp_test".into(),
             exec: String::new(),

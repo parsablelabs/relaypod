@@ -624,12 +624,20 @@ async fn spawn_herdr_agent_pane(ctx: &DispatchContext<'_>, kind: &str) -> Result
 
     let pane_id = create_herdr_pane(ctx.target.cwd.as_deref(), &label, &env_args).await?;
 
-    let extra_args = ctx
+    let raw_extra_args = ctx
         .target
         .args
         .as_deref()
         .map(split_shell_words)
         .unwrap_or_default();
+    let mut extra_args = super::structured_cli_args(
+        ctx.target.agent_type.as_ref(),
+        ctx.target.model.as_deref(),
+        ctx.target.effort,
+        ctx.target.permission_level,
+        &raw_extra_args,
+    );
+    extra_args.extend(raw_extra_args);
 
     let mut start_args: Vec<String> = vec![
         "agent".into(),
@@ -1372,6 +1380,9 @@ mod tests {
             label: "codex-local".into(),
             runner: super::super::RunnerKind::Herdr,
             agent_type: Some(super::super::AgentType::Codex),
+            model: None,
+            effort: None,
+            permission_level: None,
             url: "http://127.0.0.1:8787".into(),
             token: "rp_test".into(),
             exec: String::new(),
