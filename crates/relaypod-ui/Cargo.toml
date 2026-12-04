@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
+shadcn-egui.workspace = true
 relaypod-client = { path = "../relaypod-client" }
 relaypod-core = { path = "../relaypod-core" }
 tracing.workspace = true

@@ -1,8 +1,11 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use eframe::egui;
 use egui::text::LayoutJob;
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextFormat};
+use shadcn_egui::components::separator::Separator;
+use shadcn_egui::Theme;
 
 /// Renders a subset of Markdown (headings, fenced code blocks, blockquotes,
 /// bullet/numbered lists, horizontal rules, inline code, bold, italic,
@@ -41,7 +44,7 @@ pub fn render_markdown(ui: &mut egui::Ui, text: &str) {
 
         // Horizontal rule
         if is_horizontal_rule(trimmed) {
-            ui.separator();
+            ui.add(Separator::new());
             i += 1;
             continue;
         }
@@ -140,21 +143,14 @@ fn parse_ordered_item(line: &str) -> Option<(String, &str)> {
 }
 
 fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str) {
-    let bg = if ui.visuals().dark_mode {
-        Color32::from_rgb(20, 22, 27)
-    } else {
-        Color32::from_rgb(238, 240, 244)
-    };
-    let border = if ui.visuals().dark_mode {
-        Color32::from_rgb(50, 55, 66)
-    } else {
-        Color32::from_rgb(210, 214, 222)
-    };
+    let theme = Theme::current(ui.ctx());
+    let palette = theme.palette();
+    let radius = theme.radius_md().round().clamp(0.0, u8::MAX as f32) as u8;
 
     egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(8))
+        .fill(palette.muted)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(radius))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -163,7 +159,7 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str) {
                     egui::RichText::new(lang)
                         .size(10.5)
                         .monospace()
-                        .color(ui.visuals().weak_text_color()),
+                        .color(palette.muted_foreground),
                 );
                 ui.add_space(2.0);
             }
@@ -172,7 +168,7 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str) {
                     egui::RichText::new(code)
                         .monospace()
                         .size(12.5)
-                        .color(ui.visuals().strong_text_color()),
+                        .color(palette.foreground),
                 )
                 .wrap(),
             );
@@ -180,12 +176,10 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str) {
 }
 
 fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) {
-    let accent = Color32::from_rgb(99, 132, 189);
-    let bg = if ui.visuals().dark_mode {
-        Color32::from_rgba_unmultiplied(99, 132, 189, 18)
-    } else {
-        Color32::from_rgba_unmultiplied(99, 132, 189, 24)
-    };
+    let theme = Theme::current(ui.ctx());
+    let palette = theme.palette();
+    let accent = palette.ring;
+    let bg = palette.muted.gamma_multiply(0.6);
 
     let resp = egui::Frame::new()
         .fill(bg)
@@ -198,7 +192,7 @@ fn render_blockquote(ui: &mut egui::Ui, lines: &[&str]) {
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let color = ui.visuals().weak_text_color();
+            let color = palette.muted_foreground;
             for line in lines {
                 render_inline_text(ui, line, 13.0, color, false);
             }
@@ -227,7 +221,7 @@ fn render_list_item(ui: &mut egui::Ui, marker: &str, content: &str) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinkSpan {
-    section_index: usize,
+    char_range: Range<usize>,
     url: String,
 }
 
@@ -245,7 +239,7 @@ fn render_inline_text(
     }
 
     job.wrap.max_width = ui.available_width().max(1.0);
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
     let resp = ui.add(egui::Label::new(Arc::clone(&galley)).sense(egui::Sense::click()));
 
     let pointer_pos = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
@@ -270,21 +264,22 @@ fn hit_test_link<'a>(
     local_pos: egui::Vec2,
 ) -> Option<&'a str> {
     let pos = local_pos.to_pos2();
+    let mut row_char_start = 0usize;
     for row in &galley.rows {
-        if !row.rect.contains(pos) {
-            continue;
-        }
-        for glyph in &row.glyphs {
-            let left = glyph.pos.x;
-            let right = left + glyph.advance_width;
-            if pos.x >= left && pos.x <= right {
-                let sec = glyph.section_index as usize;
-                return links
-                    .iter()
-                    .find(|link| link.section_index == sec)
-                    .map(|link| link.url.as_str());
+        if row.rect().contains(pos) {
+            for (idx, glyph) in row.glyphs.iter().enumerate() {
+                let left = glyph.pos.x;
+                let right = left + glyph.advance_width;
+                if pos.x >= left && pos.x <= right {
+                    let char_idx = row_char_start + idx;
+                    return links
+                        .iter()
+                        .find(|link| link.char_range.contains(&char_idx))
+                        .map(|link| link.url.as_str());
+                }
             }
         }
+        row_char_start += row.glyphs.len() + usize::from(row.ends_with_newline);
     }
     None
 }
@@ -540,11 +535,12 @@ fn build_inline_job(
         if bytes[i] == b'[' {
             if let Some((label, url, consumed)) = parse_markdown_link(&text[i..]) {
                 flush_plain(&mut job, plain_start, i);
-                let section_index = job.sections.len();
                 if is_openable_url(url) {
+                    let char_start = job.text.chars().count();
+                    let char_end = char_start + label.chars().count();
                     job.append(label, 0.0, link_fmt.clone());
                     links.push(LinkSpan {
-                        section_index,
+                        char_range: char_start..char_end,
                         url: url.to_string(),
                     });
                 } else {
@@ -562,10 +558,11 @@ fn build_inline_job(
             if prev_ok {
                 if let Some(url) = match_bare_url(&text[i..]) {
                     flush_plain(&mut job, plain_start, i);
-                    let section_index = job.sections.len();
+                    let char_start = job.text.chars().count();
+                    let char_end = char_start + url.chars().count();
                     job.append(url, 0.0, link_fmt.clone());
                     links.push(LinkSpan {
-                        section_index,
+                        char_range: char_start..char_end,
                         url: url.to_string(),
                     });
                     i += url.len();
@@ -686,41 +683,38 @@ mod tests {
         let mut plain_pos: Option<egui::Pos2> = None;
 
         // First frame: measure where the plain text and link glyphs land.
-        let _ = ctx.run(
+        ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let text = "See https://example.com/docs for details";
                     let (mut job, links) =
                         build_inline_job(ui, text, 13.5, ui.visuals().text_color(), false);
                     assert_eq!(links.len(), 1);
                     assert_eq!(links[0].url, "https://example.com/docs");
                     job.wrap.max_width = ui.available_width().max(1.0);
-                    let galley = ui.fonts(|f| f.layout_job(job));
+                    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
                     let resp = ui.add(egui::Label::new(Arc::clone(&galley)));
                     let row = &galley.rows[0];
-                    if let Some(g) = row
-                        .glyphs
-                        .iter()
-                        .find(|g| g.section_index as usize == links[0].section_index)
-                    {
+                    if let Some(g) = row.glyphs.get(links[0].char_range.start) {
                         link_center = Some(egui::pos2(
                             resp.rect.min.x + g.pos.x + g.advance_width * 0.5,
-                            resp.rect.min.y + row.rect.center().y,
+                            resp.rect.min.y + row.rect().center().y,
                         ));
                     }
                     if let Some(g) = row.glyphs.first() {
                         plain_pos = Some(egui::pos2(
                             resp.rect.min.x + g.pos.x + g.advance_width * 0.5,
-                            resp.rect.min.y + row.rect.center().y,
+                            resp.rect.min.y + row.rect().center().y,
                         ));
                     }
                 });
             },
-        );
+        )
+        .drop_without_applying_deltas();
 
         let click_link = link_center.expect("expected link glyph position");
         let click_plain = plain_pos.expect("expected plain glyph position");
@@ -728,7 +722,7 @@ mod tests {
         let click_at = |pos: egui::Pos2| -> Vec<String> {
             let mut opened = Vec::new();
             for pressed in [true, false] {
-                let out = ctx.run(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         events: vec![
@@ -742,12 +736,13 @@ mod tests {
                         ],
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
                             render_markdown(ui, "See https://example.com/docs for details");
                         });
                     },
                 );
+                out.textures_delta.clear();
                 for cmd in out.platform_output.commands {
                     if let egui::OutputCommand::OpenUrl(open) = cmd {
                         opened.push(open.url);

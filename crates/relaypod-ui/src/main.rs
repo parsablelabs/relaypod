@@ -14,6 +14,19 @@ use relaypod_core::{
     ActivityState, AgentConfig, ApprovalDecision, ApprovalRequest, Channel, CreatedIdentity,
     Identity, IdentityKind, Message, UpdateChannelRequest, UpdateIdentityRequest,
 };
+use shadcn_egui::components::alert::{Alert, AlertVariant};
+use shadcn_egui::components::badge::{Badge, BadgeVariant};
+use shadcn_egui::components::button::{Button as ShadcnButton, ButtonSize, ButtonVariant};
+use shadcn_egui::components::card::{card_content, Card};
+use shadcn_egui::components::checkbox::Checkbox;
+use shadcn_egui::components::dialog::{footer as dialog_footer, Dialog};
+use shadcn_egui::components::input::Input;
+use shadcn_egui::components::label::Label as ShadcnLabel;
+use shadcn_egui::components::select::{Select, SelectSize};
+use shadcn_egui::components::separator::Separator;
+use shadcn_egui::components::textarea::Textarea;
+use shadcn_egui::icons::lucide;
+use shadcn_egui::Theme as ShadcnTheme;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 
@@ -196,99 +209,115 @@ impl AgentEditDraft {
     fn render_fields(&mut self, ui: &mut egui::Ui, id_prefix: &str, is_create: bool) {
         let cooldown_valid = self.cooldown_valid();
         let max_sessions_valid = self.max_sessions_valid();
+        let palette = *ShadcnTheme::current(ui.ctx()).palette();
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Runner");
-            egui::ComboBox::from_id_salt(format!("{id_prefix}_runner"))
-                .selected_text(&self.runner)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.runner, "herdr".to_string(), "herdr");
-                    ui.selectable_value(&mut self.runner, "exec".to_string(), "exec");
-                });
+            ui.add(ShadcnLabel::new("Runner"));
+            let runners = ["herdr", "exec"];
+            let mut selected = usize::from(self.runner != "herdr");
+            let select_id = format!("{id_prefix}_runner");
+            if ui
+                .add(Select::new(&select_id, &mut selected, &runners).size(SelectSize::Sm))
+                .changed()
+            {
+                self.runner = runners[selected].to_string();
+            }
         });
 
-        ui.label("Harness");
+        ui.add_space(4.0);
+        ui.add(ShadcnLabel::new("Harness"));
         ui.add(
-            egui::TextEdit::singleline(&mut self.harness)
-                .hint_text("claude, codex, gemini, agy, pi...")
-                .desired_width(f32::INFINITY),
+            Input::new(&mut self.harness)
+                .hint("claude, codex, gemini, agy, pi...")
+                .max_width(f32::INFINITY),
         );
-        ui.label("Description");
+        ui.add_space(4.0);
+        ui.add(ShadcnLabel::new("Description"));
         ui.add(
-            egui::TextEdit::singleline(&mut self.description)
-                .hint_text("Role / capabilities for routing")
-                .desired_width(f32::INFINITY),
+            Input::new(&mut self.description)
+                .hint("Role / capabilities for routing")
+                .max_width(f32::INFINITY),
         );
-        ui.label(if is_create {
+        ui.add_space(4.0);
+        ui.add(ShadcnLabel::new(if is_create {
             "Args (leave empty for harness default)"
         } else {
             "Args (passed to harness on new sessions)"
-        });
+        }));
         ui.add(
-            egui::TextEdit::singleline(&mut self.args)
-                .hint_text("e.g. --model claude-opus-4-6")
-                .desired_width(f32::INFINITY),
+            Input::new(&mut self.args)
+                .hint("e.g. --model claude-opus-4-6")
+                .max_width(f32::INFINITY),
         );
-        ui.label("Working directory (cwd)");
+        ui.add_space(4.0);
+        ui.add(ShadcnLabel::new("Working directory (cwd)"));
         ui.add(
-            egui::TextEdit::singleline(&mut self.cwd)
-                .hint_text("<data_dir>/workspace (from config.yaml)")
-                .desired_width(f32::INFINITY),
+            Input::new(&mut self.cwd)
+                .hint("<data_dir>/workspace (from config.yaml)")
+                .max_width(f32::INFINITY),
         );
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         egui::CollapsingHeader::new("Advanced options")
             .id_salt(format!("{id_prefix}_advanced"))
             .show(ui, |ui| {
                 if self.runner != "herdr" {
-                    ui.label("Custom exec command (optional)");
+                    ui.add(ShadcnLabel::new("Custom exec command (optional)"));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.exec)
-                            .hint_text("Only needed for custom harnesses")
-                            .desired_width(f32::INFINITY),
+                        Input::new(&mut self.exec)
+                            .hint("Only needed for custom harnesses")
+                            .max_width(f32::INFINITY),
                     );
+                    ui.add_space(4.0);
                 }
                 ui.horizontal(|ui| {
-                    ui.label("Cooldown (secs):");
+                    ui.add(ShadcnLabel::new("Cooldown (secs):"));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.cooldown_secs)
-                            .hint_text("0")
-                            .desired_width(64.0),
+                        Input::new(&mut self.cooldown_secs)
+                            .hint("0")
+                            .invalid(!cooldown_valid)
+                            .max_width(64.0),
                     );
-                    ui.label("Max sessions:");
+                    ui.add(ShadcnLabel::new("Max sessions:"));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.max_sessions)
-                            .hint_text("∞")
-                            .desired_width(64.0),
+                        Input::new(&mut self.max_sessions)
+                            .hint("∞")
+                            .invalid(!max_sessions_valid)
+                            .max_width(64.0),
                     );
                 });
                 if !cooldown_valid {
                     ui.colored_label(
-                        Color32::LIGHT_RED,
+                        palette.destructive,
                         "Cooldown must be a non-negative integer.",
                     );
                 }
                 if !max_sessions_valid {
                     ui.colored_label(
-                        Color32::LIGHT_RED,
+                        palette.destructive,
                         "Max sessions must be a non-negative integer.",
                     );
                 }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.auto_ack, "Auto-ack on exit 0");
-                    ui.checkbox(&mut self.drain_on_start, "Drain unread on start");
+                    ui.add(Checkbox::new(&mut self.auto_ack));
+                    ui.add(ShadcnLabel::new("Auto-ack on exit 0"));
+                    ui.add_space(8.0);
+                    ui.add(Checkbox::new(&mut self.drain_on_start));
+                    ui.add(ShadcnLabel::new("Drain unread on start"));
                 });
-                ui.label("Instructions file");
+                ui.add_space(4.0);
+                ui.add(ShadcnLabel::new("Instructions file"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.instructions_file)
-                        .hint_text("Default from config.yaml (instructions_file)")
-                        .desired_width(f32::INFINITY),
+                    Input::new(&mut self.instructions_file)
+                        .hint("Default from config.yaml (instructions_file)")
+                        .max_width(f32::INFINITY),
                 );
-                ui.label("Custom prompt template");
+                ui.add_space(4.0);
+                ui.add(ShadcnLabel::new("Custom prompt template"));
                 ui.add(
-                    egui::TextEdit::multiline(&mut self.prompt)
-                        .desired_rows(2)
+                    Textarea::new(&mut self.prompt)
                         .hint_text("Leave empty to use default RelayPod prompt")
                         .desired_width(f32::INFINITY),
                 );
@@ -643,13 +672,24 @@ impl RelayPodApp {
 
         if self.can_manage_channels() {
             row.context_menu(|ui| {
-                if ui.button("Edit channel").clicked() {
+                if ui
+                    .add(
+                        ShadcnButton::new("Edit channel")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm),
+                    )
+                    .clicked()
+                {
                     self.channel_edit = Some(channel.clone());
-                    ui.close_menu();
+                    ui.close();
                 }
                 let archive = !channel.archived;
                 if ui
-                    .button(if archive { "Archive" } else { "Unarchive" })
+                    .add(
+                        ShadcnButton::new(if archive { "Archive" } else { "Unarchive" })
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm),
+                    )
                     .clicked()
                 {
                     self.runtime.send(ClientCommand::UpdateChannel {
@@ -659,20 +699,29 @@ impl RelayPodApp {
                             ..Default::default()
                         },
                     });
-                    ui.close_menu();
+                    ui.close();
                 }
-                if self.can_delete_channel(channel) && ui.button("Delete").clicked() {
+                if self.can_delete_channel(channel)
+                    && ui
+                        .add(
+                            ShadcnButton::new("Delete")
+                                .variant(ButtonVariant::Destructive)
+                                .size(ButtonSize::Sm),
+                        )
+                        .clicked()
+                {
                     self.pending_delete_channel = Some(channel.clone());
-                    ui.close_menu();
+                    ui.close();
                 }
             });
         }
     }
 
-    fn render_connect_screen(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn render_connect_screen(&mut self, ui: &mut egui::Ui) {
+        let palette = *ShadcnTheme::current(ui.ctx()).palette();
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(96.0);
+                ui.add_space(80.0);
                 if let Some(ref tex) = self.logo_texture {
                     ui.add(
                         egui::Image::from_texture(tex)
@@ -682,94 +731,126 @@ impl RelayPodApp {
                     ui.add_space(10.0);
                 }
                 ui.heading("RelayPod");
-                ui.label("Shared message board for humans & AI agents");
+                ui.label(
+                    egui::RichText::new("Shared message board for humans & AI agents")
+                        .color(palette.muted_foreground),
+                );
                 ui.add_space(20.0);
 
-                egui::Frame::group(ui.style())
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_width(420.0);
-                        ui.label("Server URL");
-                        let url_resp = ui.text_edit_singleline(&mut self.server_url);
-                        if is_non_loopback_http(&self.server_url) {
-                            ui.colored_label(
-                                Color32::YELLOW,
-                                "Warning: connecting over plaintext http:// to a non-local host",
+                ui.allocate_ui(egui::vec2(440.0, 0.0), |ui| {
+                    Card::new().show(ui, |ui| {
+                        card_content(ui, |ui| {
+                            ui.add(ShadcnLabel::new("Server URL"));
+                            let url_resp = ui.add(
+                                Input::new(&mut self.server_url)
+                                    .hint("http://127.0.0.1:8787")
+                                    .max_width(f32::INFINITY),
                             );
-                        }
-                        ui.add_space(8.0);
-                        ui.label("Bearer Token");
-                        let token_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.token)
-                                .password(true)
-                                .hint_text("rp_..."),
-                        );
-                        ui.add_space(6.0);
-                        ui.checkbox(
-                            &mut self.remember_connection,
-                            "Save URL & token to ~/.config/relaypod/config.yaml",
-                        );
-                        let enter_pressed = (url_resp.lost_focus() || token_resp.lost_focus())
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.add_space(10.0);
-                        if (ui.button("Connect").clicked() || enter_pressed)
-                            && !self.token.trim().is_empty()
-                        {
-                            self.state.status_error = None;
-                            self.save_connection_on_connect = self.remember_connection;
-                            self.runtime.send(ClientCommand::Connect {
-                                base_url: self.server_url.clone(),
-                                token: self.token.clone(),
-                            });
-                        }
-                        if let Some(err) = &self.state.status_error {
+                            if is_non_loopback_http(&self.server_url) {
+                                ui.add_space(4.0);
+                                Alert::new()
+                                    .icon(lucide::ALERT_TRIANGLE)
+                                    .title("Plaintext HTTP")
+                                    .description(
+                                        "Connecting over plaintext http:// to a non-local host",
+                                    )
+                                    .show(ui, |_| {});
+                            }
                             ui.add_space(8.0);
-                            ui.colored_label(Color32::LIGHT_RED, err);
-                        }
+                            ui.add(ShadcnLabel::new("Bearer Token"));
+                            let token_resp = ui.add(
+                                Input::new(&mut self.token)
+                                    .password(true)
+                                    .hint("rp_...")
+                                    .max_width(f32::INFINITY),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add(Checkbox::new(&mut self.remember_connection));
+                                ui.add(ShadcnLabel::new(
+                                    "Save URL & token to ~/.config/relaypod/config.yaml",
+                                ));
+                            });
+                            let enter_pressed = (url_resp.lost_focus() || token_resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(12.0);
+                            let can_connect = !self.token.trim().is_empty();
+                            if (ui
+                                .add_enabled(can_connect, ShadcnButton::new("Connect"))
+                                .clicked()
+                                || enter_pressed)
+                                && can_connect
+                            {
+                                self.state.status_error = None;
+                                self.save_connection_on_connect = self.remember_connection;
+                                self.runtime.send(ClientCommand::Connect {
+                                    base_url: self.server_url.clone(),
+                                    token: self.token.clone(),
+                                });
+                            }
+                            if let Some(err) = &self.state.status_error {
+                                ui.add_space(8.0);
+                                Alert::new()
+                                    .variant(AlertVariant::Destructive)
+                                    .icon(lucide::ALERT_CIRCLE)
+                                    .title("Connection failed")
+                                    .description(err.as_str())
+                                    .show(ui, |_| {});
+                            }
+                        });
                     });
+                });
             });
         });
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         if self.show_new_channel_modal {
+            let mut open = true;
             let mut close = false;
-            let modal = egui::Modal::new(egui::Id::new("new_channel")).show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.heading("New Channel");
-                ui.label("Channel name (without #)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_channel_name)
-                        .desired_width(f32::INFINITY),
-                );
-                let desc_valid =
-                    render_channel_description_input(ui, "new_channel", &mut self.new_channel_desc);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.new_channel_name.trim().is_empty() && desc_valid,
-                            egui::Button::new("Create"),
-                        )
-                        .clicked()
-                    {
-                        self.runtime.send(ClientCommand::CreateChannel {
-                            name: self.new_channel_name.clone(),
-                            description: self.new_channel_desc.clone(),
-                        });
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
+            Dialog::new("new_channel", "New Channel")
+                .width(460.0)
+                .show(ctx, &mut open, |ui| {
+                    ui.add(ShadcnLabel::new("Channel name (without #)"));
+                    ui.add(
+                        Input::new(&mut self.new_channel_name)
+                            .hint("general")
+                            .max_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    let desc_valid = render_channel_description_input(
+                        ui,
+                        "new_channel",
+                        &mut self.new_channel_desc,
+                    );
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.new_channel_name.trim().is_empty() && desc_valid,
+                                ShadcnButton::new("Create"),
+                            )
+                            .clicked()
+                        {
+                            self.runtime.send(ClientCommand::CreateChannel {
+                                name: self.new_channel_name.clone(),
+                                description: self.new_channel_desc.clone(),
+                            });
+                        }
+                    });
                 });
-            });
-            if close || modal.should_close() {
+            if close || !open {
                 self.show_new_channel_modal = false;
             }
         }
 
         if self.show_new_identity_modal {
+            let mut open = true;
             let mut close = false;
             let is_admin = self.is_admin();
             if !is_admin {
@@ -777,137 +858,173 @@ impl RelayPodApp {
             }
             let max_sessions_valid = self.new_identity_draft.max_sessions_valid();
             let cooldown_valid = self.new_identity_draft.cooldown_valid();
+            let title = if is_admin {
+                "Register Identity"
+            } else {
+                "Register Agent"
+            };
 
-            let modal = egui::Modal::new(egui::Id::new("new_identity")).show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.heading(if is_admin {
-                    "Register Identity"
-                } else {
-                    "Register Agent"
-                });
-
-                if is_admin {
-                    ui.horizontal(|ui| {
-                        ui.label("Kind:");
-                        ui.selectable_value(
-                            &mut self.new_identity_kind,
-                            IdentityKind::Agent,
-                            "Agent",
-                        );
-                        ui.selectable_value(
-                            &mut self.new_identity_kind,
-                            IdentityKind::Human,
-                            "Human",
-                        );
-                    });
-                }
-
-                let is_agent = self.new_identity_kind == IdentityKind::Agent;
-
-                egui::ScrollArea::vertical()
-                    .max_height(460.0)
-                    .show(ui, |ui| {
-                        ui.label(if is_agent {
-                            "Handle (e.g. claude-dev)"
-                        } else {
-                            "Handle (e.g. alice)"
-                        });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_identity_draft.handle)
-                                .desired_width(f32::INFINITY),
-                        );
-
-                        if is_agent {
-                            self.new_identity_draft.render_fields(ui, "new_agent", true);
-                            ui.add_space(6.0);
-                            ui.checkbox(
-                                &mut self.new_identity_watch_locally,
-                                "Watch on this machine (save to ~/.config/relaypod/config.yaml)",
-                            );
-                        }
-                    });
-
-                ui.add_space(6.0);
-                let can_create = !self.new_identity_draft.handle.trim().is_empty()
-                    && (!is_agent || (max_sessions_valid && cooldown_valid));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(can_create, egui::Button::new("Create"))
-                        .clicked()
-                    {
-                        let agent_config = if is_agent {
-                            Some(Box::new(self.new_identity_draft.to_agent_config(true)))
-                        } else {
-                            None
-                        };
-                        self.runtime.send(ClientCommand::CreateIdentity {
-                            handle: self.new_identity_draft.handle.clone(),
-                            kind: self.new_identity_kind,
-                            agent_config,
-                        });
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                });
-
-                if let Some(created) = &self.last_created_identity {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            Color32::LIGHT_GREEN,
-                            format!(
-                                "Created @{} — save this token now:",
-                                created.identity.handle
-                            ),
-                        );
-                        if ui.small_button("Copy token").clicked() {
-                            ui.ctx().copy_text(created.token.clone());
-                        }
-                    });
-                    let mut tok = created.token.clone();
-                    ui.add(egui::TextEdit::singleline(&mut tok).desired_width(f32::INFINITY));
-
-                    if let Some(ref note) = self.last_created_watcher_note {
-                        ui.add_space(4.0);
-                        match note {
-                            Ok(msg) => {
-                                ui.colored_label(Color32::LIGHT_GREEN, msg);
-                            }
-                            Err(err) => {
-                                ui.colored_label(Color32::LIGHT_RED, err);
-                            }
-                        }
-                    }
-
-                    if created.identity.kind == IdentityKind::Agent {
-                        ui.add_space(4.0);
-                        let cfg_line =
-                            format!("    {}: {}", created.identity.handle, created.token);
-                        if self.last_created_watcher_note.is_none() {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Add under watcher.agent_tokens in ~/.config/relaypod/config.yaml:",
-                                )
-                                .size(11.5)
-                                .color(ui.visuals().weak_text_color()),
-                            );
-                        }
+            Dialog::new("new_identity", title)
+                .width(480.0)
+                .show(ctx, &mut open, |ui| {
+                    let palette = *ShadcnTheme::current(ui.ctx()).palette();
+                    if is_admin {
                         ui.horizontal(|ui| {
-                            if ui.small_button("Copy config line").clicked() {
-                                ui.ctx().copy_text(cfg_line.clone());
-                            }
-                            if ui.small_button("Copy MCP JSON").clicked() {
-                                ui.ctx().copy_text(mcp_config_snippet(
-                                    &self.server_url,
-                                    &created.token,
-                                ));
+                            ui.add(ShadcnLabel::new("Kind:"));
+                            let kinds = ["Agent", "Human"];
+                            let mut idx = usize::from(self.new_identity_kind == IdentityKind::Human);
+                            if ui
+                                .add(Select::new("new_identity_kind", &mut idx, &kinds).size(SelectSize::Sm))
+                                .changed()
+                            {
+                                self.new_identity_kind = if idx == 0 {
+                                    IdentityKind::Agent
+                                } else {
+                                    IdentityKind::Human
+                                };
                             }
                         });
+                        ui.add_space(6.0);
                     }
-                }
-            });
-            if close || modal.should_close() {
+
+                    let is_agent = self.new_identity_kind == IdentityKind::Agent;
+
+                    egui::ScrollArea::vertical()
+                        .max_height(440.0)
+                        .show(ui, |ui| {
+                            ui.add(ShadcnLabel::new(if is_agent {
+                                "Handle (e.g. claude-dev)"
+                            } else {
+                                "Handle (e.g. alice)"
+                            }));
+                            ui.add(
+                                Input::new(&mut self.new_identity_draft.handle)
+                                    .hint(if is_agent { "claude-dev" } else { "alice" })
+                                    .max_width(f32::INFINITY),
+                            );
+
+                            if is_agent {
+                                self.new_identity_draft.render_fields(ui, "new_agent", true);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(Checkbox::new(&mut self.new_identity_watch_locally));
+                                    ui.add(ShadcnLabel::new(
+                                        "Watch on this machine (save to ~/.config/relaypod/config.yaml)",
+                                    ));
+                                });
+                            }
+                        });
+
+                    if let Some(created) = &self.last_created_identity {
+                        ui.add_space(8.0);
+                        ui.add(Separator::new());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                Color32::LIGHT_GREEN,
+                                format!(
+                                    "Created @{} — save this token now:",
+                                    created.identity.handle
+                                ),
+                            );
+                            if ui
+                                .add(
+                                    ShadcnButton::new("Copy token")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Xs)
+                                        .icon(lucide::COPY),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(created.token.clone());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let mut tok = created.token.clone();
+                        ui.add(Input::new(&mut tok).max_width(f32::INFINITY));
+
+                        if let Some(ref note) = self.last_created_watcher_note {
+                            ui.add_space(4.0);
+                            match note {
+                                Ok(msg) => {
+                                    ui.colored_label(Color32::LIGHT_GREEN, msg);
+                                }
+                                Err(err) => {
+                                    ui.colored_label(palette.destructive, err);
+                                }
+                            }
+                        }
+
+                        if created.identity.kind == IdentityKind::Agent {
+                            ui.add_space(4.0);
+                            let cfg_line =
+                                format!("    {}: {}", created.identity.handle, created.token);
+                            if self.last_created_watcher_note.is_none() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Add under watcher.agent_tokens in ~/.config/relaypod/config.yaml:",
+                                    )
+                                    .size(11.5)
+                                    .color(palette.muted_foreground),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        ShadcnButton::new("Copy config line")
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Xs)
+                                            .icon(lucide::COPY),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(cfg_line.clone());
+                                }
+                                if ui
+                                    .add(
+                                        ShadcnButton::new("Copy MCP JSON")
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Xs)
+                                            .icon(lucide::COPY),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(mcp_config_snippet(
+                                        &self.server_url,
+                                        &created.token,
+                                    ));
+                                }
+                            });
+                        }
+                    }
+
+                    let can_create = !self.new_identity_draft.handle.trim().is_empty()
+                        && (!is_agent || (max_sessions_valid && cooldown_valid));
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Close").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(can_create, ShadcnButton::new("Create"))
+                            .clicked()
+                        {
+                            let agent_config = if is_agent {
+                                Some(Box::new(self.new_identity_draft.to_agent_config(true)))
+                            } else {
+                                None
+                            };
+                            self.runtime.send(ClientCommand::CreateIdentity {
+                                handle: self.new_identity_draft.handle.clone(),
+                                kind: self.new_identity_kind,
+                                agent_config,
+                            });
+                        }
+                    });
+                });
+            if close || !open {
                 self.show_new_identity_modal = false;
                 self.last_created_identity = None;
                 self.last_created_watcher_note = None;
@@ -916,25 +1033,34 @@ impl RelayPodApp {
 
         if let Some(channel) = &mut self.channel_edit {
             let mut save = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::new("edit_channel")).show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.heading("Edit channel");
-                ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut channel.name).desired_width(f32::INFINITY));
-                let desc_valid =
-                    render_channel_description_input(ui, "edit_channel", &mut channel.description);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    save = ui
-                        .add_enabled(
-                            !channel.name.trim().is_empty() && desc_valid,
-                            egui::Button::new("Save"),
-                        )
-                        .clicked();
-                    cancel = ui.button("Cancel").clicked();
+            let mut open = true;
+            let mut close = false;
+            Dialog::new("edit_channel", "Edit channel")
+                .width(460.0)
+                .show(ctx, &mut open, |ui| {
+                    ui.add(ShadcnLabel::new("Name"));
+                    ui.add(Input::new(&mut channel.name).max_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    let desc_valid = render_channel_description_input(
+                        ui,
+                        "edit_channel",
+                        &mut channel.description,
+                    );
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        save = ui
+                            .add_enabled(
+                                !channel.name.trim().is_empty() && desc_valid,
+                                ShadcnButton::new("Save"),
+                            )
+                            .clicked();
+                    });
                 });
-            });
             if save {
                 self.runtime.send(ClientCommand::UpdateChannel {
                     channel_id: channel.id.clone(),
@@ -945,50 +1071,48 @@ impl RelayPodApp {
                     },
                 });
             }
-            if save || cancel || modal.should_close() {
+            if save || close || !open {
                 self.channel_edit = None;
             }
         }
 
         if let Some(draft) = &mut self.identity_edit {
             let mut save = false;
-            let mut cancel = false;
+            let mut open = true;
+            let mut close = false;
             let max_sessions_valid = draft.max_sessions_valid();
             let cooldown_valid = draft.cooldown_valid();
 
-            let modal = egui::Modal::new(egui::Id::new("edit_agent")).show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.heading("Edit agent");
+            Dialog::new("edit_agent", "Edit agent")
+                .description("Config changes apply to new agent sessions.")
+                .width(480.0)
+                .show(ctx, &mut open, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(440.0)
+                        .show(ui, |ui| {
+                            ui.add(ShadcnLabel::new("Handle"));
+                            ui.add(Input::new(&mut draft.handle).max_width(f32::INFINITY));
 
-                egui::ScrollArea::vertical()
-                    .max_height(460.0)
-                    .show(ui, |ui| {
-                        ui.label("Handle");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.handle)
-                                .desired_width(f32::INFINITY),
-                        );
+                            draft.render_fields(ui, "edit_agent", false);
+                        });
 
-                        draft.render_fields(ui, "edit_agent", false);
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        save = ui
+                            .add_enabled(
+                                !draft.handle.trim().is_empty()
+                                    && max_sessions_valid
+                                    && cooldown_valid,
+                                ShadcnButton::new("Save"),
+                            )
+                            .clicked();
                     });
-
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("Config changes apply to new agent sessions.")
-                        .size(11.5)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    save = ui
-                        .add_enabled(
-                            !draft.handle.trim().is_empty() && max_sessions_valid && cooldown_valid,
-                            egui::Button::new("Save"),
-                        )
-                        .clicked();
-                    cancel = ui.button("Cancel").clicked();
                 });
-            });
             if save {
                 self.runtime.send(ClientCommand::UpdateIdentity {
                     identity_id: draft.id.clone(),
@@ -998,30 +1122,37 @@ impl RelayPodApp {
                     }),
                 });
             }
-            if save || cancel || modal.should_close() {
+            if save || close || !open {
                 self.identity_edit = None;
             }
         }
 
         if let Some(identity) = &self.pending_delete_identity {
             let mut confirm = false;
-            let mut cancel = false;
-            let modal =
-                egui::Modal::new(egui::Id::new("confirm_delete_identity")).show(ctx, |ui| {
-                    ui.set_width(360.0);
-                    ui.heading(format!("Delete @{}?", identity.handle));
-                    ui.label(
-                        "This revokes the identity's token and removes it from the workspace. \
+            let mut open = true;
+            let mut close = false;
+            let title = format!("Delete @{}?", identity.handle);
+            Dialog::new("confirm_delete_identity", &title)
+                .description(
+                    "This revokes the identity's token and removes it from the workspace. \
                      Existing messages and mentions are preserved.",
-                    );
-                    ui.add_space(12.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let delete =
-                            egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(220, 38, 38))
-                                .corner_radius(CornerRadius::same(8));
-                        confirm = ui.add(delete).clicked();
-                        cancel = ui.button("Cancel").clicked();
+                )
+                .width(400.0)
+                .show(ctx, &mut open, |ui| {
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        confirm = ui
+                            .add(
+                                ShadcnButton::new("Delete")
+                                    .variant(ButtonVariant::Destructive)
+                                    .icon(lucide::TRASH_2),
+                            )
+                            .clicked();
                     });
                 });
             if confirm {
@@ -1048,31 +1179,37 @@ impl RelayPodApp {
                     identity_id: identity.id.clone(),
                 });
             }
-            if confirm || cancel || modal.should_close() {
+            if confirm || close || !open {
                 self.pending_delete_identity = None;
             }
         }
 
         if let Some(identity) = &self.pending_regenerate_token {
             let mut confirm = false;
-            let mut cancel = false;
-            let modal =
-                egui::Modal::new(egui::Id::new("confirm_regenerate_token")).show(ctx, |ui| {
-                    ui.set_width(380.0);
-                    ui.heading(format!("Regenerate token for @{}?", identity.handle));
-                    ui.label(
-                        "This immediately invalidates the current token and disconnects active \
-                         sessions using it. You will be shown the new token once.",
-                    );
-                    ui.add_space(12.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let regen = egui::Button::new(
-                            egui::RichText::new("Regenerate").color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(217, 119, 6))
-                        .corner_radius(CornerRadius::same(8));
-                        confirm = ui.add(regen).clicked();
-                        cancel = ui.button("Cancel").clicked();
+            let mut open = true;
+            let mut close = false;
+            let title = format!("Regenerate token for @{}?", identity.handle);
+            Dialog::new("confirm_regenerate_token", &title)
+                .description(
+                    "This immediately invalidates the current token and disconnects active \
+                     sessions using it. You will be shown the new token once.",
+                )
+                .width(420.0)
+                .show(ctx, &mut open, |ui| {
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        confirm = ui
+                            .add(
+                                ShadcnButton::new("Regenerate")
+                                    .variant(ButtonVariant::Destructive)
+                                    .icon(lucide::REFRESH_CW),
+                            )
+                            .clicked();
                     });
                 });
             if confirm {
@@ -1080,46 +1217,53 @@ impl RelayPodApp {
                     identity_id: identity.id.clone(),
                 });
             }
-            if confirm || cancel || modal.should_close() {
+            if confirm || close || !open {
                 self.pending_regenerate_token = None;
             }
         }
 
         if let Some(regenerated) = &self.regenerated_token {
+            let mut open = true;
             let mut close = false;
-            let modal = egui::Modal::new(egui::Id::new("regenerated_token")).show(ctx, |ui| {
-                ui.set_width(420.0);
-                ui.heading(format!("New token for @{}", regenerated.identity.handle));
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        Color32::LIGHT_GREEN,
-                        "Save this token now — the previous token is no longer valid:",
-                    );
-                    if ui.small_button("Copy token").clicked() {
-                        ui.ctx().copy_text(regenerated.token.clone());
-                    }
-                });
-                let mut tok = regenerated.token.clone();
-                ui.add(egui::TextEdit::singleline(&mut tok).desired_width(f32::INFINITY));
-                if let Some(ref note) = self.regenerated_watcher_note {
-                    ui.add_space(4.0);
-                    match note {
-                        Ok(msg) => {
-                            ui.colored_label(Color32::LIGHT_GREEN, msg);
+            let title = format!("New token for @{}", regenerated.identity.handle);
+            Dialog::new("regenerated_token", &title)
+                .description("Save this token now — the previous token is no longer valid.")
+                .width(440.0)
+                .show(ctx, &mut open, |ui| {
+                    let palette = *ShadcnTheme::current(ui.ctx()).palette();
+                    ui.horizontal(|ui| {
+                        let mut tok = regenerated.token.clone();
+                        ui.add(Input::new(&mut tok).max_width(300.0));
+                        if ui
+                            .add(
+                                ShadcnButton::new("Copy")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .icon(lucide::COPY),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(regenerated.token.clone());
                         }
-                        Err(err) => {
-                            ui.colored_label(Color32::LIGHT_RED, err);
+                    });
+                    if let Some(ref note) = self.regenerated_watcher_note {
+                        ui.add_space(6.0);
+                        match note {
+                            Ok(msg) => {
+                                ui.colored_label(Color32::LIGHT_GREEN, msg);
+                            }
+                            Err(err) => {
+                                ui.colored_label(palette.destructive, err);
+                            }
                         }
                     }
-                }
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Done").clicked() {
-                        close = true;
-                    }
+                    dialog_footer(ui, |ui| {
+                        if ui.add(ShadcnButton::new("Done")).clicked() {
+                            close = true;
+                        }
+                    });
                 });
-            });
-            if close || modal.should_close() {
+            if close || !open {
                 self.regenerated_token = None;
                 self.regenerated_watcher_note = None;
             }
@@ -1127,307 +1271,366 @@ impl RelayPodApp {
 
         if let Some(channel) = &self.pending_delete_channel {
             let mut confirm = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::new("confirm_delete_channel")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.heading(format!("Delete #{}?", channel.name));
-                ui.label("This permanently deletes the channel, its messages, and all threads.");
-                ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let delete =
-                        egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(220, 38, 38))
-                            .corner_radius(CornerRadius::same(8));
-                    confirm = ui.add(delete).clicked();
-                    cancel = ui.button("Cancel").clicked();
+            let mut open = true;
+            let mut close = false;
+            let title = format!("Delete #{}?", channel.name);
+            Dialog::new("confirm_delete_channel", &title)
+                .description("This permanently deletes the channel, its messages, and all threads.")
+                .width(400.0)
+                .show(ctx, &mut open, |ui| {
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        confirm = ui
+                            .add(
+                                ShadcnButton::new("Delete")
+                                    .variant(ButtonVariant::Destructive)
+                                    .icon(lucide::TRASH_2),
+                            )
+                            .clicked();
+                    });
                 });
-            });
             if confirm {
                 self.runtime.send(ClientCommand::DeleteChannel {
                     channel_id: channel.id.clone(),
                 });
             }
-            if confirm || cancel || modal.should_close() {
+            if confirm || close || !open {
                 self.pending_delete_channel = None;
             }
         }
 
         if let Some(msg) = self.pending_delete_message.clone() {
-            let mut close_modal = false;
+            let mut open = true;
+            let mut close = false;
             let mut confirmed = false;
 
-            let modal = egui::Modal::new(egui::Id::new("confirm_delete_modal")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.heading("Delete message?");
-                ui.add_space(6.0);
+            Dialog::new("confirm_delete_modal", "Delete message?")
+                .width(400.0)
+                .show(ctx, &mut open, |ui| {
+                    let theme = ShadcnTheme::current(ui.ctx());
+                    let palette = *theme.palette();
+                    let radius = theme.radius_md().round().clamp(0.0, u8::MAX as f32) as u8;
 
-                let preview = if msg.body.chars().count() > 120 {
-                    let truncated: String = msg.body.chars().take(120).collect();
-                    format!("{truncated}...")
-                } else {
-                    msg.body.clone()
-                };
+                    let preview = if msg.body.chars().count() > 120 {
+                        let truncated: String = msg.body.chars().take(120).collect();
+                        format!("{truncated}...")
+                    } else {
+                        msg.body.clone()
+                    };
 
-                egui::Frame::group(ui.style())
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.strong(format!("@{}", msg.author_handle));
-                        ui.label(
-                            egui::RichText::new(preview).color(ui.visuals().weak_text_color()),
+                    egui::Frame::new()
+                        .fill(palette.muted)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(radius))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.strong(format!("@{}", msg.author_handle));
+                            ui.label(egui::RichText::new(preview).color(palette.muted_foreground));
+                        });
+
+                    ui.add_space(8.0);
+                    if msg.reply_count > 0 {
+                        ui.colored_label(
+                            palette.destructive,
+                            format!(
+                                "This will also permanently delete {} {} in this thread.",
+                                msg.reply_count,
+                                if msg.reply_count == 1 {
+                                    "reply"
+                                } else {
+                                    "replies"
+                                }
+                            ),
                         );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("This action cannot be undone.")
+                                .color(palette.muted_foreground),
+                        );
+                    }
+
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Cancel").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if ui
+                            .add(
+                                ShadcnButton::new("Delete")
+                                    .variant(ButtonVariant::Destructive)
+                                    .icon(lucide::TRASH_2),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            close = true;
+                        }
                     });
-
-                ui.add_space(8.0);
-                if msg.reply_count > 0 {
-                    ui.colored_label(
-                        Color32::from_rgb(248, 113, 113),
-                        format!(
-                            "This will also permanently delete {} {} in this thread.",
-                            msg.reply_count,
-                            if msg.reply_count == 1 {
-                                "reply"
-                            } else {
-                                "replies"
-                            }
-                        ),
-                    );
-                } else {
-                    ui.label("This action cannot be undone.");
-                }
-
-                ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let delete_btn =
-                        egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(220, 38, 38))
-                            .corner_radius(CornerRadius::same(8));
-                    if ui.add(delete_btn).clicked() {
-                        confirmed = true;
-                        close_modal = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close_modal = true;
-                    }
                 });
-            });
 
-            if modal.should_close() {
-                close_modal = true;
-            }
             if confirmed {
                 self.runtime
                     .send(ClientCommand::DeleteMessage { message_id: msg.id });
             }
-            if close_modal {
+            if close || !open {
                 self.pending_delete_message = None;
             }
         }
 
         if let Some(error) = self.send_error.clone() {
-            let mut dismiss = false;
-            let modal = egui::Modal::new(egui::Id::new("message_send_error")).show(ctx, |ui| {
-                ui.set_max_width(440.0);
-                ui.heading("Message delivery error");
-                ui.add_space(8.0);
-                ui.label(error);
-                ui.add_space(8.0);
-                dismiss = ui.button("OK").clicked();
-            });
-            if dismiss || modal.should_close() {
+            let mut open = true;
+            let mut close = false;
+            Dialog::new("message_send_error", "Message delivery error")
+                .width(440.0)
+                .show(ctx, &mut open, |ui| {
+                    Alert::new()
+                        .variant(AlertVariant::Destructive)
+                        .icon(lucide::ALERT_CIRCLE)
+                        .description(error)
+                        .show(ui, |_| {});
+                    dialog_footer(ui, |ui| {
+                        if ui.add(ShadcnButton::new("OK")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close || !open {
                 self.send_error = None;
             }
         }
 
         if self.show_watcher_modal {
+            let mut open = true;
             let mut close = false;
             let watcher = self.state.watcher.clone();
-            let modal = egui::Modal::new(egui::Id::new("watcher_modal")).show(ctx, |ui| {
-                ui.set_width(520.0);
-                ui.horizontal(|ui| {
-                    ui.heading("Local Agent Watcher");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                        if ui.button("Reload config").clicked() {
-                            self.watcher_auto_start = true;
-                            self.runtime.send(ClientCommand::ReloadWatcher {
-                                default_url: self.server_url.clone(),
-                                config_path: None,
-                            });
-                        }
+            let cfg_label = watcher
+                .config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/relaypod/config.yaml".to_string());
+            let desc = format!("Config: {cfg_label}");
+
+            Dialog::new("watcher_modal", "Local Agent Watcher")
+                .description(&desc)
+                .width(540.0)
+                .show(ctx, &mut open, |ui| {
+                    let theme = ShadcnTheme::current(ui.ctx());
+                    let palette = *theme.palette();
+                    let radius = theme.radius_md().round().clamp(0.0, u8::MAX as f32) as u8;
+
+                    ui.horizontal(|ui| {
                         if watcher.running {
-                            if ui.button("Stop").clicked() {
+                            if ui
+                                .add(
+                                    ShadcnButton::new("Stop")
+                                        .variant(ButtonVariant::Destructive)
+                                        .size(ButtonSize::Sm)
+                                        .icon(lucide::SQUARE),
+                                )
+                                .clicked()
+                            {
                                 self.watcher_auto_start = false;
                                 self.runtime.send(ClientCommand::StopWatcher);
                             }
-                        } else if ui.button("Start").clicked() {
+                        } else if ui
+                            .add(
+                                ShadcnButton::new("Start")
+                                    .size(ButtonSize::Sm)
+                                    .icon(lucide::PLAY),
+                            )
+                            .clicked()
+                        {
                             self.watcher_auto_start = true;
                             self.runtime.send(ClientCommand::StartWatcher {
                                 default_url: self.server_url.clone(),
                                 config_path: None,
                             });
                         }
+                        if ui
+                            .add(
+                                ShadcnButton::new("Reload config")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .icon(lucide::REFRESH_CW),
+                            )
+                            .clicked()
+                        {
+                            self.watcher_auto_start = true;
+                            self.runtime.send(ClientCommand::ReloadWatcher {
+                                default_url: self.server_url.clone(),
+                                config_path: None,
+                            });
+                        }
                     });
-                });
 
-                let cfg_label = watcher
-                    .config_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "~/.config/relaypod/config.yaml".to_string());
-                ui.label(
-                    egui::RichText::new(format!("Config: {cfg_label}"))
-                        .size(11.5)
-                        .color(ui.visuals().weak_text_color()),
-                );
+                    if let Some(ref err) = watcher.last_error {
+                        ui.add_space(6.0);
+                        Alert::new()
+                            .variant(AlertVariant::Destructive)
+                            .icon(lucide::ALERT_CIRCLE)
+                            .description(err.as_str())
+                            .show(ui, |_| {});
+                    }
 
-                if let Some(ref err) = watcher.last_error {
+                    ui.add_space(8.0);
+                    ui.strong(format!("Watched Agents ({})", watcher.targets.len()));
                     ui.add_space(4.0);
-                    ui.colored_label(Color32::LIGHT_RED, err);
-                }
 
-                ui.add_space(8.0);
-                ui.strong(format!("Watched Agents ({})", watcher.targets.len()));
-                ui.add_space(4.0);
-
-                if watcher.targets.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "No local agents are currently running. Click '+' next to IDENTITIES \
-                             to create an agent and watch it on this machine, or add entries under \
-                             watcher.agent_tokens in ~/.config/relaypod/config.yaml and click Reload config.",
-                        )
-                        .color(ui.visuals().weak_text_color()),
-                    );
-                } else {
-                    egui::Frame::group(ui.style())
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for target in &watcher.targets {
-                                ui.horizontal(|ui| {
-                                    let (dot_color, pulse, phase_text, err_tooltip) =
-                                        match &target.phase {
-                                            TargetPhase::Connecting => {
-                                                (Color32::YELLOW, false, "Connecting...".into(), None)
-                                            }
-                                            TargetPhase::Connected => {
-                                                (Color32::LIGHT_GREEN, true, "Connected".into(), None)
-                                            }
-                                            TargetPhase::Working { channel } => (
-                                                Color32::from_rgb(96, 165, 250),
-                                                true,
-                                                format!("Working in #{channel}"),
-                                                None,
-                                            ),
-                                            TargetPhase::Blocked { channel } => (
-                                                Color32::from_rgb(248, 113, 113),
-                                                true,
-                                                format!("Blocked in #{channel}"),
-                                                Some("Waiting for approval/input in Herdr".into()),
-                                            ),
-                                            TargetPhase::Reconnecting => (
-                                                Color32::YELLOW,
-                                                false,
-                                                "Reconnecting...".into(),
-                                                None,
-                                            ),
-                                            TargetPhase::Error(msg) => (
-                                                Color32::LIGHT_RED,
-                                                false,
-                                                "Error".into(),
-                                                Some(msg.clone()),
-                                            ),
-                                        };
-                                    draw_status_dot(ui, dot_color, pulse);
-
-                                    let primary = match &target.handle {
-                                        Some(h) => format!("@{h}"),
-                                        None => target.token_name.clone(),
-                                    };
-                                    ui.strong(&primary);
-
-                                    if target.handle.as_deref() != Some(target.token_name.as_str())
-                                        && target.handle.is_some()
-                                    {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "(key: {})",
-                                                target.token_name
-                                            ))
-                                            .size(11.5)
-                                            .color(ui.visuals().weak_text_color()),
-                                        );
-                                    }
-
-                                    let meta = match (&target.runner, &target.harness) {
-                                        (Some(r), Some(h)) => format!("{r}/{h}"),
-                                        (Some(r), None) => r.clone(),
-                                        _ => String::new(),
-                                    };
-                                    if !meta.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(meta)
-                                                .size(11.5)
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                    }
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let lbl = ui.colored_label(dot_color, phase_text);
-                                            if let Some(tip) = err_tooltip {
-                                                lbl.on_hover_text(tip);
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        });
-                }
-
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new(format!(
-                    "Recent Activity ({})",
-                    watcher.recent_logs.len()
-                ))
-                .id_salt("watcher_recent_activity")
-                .default_open(!watcher.recent_logs.is_empty())
-                .show(ui, |ui| {
-                    if watcher.recent_logs.is_empty() {
+                    if watcher.targets.is_empty() {
                         ui.label(
-                            egui::RichText::new("No watcher activity yet.")
-                                .color(ui.visuals().weak_text_color()),
+                            egui::RichText::new(
+                                "No local agents are currently running. Click '+' next to IDENTITIES \
+                                 to create an agent and watch it on this machine, or add entries under \
+                                 watcher.agent_tokens in ~/.config/relaypod/config.yaml and click Reload config.",
+                            )
+                            .color(palette.muted_foreground),
                         );
                     } else {
-                        egui::Frame::group(ui.style())
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 6))
+                        egui::Frame::new()
+                            .fill(palette.card)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .corner_radius(CornerRadius::same(radius))
+                            .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                egui::ScrollArea::vertical()
-                                    .id_salt("watcher_logs_scroll")
-                                    .max_height(160.0)
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        for line in &watcher.recent_logs {
+                                for target in &watcher.targets {
+                                    ui.horizontal(|ui| {
+                                        let (dot_color, pulse, phase_text, err_tooltip) =
+                                            match &target.phase {
+                                                TargetPhase::Connecting => {
+                                                    (Color32::YELLOW, false, "Connecting...".into(), None)
+                                                }
+                                                TargetPhase::Connected => {
+                                                    (Color32::LIGHT_GREEN, true, "Connected".into(), None)
+                                                }
+                                                TargetPhase::Working { channel } => (
+                                                    Color32::from_rgb(96, 165, 250),
+                                                    true,
+                                                    format!("Working in #{channel}"),
+                                                    None,
+                                                ),
+                                                TargetPhase::Blocked { channel } => (
+                                                    Color32::from_rgb(248, 113, 113),
+                                                    true,
+                                                    format!("Blocked in #{channel}"),
+                                                    Some("Waiting for approval/input in Herdr".into()),
+                                                ),
+                                                TargetPhase::Reconnecting => (
+                                                    Color32::YELLOW,
+                                                    false,
+                                                    "Reconnecting...".into(),
+                                                    None,
+                                                ),
+                                                TargetPhase::Error(msg) => (
+                                                    palette.destructive,
+                                                    false,
+                                                    "Error".into(),
+                                                    Some(msg.clone()),
+                                                ),
+                                            };
+                                        draw_status_dot(ui, dot_color, pulse);
+
+                                        let primary = match &target.handle {
+                                            Some(h) => format!("@{h}"),
+                                            None => target.token_name.clone(),
+                                        };
+                                        ui.strong(&primary);
+
+                                        if target.handle.as_deref()
+                                            != Some(target.token_name.as_str())
+                                            && target.handle.is_some()
+                                        {
                                             ui.label(
-                                                egui::RichText::new(line)
-                                                    .monospace()
-                                                    .size(11.5),
+                                                egui::RichText::new(format!(
+                                                    "(key: {})",
+                                                    target.token_name
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.muted_foreground),
                                             );
                                         }
+
+                                        let meta = match (&target.runner, &target.harness) {
+                                            (Some(r), Some(h)) => format!("{r}/{h}"),
+                                            (Some(r), None) => r.clone(),
+                                            _ => String::new(),
+                                        };
+                                        if !meta.is_empty() {
+                                            ui.add(
+                                                Badge::new(meta).variant(BadgeVariant::Secondary),
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let lbl = ui.colored_label(dot_color, phase_text);
+                                                if let Some(tip) = err_tooltip {
+                                                    lbl.on_hover_text(tip);
+                                                }
+                                            },
+                                        );
                                     });
+                                }
                             });
                     }
+
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new(format!(
+                        "Recent Activity ({})",
+                        watcher.recent_logs.len()
+                    ))
+                    .id_salt("watcher_recent_activity")
+                    .default_open(!watcher.recent_logs.is_empty())
+                    .show(ui, |ui| {
+                        if watcher.recent_logs.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No watcher activity yet.")
+                                    .color(palette.muted_foreground),
+                            );
+                        } else {
+                            egui::Frame::new()
+                                .fill(palette.muted)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(radius))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("watcher_logs_scroll")
+                                        .max_height(160.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for line in &watcher.recent_logs {
+                                                ui.label(
+                                                    egui::RichText::new(line)
+                                                        .monospace()
+                                                        .size(11.5),
+                                                );
+                                            }
+                                        });
+                                });
+                        }
+                    });
+
+                    dialog_footer(ui, |ui| {
+                        if ui
+                            .add(ShadcnButton::new("Close").variant(ButtonVariant::Outline))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
                 });
-            });
-            if close || modal.should_close() {
+            if close || !open {
                 self.show_watcher_modal = false;
             }
         }
@@ -1435,7 +1638,8 @@ impl RelayPodApp {
 }
 
 impl eframe::App for RelayPodApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.drain_events();
 
         let min_window_w = if !self.state.connected {
@@ -1459,12 +1663,16 @@ impl eframe::App for RelayPodApp {
         }
 
         if !self.state.connected {
-            self.render_connect_screen(ctx);
+            self.render_connect_screen(ui);
             return;
         }
 
+        let theme = ShadcnTheme::current(&ctx);
+        let palette = *theme.palette();
+        let card_radius = theme.radius_lg().round().clamp(0.0, u8::MAX as f32) as u8;
+
         // Top bar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+        egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(ref tex) = self.logo_texture {
                     ui.add(
@@ -1475,7 +1683,7 @@ impl eframe::App for RelayPodApp {
                 }
                 ui.strong("RelayPod");
                 if let Some(me) = &self.state.me {
-                    ui.label(format!("@{}", me.handle));
+                    ui.add(Badge::new(format!("@{}", me.handle)).variant(BadgeVariant::Secondary));
                 }
                 let (dot_label, color) = if self.state.ws_live {
                     ("Live", Color32::LIGHT_GREEN)
@@ -1486,7 +1694,15 @@ impl eframe::App for RelayPodApp {
                 ui.colored_label(color, dot_label);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Disconnect").clicked() {
+                    if ui
+                        .add(
+                            ShadcnButton::new("Disconnect")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .icon(lucide::LOG_OUT),
+                        )
+                        .clicked()
+                    {
                         self.last_created_identity = None;
                         self.last_created_watcher_note = None;
                         self.pending_regenerate_token = None;
@@ -1497,9 +1713,41 @@ impl eframe::App for RelayPodApp {
                         self.send_error = None;
                         self.runtime.send(ClientCommand::Disconnect);
                     }
+
+                    let is_dark = ui.visuals().dark_mode;
+                    if ui
+                        .add(
+                            ShadcnButton::new("Toggle theme")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconSm)
+                                .icon(if is_dark { lucide::SUN } else { lucide::MOON }),
+                        )
+                        .on_hover_text(if is_dark {
+                            "Switch to light mode"
+                        } else {
+                            "Switch to dark mode"
+                        })
+                        .clicked()
+                    {
+                        ctx.set_theme(if is_dark {
+                            egui::Theme::Light
+                        } else {
+                            egui::Theme::Dark
+                        });
+                    }
+
                     let unread_label = format!("My Unread ({})", self.state.unread.len());
                     if ui
-                        .selectable_label(self.show_unread_drawer, unread_label)
+                        .add(
+                            ShadcnButton::new(unread_label)
+                                .variant(if self.show_unread_drawer {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .size(ButtonSize::Sm)
+                                .icon(lucide::BELL),
+                        )
                         .clicked()
                     {
                         self.show_unread_drawer = !self.show_unread_drawer;
@@ -1510,11 +1758,16 @@ impl eframe::App for RelayPodApp {
 
                     let (watcher_label, watcher_color, watcher_pulse) =
                         watcher_pill_summary(&self.state.watcher);
-                    let pill =
-                        egui::Button::new(egui::RichText::new(watcher_label).color(watcher_color))
-                            .selected(self.show_watcher_modal);
                     if ui
-                        .add(pill)
+                        .add(
+                            ShadcnButton::new(watcher_label)
+                                .variant(if self.show_watcher_modal {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .size(ButtonSize::Sm),
+                        )
                         .on_hover_text("Local agent watcher status & controls")
                         .clicked()
                     {
@@ -1524,9 +1777,19 @@ impl eframe::App for RelayPodApp {
                 });
             });
             if let Some(err) = self.state.status_error.clone() {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::LIGHT_RED, err);
-                    if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    ui.colored_label(palette.destructive, err);
+                    if ui
+                        .add(
+                            ShadcnButton::new("Dismiss")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconXs)
+                                .icon(lucide::X),
+                        )
+                        .on_hover_text("Dismiss")
+                        .clicked()
+                    {
                         self.state.status_error = None;
                     }
                 });
@@ -1534,10 +1797,10 @@ impl eframe::App for RelayPodApp {
         });
 
         // Left sidebar: Channels + Identities
-        egui::SidePanel::left("sidebar")
-            .default_width(220.0)
-            .min_width(180.0)
-            .show(ctx, |ui| {
+        egui::Panel::left("sidebar")
+            .default_size(220.0)
+            .min_size(180.0)
+            .show(ui, |ui| {
                 render_channel_search_box(ui, &mut self.channel_search);
                 ui.add_space(6.0);
 
@@ -1576,7 +1839,12 @@ impl eframe::App for RelayPodApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .small_button("+")
+                                            .add(
+                                                ShadcnButton::new("New channel")
+                                                    .variant(ButtonVariant::Ghost)
+                                                    .size(ButtonSize::IconXs)
+                                                    .icon(lucide::PLUS),
+                                            )
                                             .on_hover_text("New channel")
                                             .clicked()
                                         {
@@ -1616,13 +1884,14 @@ impl eframe::App for RelayPodApp {
                             ui.label(
                                 egui::RichText::new("No matching channels")
                                     .size(12.0)
-                                    .color(ui.visuals().weak_text_color()),
+                                    .color(palette.muted_foreground),
                             );
                         }
                     });
 
                 ui.add_space(12.0);
-                ui.separator();
+                ui.add(Separator::new());
+                ui.add_space(6.0);
 
                 ui.horizontal(|ui| {
                     ui.strong("IDENTITIES");
@@ -1633,7 +1902,16 @@ impl eframe::App for RelayPodApp {
                             "Register agent"
                         };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("+").on_hover_text(tooltip).clicked() {
+                            if ui
+                                .add(
+                                    ShadcnButton::new(tooltip)
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::IconXs)
+                                        .icon(lucide::PLUS),
+                                )
+                                .on_hover_text(tooltip)
+                                .clicked()
+                            {
                                 self.show_new_identity_modal = true;
                                 self.new_identity_kind = IdentityKind::Agent;
                                 self.new_identity_draft = AgentEditDraft::new_blank();
@@ -1681,23 +1959,46 @@ impl eframe::App for RelayPodApp {
                             let can_delete = self.can_delete_identity(id);
                             if can_edit || can_regen || can_delete {
                                 row.context_menu(|ui| {
-                                    if can_edit && ui.button("Edit agent").clicked() {
+                                    if can_edit
+                                        && ui
+                                            .add(
+                                                ShadcnButton::new("Edit agent")
+                                                    .variant(ButtonVariant::Ghost)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                    {
                                         self.identity_edit =
                                             Some(AgentEditDraft::from_identity(id));
-                                        ui.close_menu();
+                                        ui.close();
                                     }
-                                    if can_regen && ui.button("Regenerate token").clicked() {
+                                    if can_regen
+                                        && ui
+                                            .add(
+                                                ShadcnButton::new("Regenerate token")
+                                                    .variant(ButtonVariant::Ghost)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                    {
                                         self.pending_regenerate_token = Some(id.clone());
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if can_delete {
                                         let label = match id.kind {
                                             IdentityKind::Agent => "Delete agent",
                                             IdentityKind::Human => "Delete human",
                                         };
-                                        if ui.button(label).clicked() {
+                                        if ui
+                                            .add(
+                                                ShadcnButton::new(label)
+                                                    .variant(ButtonVariant::Destructive)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                        {
                                             self.pending_delete_identity = Some(id.clone());
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                     }
                                 });
@@ -1715,17 +2016,35 @@ impl eframe::App for RelayPodApp {
 
         // Right panel: Unread queue or active thread
         if self.show_unread_drawer {
-            egui::SidePanel::right("unread_panel")
-                .default_width(360.0)
-                .show(ctx, |ui| {
+            egui::Panel::right("unread_panel")
+                .default_size(360.0)
+                .show(ui, |ui| {
                     let items = self.state.unread.clone();
                     ui.horizontal(|ui| {
                         ui.strong("Unread Queue");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Close").clicked() {
+                            if ui
+                                .add(
+                                    ShadcnButton::new("Close")
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::IconXs)
+                                        .icon(lucide::X),
+                                )
+                                .on_hover_text("Close")
+                                .clicked()
+                            {
                                 self.show_unread_drawer = false;
                             }
-                            if !items.is_empty() && ui.small_button("Ack All").clicked() {
+                            if !items.is_empty()
+                                && ui
+                                    .add(
+                                        ShadcnButton::new("Ack All")
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Xs)
+                                            .icon(lucide::CHECK),
+                                    )
+                                    .clicked()
+                            {
                                 for item in &items {
                                     self.runtime.send(ClientCommand::AckUnread {
                                         unread_id: item.id.clone(),
@@ -1734,27 +2053,49 @@ impl eframe::App for RelayPodApp {
                             }
                         });
                     });
-                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.add(Separator::new());
+                    ui.add_space(6.0);
 
                     if items.is_empty() {
-                        ui.label("All caught up!");
+                        ui.label(
+                            egui::RichText::new("All caught up!").color(palette.muted_foreground),
+                        );
                     }
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for item in items {
-                            egui::Frame::group(ui.style())
-                                .corner_radius(CornerRadius::same(10))
+                            egui::Frame::new()
+                                .fill(palette.card)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(card_radius))
                                 .inner_margin(10.0)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.strong(format!("#{}", item.channel_name));
-                                        ui.label(format!("by @{}", item.author_handle));
+                                        ui.add(
+                                            Badge::new(format!("#{}", item.channel_name))
+                                                .variant(BadgeVariant::Secondary),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "by @{}",
+                                                item.author_handle
+                                            ))
+                                            .color(palette.muted_foreground),
+                                        );
                                     });
                                     ui.add_space(4.0);
                                     markdown::render_markdown(ui, &item.body);
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
-                                        if ui.small_button("Open thread").clicked() {
+                                        if ui
+                                            .add(
+                                                ShadcnButton::new("Open thread")
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::Xs),
+                                            )
+                                            .clicked()
+                                        {
                                             self.show_unread_drawer = false;
                                             let target = item
                                                 .parent_id
@@ -1764,7 +2105,14 @@ impl eframe::App for RelayPodApp {
                                                 message_id: target,
                                             });
                                         }
-                                        if ui.small_button("Ack").clicked() {
+                                        if ui
+                                            .add(
+                                                ShadcnButton::new("Ack")
+                                                    .variant(ButtonVariant::Secondary)
+                                                    .size(ButtonSize::Xs),
+                                            )
+                                            .clicked()
+                                        {
                                             self.runtime.send(ClientCommand::AckUnread {
                                                 unread_id: item.id.clone(),
                                             });
@@ -1792,48 +2140,61 @@ impl eframe::App for RelayPodApp {
             self.composers
                 .ensure_thread_draft(&composer_target, prefill);
             const MIN_PANE_WIDTH: f32 = 300.0;
-            let available_w = ctx.available_rect().width();
+            let available_w = ui.available_width();
             let min_thread_w = MIN_PANE_WIDTH.min((available_w * 0.5).max(160.0));
             let max_thread_w = (available_w - MIN_PANE_WIDTH)
                 .min(available_w * 0.75)
                 .max(min_thread_w);
             let default_thread_w = (available_w * 0.5).clamp(min_thread_w, max_thread_w);
-            egui::SidePanel::right(egui::Id::new((
+            egui::Panel::right(egui::Id::unique((
                 "thread_drawer_panel",
                 self.thread_panel_open_seq,
             )))
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(12, 8)))
-            .default_width(default_thread_w)
-            .min_width(min_thread_w)
-            .max_width(max_thread_w)
-            .show(ctx, |ui| {
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(12, 8)))
+            .default_size(default_thread_w)
+            .min_size(min_thread_w)
+            .max_size(max_thread_w)
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Thread");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Close").clicked() {
+                        if ui
+                            .add(
+                                ShadcnButton::new("Close")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::IconXs)
+                                    .icon(lucide::X),
+                            )
+                            .on_hover_text("Close thread")
+                            .clicked()
+                        {
                             self.state.active_thread = None;
                             self.thread_panel_open_seq = self.thread_panel_open_seq.wrapping_add(1);
                         }
                     });
                 });
-                ui.separator();
+                ui.add_space(4.0);
+                ui.add(Separator::new());
 
                 let identities = self.state.identities.clone();
-                egui::TopBottomPanel::bottom("thread_composer")
+                egui::Panel::bottom("thread_composer")
                     .frame(egui::Frame::new().inner_margin(Margin {
                         left: 4,
                         right: 4,
                         top: 8,
                         bottom: 4,
                     }))
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         if !self
                             .state
                             .channels
                             .iter()
                             .any(|ch| ch.id == thread.parent.channel_id && !ch.archived)
                         {
-                            ui.label("This channel is archived.");
+                            ui.label(
+                                egui::RichText::new("This channel is archived.")
+                                    .color(palette.muted_foreground),
+                            );
                             return;
                         }
                         if render_draft_composer(
@@ -1917,9 +2278,9 @@ impl eframe::App for RelayPodApp {
                                             }
                                         ))
                                         .size(11.5)
-                                        .color(ui.visuals().weak_text_color()),
+                                        .color(palette.muted_foreground),
                                     ));
-                                    ui.separator();
+                                    ui.add(Separator::new());
                                 });
                                 ui.add_space(6.0);
 
@@ -1993,7 +2354,7 @@ impl eframe::App for RelayPodApp {
         }
 
         // Center panel: Channel feed + composer
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             if let Some(ch) = self.state.active_channel().cloned() {
                 let archived = ch.archived;
                 ui.horizontal(|ui| {
@@ -2002,27 +2363,30 @@ impl eframe::App for RelayPodApp {
                         let inline_desc = format_inline_channel_description(&ch.description);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(inline_desc)
-                                    .color(ui.visuals().weak_text_color()),
+                                egui::RichText::new(inline_desc).color(palette.muted_foreground),
                             )
                             .truncate(),
                         )
                         .on_hover_text(&ch.description);
                     }
                 });
-                ui.separator();
+                ui.add_space(4.0);
+                ui.add(Separator::new());
 
                 let identities = self.state.identities.clone();
-                egui::TopBottomPanel::bottom("channel_composer")
+                egui::Panel::bottom("channel_composer")
                     .frame(egui::Frame::new().inner_margin(Margin {
                         left: 4,
                         right: 4,
                         top: 8,
                         bottom: 4,
                     }))
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         if archived {
-                            ui.label("This channel is archived.");
+                            ui.label(
+                                egui::RichText::new("This channel is archived.")
+                                    .color(palette.muted_foreground),
+                            );
                             return;
                         }
                         let hint = format!(
@@ -2057,7 +2421,7 @@ impl eframe::App for RelayPodApp {
                                 "No messages in #{} yet. Say hi or @mention an agent below.",
                                 ch.name
                             ))
-                            .color(ui.visuals().weak_text_color()),
+                            .color(palette.muted_foreground),
                         );
                     });
                 } else {
@@ -2149,12 +2513,15 @@ impl eframe::App for RelayPodApp {
                 }
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Select a channel from the sidebar.");
+                    ui.label(
+                        egui::RichText::new("Select a channel from the sidebar.")
+                            .color(palette.muted_foreground),
+                    );
                 });
             }
         });
 
-        self.render_modals(ctx);
+        self.render_modals(&ctx);
     }
 }
 
@@ -2241,13 +2608,7 @@ fn is_non_loopback_http(url: &str) -> bool {
 }
 
 fn configure_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    style.visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    ctx.set_style(style);
+    ShadcnTheme::vega().apply(ctx);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2456,19 +2817,23 @@ fn render_channel_search_box(ui: &mut egui::Ui, query: &mut String) -> egui::Res
             let has_query = !query.is_empty();
             if has_query
                 && ui
-                    .small_button("×")
+                    .add(
+                        ShadcnButton::new("Clear")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::IconXs)
+                            .icon(lucide::X),
+                    )
                     .on_hover_text("Clear channel search")
                     .clicked()
             {
                 query.clear();
             }
             let edit_width = ui.available_width().max(1.0);
-            let search_resp = ui.add_sized(
-                egui::vec2(edit_width, ui.spacing().interact_size.y),
-                egui::TextEdit::singleline(query)
+            let search_resp = ui.add(
+                Input::new(query)
                     .id_salt("sidebar_channel_search")
-                    .hint_text("Search channels...")
-                    .desired_width(edit_width),
+                    .hint("Search channels...")
+                    .max_width(edit_width),
             );
             if (search_resp.has_focus() || search_resp.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -2575,14 +2940,15 @@ fn render_channel_description_input(
     let max_len = relaypod_core::store::MAX_CHANNEL_DESCRIPTION_LEN;
     let char_count = description.chars().count();
     let over_limit = char_count > max_len;
+    let palette = *ShadcnTheme::current(ui.ctx()).palette();
 
     ui.horizontal(|ui| {
-        ui.label("Description");
+        ui.add(ShadcnLabel::new("Description"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let color = if over_limit {
-                Color32::LIGHT_RED
+                palette.destructive
             } else {
-                ui.visuals().weak_text_color()
+                palette.muted_foreground
             };
             ui.label(
                 egui::RichText::new(format!("{char_count}/{max_len}"))
@@ -2597,16 +2963,16 @@ fn render_channel_description_input(
         .max_height(200.0)
         .show(ui, |ui| {
             ui.add(
-                egui::TextEdit::multiline(description)
-                    .desired_rows(6)
+                Textarea::new(description)
                     .desired_width(f32::INFINITY)
+                    .invalid(over_limit)
                     .hint_text("Optional channel purpose or context for humans and agents"),
             );
         });
 
     if over_limit {
         ui.colored_label(
-            Color32::LIGHT_RED,
+            palette.destructive,
             format!("Description must be at most {max_len} characters."),
         );
     }
@@ -2683,7 +3049,7 @@ fn render_composer(
 
     let cursor_char = egui::text_edit::TextEditState::load(ui.ctx(), input_id)
         .and_then(|s| s.cursor.char_range())
-        .map(|r| r.primary.index)
+        .map(|r| r.primary.index.0)
         .unwrap_or_else(|| text.chars().count());
 
     let active = find_active_mention(text, cursor_char);
@@ -2746,50 +3112,31 @@ fn render_composer(
         send_triggered = true;
     }
 
-    let dark = ui.visuals().dark_mode;
-    let frame_bg = if dark {
-        Color32::from_rgb(30, 33, 40)
-    } else {
-        Color32::from_rgb(245, 247, 250)
-    };
+    let theme = ShadcnTheme::current(ui.ctx());
+    let palette = *theme.palette();
+    let composer_radius = theme.radius_lg().round().clamp(0.0, u8::MAX as f32) as u8;
+    let popup_radius = theme.radius_md().round().clamp(0.0, u8::MAX as f32) as u8;
     let border_color = if has_focus {
-        Color32::from_rgb(96, 150, 248)
-    } else if dark {
-        Color32::from_rgb(58, 63, 75)
+        palette.ring
     } else {
-        Color32::from_rgb(205, 210, 220)
+        palette.border
     };
 
     let frame_resp = egui::Frame::new()
-        .fill(frame_bg)
+        .fill(palette.card)
         .stroke(Stroke::new(
             if has_focus { 1.5_f32 } else { 1.0_f32 },
             border_color,
         ))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(composer_radius))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                let send_btn_width = 72.0;
                 let can_send = !text.trim().is_empty();
-                let btn_fill = if can_send {
-                    Color32::from_rgb(59, 130, 246)
-                } else if dark {
-                    Color32::from_rgb(48, 52, 62)
-                } else {
-                    Color32::from_rgb(215, 220, 228)
-                };
-                let btn_text = if can_send {
-                    Color32::WHITE
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-
-                let btn = egui::Button::new(egui::RichText::new("Send").color(btn_text))
-                    .fill(btn_fill)
-                    .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(send_btn_width, 32.0));
+                let btn = ShadcnButton::new("Send")
+                    .size(ButtonSize::Sm)
+                    .icon(lucide::SEND);
 
                 if ui.add_enabled(can_send, btn).clicked() {
                     send_triggered = true;
@@ -2807,7 +3154,7 @@ fn render_composer(
                             ui.add(
                                 egui::TextEdit::multiline(text)
                                     .id(input_id)
-                                    .frame(false)
+                                    .frame(egui::Frame::NONE)
                                     .hint_text(hint_text)
                                     .desired_rows(2)
                                     .desired_width(edit_width)
@@ -2829,21 +3176,10 @@ fn render_composer(
                 .fixed_pos(anchor)
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .show(ui.ctx(), |ui| {
-                    let popup_bg = if dark {
-                        Color32::from_rgb(26, 29, 36)
-                    } else {
-                        Color32::WHITE
-                    };
-                    let popup_border = if dark {
-                        Color32::from_rgb(65, 72, 86)
-                    } else {
-                        Color32::from_rgb(200, 206, 218)
-                    };
-
                     egui::Frame::new()
-                        .fill(popup_bg)
-                        .stroke(Stroke::new(1.0_f32, popup_border))
-                        .corner_radius(CornerRadius::same(10))
+                        .fill(palette.popover)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(popup_radius))
                         .inner_margin(Margin::same(6))
                         .shadow(egui::Shadow {
                             offset: [0, 4],
@@ -2859,11 +3195,7 @@ fn render_composer(
                                     for (idx, id) in matches.iter().enumerate() {
                                         let is_selected = idx == mention_state.selected_idx;
                                         let row_bg = if is_selected {
-                                            if dark {
-                                                Color32::from_rgb(47, 66, 98)
-                                            } else {
-                                                Color32::from_rgb(219, 234, 254)
-                                            }
+                                            palette.accent
                                         } else {
                                             Color32::TRANSPARENT
                                         };
@@ -3157,7 +3489,11 @@ fn render_blocked_banner(
                     if can_focus_locally {
                         if let Some(ref pane_id) = worker.pane_id {
                             if ui
-                                .small_button("Focus in Herdr")
+                                .add(
+                                    ShadcnButton::new("Focus in Herdr")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Xs),
+                                )
                                 .on_hover_text(format!("Focus pane {pane_id} in Herdr"))
                                 .clicked()
                             {
@@ -3169,7 +3505,11 @@ fn render_blocked_banner(
                     if detail_text.is_some() {
                         let toggle_label = if peek_open { "Hide peek" } else { "Peek" };
                         if ui
-                            .small_button(toggle_label)
+                            .add(
+                                ShadcnButton::new(toggle_label)
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Xs),
+                            )
                             .on_hover_text("Toggle read-only preview of the blocking prompt")
                             .clicked()
                         {
@@ -3183,29 +3523,11 @@ fn render_blocked_banner(
             if let Some(req) = approval {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let approve_fill = if dark {
-                        Color32::from_rgb(22, 101, 52)
-                    } else {
-                        Color32::from_rgb(22, 163, 74)
-                    };
-                    let always_fill = if dark {
-                        Color32::from_rgb(30, 64, 175)
-                    } else {
-                        Color32::from_rgb(37, 99, 235)
-                    };
-                    let deny_fill = if dark {
-                        Color32::from_rgb(127, 29, 29)
-                    } else {
-                        Color32::from_rgb(220, 38, 38)
-                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                egui::RichText::new("Approve")
-                                    .size(11.5)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(approve_fill),
+                            ShadcnButton::new("Approve")
+                                .size(ButtonSize::Xs)
+                                .icon(lucide::CHECK),
                         )
                         .on_hover_text("Approve this permission request once")
                         .clicked()
@@ -3217,12 +3539,9 @@ fn render_blocked_banner(
                     }
                     if ui
                         .add(
-                            egui::Button::new(
-                                egui::RichText::new("Always allow")
-                                    .size(11.5)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(always_fill),
+                            ShadcnButton::new("Always allow")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Xs),
                         )
                         .on_hover_text("Approve and don't ask again for this permission in the current session")
                         .clicked()
@@ -3234,10 +3553,10 @@ fn render_blocked_banner(
                     }
                     if ui
                         .add(
-                            egui::Button::new(
-                                egui::RichText::new("Deny").size(11.5).color(Color32::WHITE),
-                            )
-                            .fill(deny_fill),
+                            ShadcnButton::new("Deny")
+                                .variant(ButtonVariant::Destructive)
+                                .size(ButtonSize::Xs)
+                                .icon(lucide::X),
                         )
                         .on_hover_text("Deny this agent permission request")
                         .clicked()
@@ -3346,7 +3665,11 @@ fn render_working_progress_banner(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let toggle_label = if live_open { "Hide live" } else { "Live" };
                     if ui
-                        .small_button(toggle_label)
+                        .add(
+                            ShadcnButton::new(toggle_label)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Xs),
+                        )
                         .on_hover_text("Toggle live streaming progress from this agent")
                         .clicked()
                     {
@@ -3501,8 +3824,13 @@ fn render_message_card(
     watcher: &watch::WatcherSnapshot,
 ) -> MessageCardAction {
     let mut action = MessageCardAction::None;
-    let mut frame = egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(10))
+    let theme = ShadcnTheme::current(ui.ctx());
+    let palette = *theme.palette();
+    let card_radius = theme.radius_lg().round().clamp(0.0, u8::MAX as f32) as u8;
+    let mut frame = egui::Frame::new()
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(card_radius))
         .inner_margin(Margin::symmetric(12, 10));
     if unread.thread_unread_count > 0 {
         frame = frame.stroke(unacked_border_stroke(
@@ -3521,7 +3849,15 @@ fn render_message_card(
                 } else {
                     "Thread".to_string()
                 };
-                if ui.small_button(label).clicked() {
+                if ui
+                    .add(
+                        ShadcnButton::new(label)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Xs)
+                            .icon(lucide::MESSAGE_CIRCLE),
+                    )
+                    .clicked()
+                {
                     action = MessageCardAction::OpenThread;
                 }
             });
@@ -3535,7 +3871,12 @@ fn render_message_card(
                     "Ack".to_string()
                 };
                 if ui
-                    .small_button(ack_label)
+                    .add(
+                        ShadcnButton::new(ack_label)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Xs)
+                            .icon(lucide::CHECK),
+                    )
                     .on_hover_text("Acknowledge all unread items in this thread")
                     .clicked()
                 {
@@ -3571,66 +3912,73 @@ fn render_message_card(
     });
 
     let popup_id = ui.make_persistent_id(("msg_card_ctx", &msg.id));
-    let pos_id = popup_id.with("pos");
-    if ui.rect_contains_pointer(frame_resp.response.rect)
-        && ui.input(|i| i.pointer.secondary_clicked())
-    {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            ui.data_mut(|d| d.insert_temp(pos_id, pos));
-            ui.memory_mut(|m| m.open_popup(popup_id));
-        }
-    }
-
-    if ui.memory(|m| m.is_popup_open(popup_id)) {
-        let pos = ui
-            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
-            .unwrap_or(frame_resp.response.rect.left_top());
-        let area_resp = egui::Area::new(popup_id)
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .constrain(true)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(120.0);
-                    let ack_label = if unread.thread_unread_count > 1 {
-                        format!("Ack ({})", unread.thread_unread_count)
-                    } else {
-                        "Ack".to_string()
-                    };
-                    if ui
-                        .add_enabled(unread.thread_unread_count > 0, egui::Button::new(ack_label))
-                        .clicked()
-                    {
-                        action = MessageCardAction::AckThread;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ui
-                        .add_enabled(!unread.self_unacked, egui::Button::new("UnAck"))
-                        .clicked()
-                    {
-                        action = MessageCardAction::UnackMessage;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    ui.separator();
-                    if ui.button("Open thread").clicked() {
-                        action = MessageCardAction::OpenThread;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if can_delete && ui.button("Delete").clicked() {
-                        action = MessageCardAction::Delete;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                });
-            });
-
-        if ui.input(|i| i.key_pressed(egui::Key::Escape))
-            || (ui.input(|i| i.pointer.any_pressed())
-                && !area_resp.response.contains_pointer()
-                && !ui.input(|i| i.pointer.secondary_clicked()))
+    let opened = ui.rect_contains_pointer(frame_resp.response.rect)
+        && ui.input(|i| i.pointer.secondary_clicked());
+    egui::Popup::new(
+        popup_id,
+        ui.ctx().clone(),
+        egui::PopupAnchor::PointerFixed,
+        ui.layer_id(),
+    )
+    .kind(egui::PopupKind::Menu)
+    .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+    .show(|ui| {
+        ui.set_min_width(120.0);
+        let ack_label = if unread.thread_unread_count > 1 {
+            format!("Ack ({})", unread.thread_unread_count)
+        } else {
+            "Ack".to_string()
+        };
+        if ui
+            .add_enabled(
+                unread.thread_unread_count > 0,
+                ShadcnButton::new(ack_label)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm),
+            )
+            .clicked()
         {
-            ui.memory_mut(|m| m.close_popup());
+            action = MessageCardAction::AckThread;
+            ui.close();
         }
-    }
+        if ui
+            .add_enabled(
+                !unread.self_unacked,
+                ShadcnButton::new("UnAck")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm),
+            )
+            .clicked()
+        {
+            action = MessageCardAction::UnackMessage;
+            ui.close();
+        }
+        ui.add(Separator::new());
+        if ui
+            .add(
+                ShadcnButton::new("Open thread")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm),
+            )
+            .clicked()
+        {
+            action = MessageCardAction::OpenThread;
+            ui.close();
+        }
+        if can_delete
+            && ui
+                .add(
+                    ShadcnButton::new("Delete")
+                        .variant(ButtonVariant::Destructive)
+                        .size(ButtonSize::Sm),
+                )
+                .clicked()
+        {
+            action = MessageCardAction::Delete;
+            ui.close();
+        }
+    });
 
     action
 }
@@ -3713,50 +4061,44 @@ fn render_thread_bubble(
 
     let mut action = ThreadBubbleAction::None;
     let popup_id = ui.make_persistent_id(("thread_bubble_ctx", &msg.id));
-    let pos_id = popup_id.with("pos");
-    if ui.rect_contains_pointer(bubble_rect) && ui.input(|i| i.pointer.secondary_clicked()) {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            ui.data_mut(|d| d.insert_temp(pos_id, pos));
-            ui.memory_mut(|m| m.open_popup(popup_id));
-        }
-    }
-
-    if ui.memory(|m| m.is_popup_open(popup_id)) {
-        let pos = ui
-            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
-            .unwrap_or(bubble_rect.left_top());
-        let area_resp = egui::Area::new(popup_id)
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .constrain(true)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(100.0);
-                    if ui
-                        .add_enabled(is_unacked, egui::Button::new("Ack"))
-                        .clicked()
-                    {
-                        action = ThreadBubbleAction::Ack;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ui
-                        .add_enabled(!is_unacked, egui::Button::new("UnAck"))
-                        .clicked()
-                    {
-                        action = ThreadBubbleAction::Unack;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                });
-            });
-
-        if ui.input(|i| i.key_pressed(egui::Key::Escape))
-            || (ui.input(|i| i.pointer.any_pressed())
-                && !area_resp.response.contains_pointer()
-                && !ui.input(|i| i.pointer.secondary_clicked()))
+    let opened =
+        ui.rect_contains_pointer(bubble_rect) && ui.input(|i| i.pointer.secondary_clicked());
+    egui::Popup::new(
+        popup_id,
+        ui.ctx().clone(),
+        egui::PopupAnchor::PointerFixed,
+        ui.layer_id(),
+    )
+    .kind(egui::PopupKind::Menu)
+    .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+    .show(|ui| {
+        ui.set_min_width(100.0);
+        if ui
+            .add_enabled(
+                is_unacked,
+                ShadcnButton::new("Ack")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm),
+            )
+            .clicked()
         {
-            ui.memory_mut(|m| m.close_popup());
+            action = ThreadBubbleAction::Ack;
+            ui.close();
         }
-    }
+        if ui
+            .add_enabled(
+                !is_unacked,
+                ShadcnButton::new("UnAck")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm),
+            )
+            .clicked()
+        {
+            action = ThreadBubbleAction::Unack;
+            ui.close();
+        }
+    });
 
     action
 }
@@ -3764,6 +4106,16 @@ fn render_thread_bubble(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_test_ui(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        f: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, f);
+        out.textures_delta.clear();
+        out
+    }
 
     #[test]
     fn pending_composer_ignores_enter_and_keeps_visible_text() {
@@ -3775,8 +4127,8 @@ mod tests {
         let mut composers = Composers::default();
         composers.draft(&target).text = "Keep this while sending".into();
         let mut mention = MentionState::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.memory_mut(|memory| {
                     memory.request_focus(ui.make_persistent_id("pending_input"))
                 });
@@ -3802,8 +4154,8 @@ mod tests {
             ..Default::default()
         };
         let mut submitted = false;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 submitted = render_draft_composer(
                     ui,
                     "pending_input",
@@ -3959,8 +4311,8 @@ mod tests {
         let mut query = "legacy".to_string();
 
         // First pass: render search input and focus it.
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let resp = render_channel_search_box(ui, &mut query);
                 resp.request_focus();
             });
@@ -3978,8 +4330,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(esc_input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, esc_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 render_channel_search_box(ui, &mut query);
             });
         });
@@ -4020,7 +4372,6 @@ mod tests {
             let mut mention_state = MentionState::default();
             let mut submitted = false;
             let input = egui::RawInput {
-                modifiers,
                 events: vec![egui::Event::Key {
                     key: egui::Key::Enter,
                     physical_key: None,
@@ -4031,15 +4382,15 @@ mod tests {
                 ..Default::default()
             };
 
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = run_test_ui(&ctx, input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let id = ui.make_persistent_id("composer");
                     ui.memory_mut(|mem| mem.request_focus(id));
                     let mut state = egui::text_edit::TextEditState::default();
                     state
                         .cursor
                         .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
-                    state.store(ctx, id);
+                    state.store(ui.ctx(), id);
                     submitted = render_composer(
                         ui,
                         "composer",
@@ -4066,10 +4417,10 @@ mod tests {
 
         let run_frame = |query: &mut String| -> f32 {
             let mut panel_width = 0.0;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                let resp = egui::SidePanel::left("sidebar")
-                    .default_width(220.0)
-                    .show(ctx, |ui| {
+            let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+                let resp = egui::Panel::left("sidebar")
+                    .default_size(220.0)
+                    .show(ui, |ui| {
                         render_channel_search_box(ui, query);
                     });
                 panel_width = resp.response.rect.width();
@@ -4127,34 +4478,34 @@ mod tests {
             let mut composer_right = 0.0_f32;
 
             for _ in 0..3 {
-                let _ = ctx.run(input.clone(), |ctx| {
-                    egui::SidePanel::left("sidebar")
-                        .default_width(220.0)
-                        .show(ctx, |ui| {
+                let _ = run_test_ui(&ctx, input.clone(), |ui| {
+                    egui::Panel::left("sidebar")
+                        .default_size(220.0)
+                        .show(ui, |ui| {
                             ui.label("Sidebar");
                         });
 
                     const MIN_PANE_WIDTH: f32 = 300.0;
-                    let available_w = ctx.available_rect().width();
+                    let available_w = ui.available_width();
                     let min_thread_w = MIN_PANE_WIDTH.min((available_w * 0.5).max(160.0));
                     let max_thread_w = (available_w - MIN_PANE_WIDTH)
                         .min(available_w * 0.75)
                         .max(min_thread_w);
                     let default_thread_w = (available_w * 0.5).clamp(min_thread_w, max_thread_w);
 
-                    let thread_resp = egui::SidePanel::right("thread_drawer_test")
-                        .default_width(default_thread_w)
-                        .min_width(min_thread_w)
-                        .max_width(max_thread_w)
-                        .show(ctx, |ui| {
-                            egui::TopBottomPanel::bottom("thread_composer_test")
+                    let thread_resp = egui::Panel::right("thread_drawer_test")
+                        .default_size(default_thread_w)
+                        .min_size(min_thread_w)
+                        .max_size(max_thread_w)
+                        .show(ui, |ui| {
+                            egui::Panel::bottom("thread_composer_test")
                                 .frame(egui::Frame::new().inner_margin(Margin {
                                     left: 4,
                                     right: 4,
                                     top: 8,
                                     bottom: 4,
                                 }))
-                                .show_inside(ui, |ui| {
+                                .show(ui, |ui| {
                                     render_composer(
                                         ui,
                                         "thread_input_test",
@@ -4167,7 +4518,7 @@ mod tests {
                         });
                     thread_left = thread_resp.response.rect.left();
 
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.heading("# general");
                             ui.add(
@@ -4180,16 +4531,16 @@ mod tests {
                                 .truncate(),
                             );
                         });
-                        ui.separator();
+                        ui.add(Separator::new());
 
-                        let composer_resp = egui::TopBottomPanel::bottom("channel_composer_test")
+                        let composer_resp = egui::Panel::bottom("channel_composer_test")
                             .frame(egui::Frame::new().inner_margin(Margin {
                                 left: 4,
                                 right: 4,
                                 top: 8,
                                 bottom: 4,
                             }))
-                            .show_inside(ui, |ui| {
+                            .show(ui, |ui| {
                                 render_composer(
                                     ui,
                                     "channel_input_test",
@@ -4235,16 +4586,16 @@ mod tests {
             let mut heights = Vec::new();
             for _ in 0..12 {
                 let mut h = 0.0_f32;
-                let _ = ctx.run(input.clone(), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let resp = egui::TopBottomPanel::bottom("composer_stability_test")
+                let _ = run_test_ui(&ctx, input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let resp = egui::Panel::bottom("composer_stability_test")
                             .frame(egui::Frame::new().inner_margin(Margin {
                                 left: 4,
                                 right: 4,
                                 top: 8,
                                 bottom: 4,
                             }))
-                            .show_inside(ui, |ui| {
+                            .show(ui, |ui| {
                                 render_composer(
                                     ui,
                                     "composer_stability_input",
@@ -4400,8 +4751,8 @@ mod tests {
         let mut desc = "Repo: ~/projects/relaypod\nFocus: watcher & UI".to_string();
         let mut valid = false;
         let mut box_height = 0.0_f32;
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_width(460.0);
                 let top = ui.cursor().top();
                 valid = render_channel_description_input(ui, "test_desc", &mut desc);
@@ -4416,8 +4767,8 @@ mod tests {
 
         let mut too_long = "x".repeat(relaypod_core::store::MAX_CHANNEL_DESCRIPTION_LEN + 1);
         let mut over_valid = true;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_width(460.0);
                 over_valid = render_channel_description_input(ui, "test_desc_over", &mut too_long);
             });
@@ -4500,8 +4851,8 @@ mod tests {
         configure_style(&ctx);
         let mut margin = Margin::ZERO;
         let mut min_right = 0.0_f32;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let scroll = &ui.spacing().scroll;
                 min_right = scroll.bar_width + scroll.bar_outer_margin + scroll.bar_inner_margin;
                 margin = message_scroll_content_margin(ui);
@@ -4539,8 +4890,8 @@ mod tests {
         let ctx = egui::Context::default();
         configure_style(&ctx);
         let expected_dark = unacked_border_stroke(true, 1.0);
-        let out_unacked_card = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let out_unacked_card = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 render_message_card(
                     ui,
                     &msg,
@@ -4557,8 +4908,8 @@ mod tests {
         });
         assert!(has_orange_stroke(&out_unacked_card.shapes, expected_dark));
 
-        let out_acked_card = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let out_acked_card = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 render_message_card(
                     ui,
                     &msg,
@@ -4576,18 +4927,143 @@ mod tests {
         assert!(!has_orange_stroke(&out_acked_card.shapes, expected_dark));
 
         // Thread bubble shows orange double-thickness border iff that message is un-acked.
-        let out_unacked_bubble = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let out_unacked_bubble = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 render_thread_bubble(ui, &msg, false, true);
             });
         });
         assert!(has_orange_stroke(&out_unacked_bubble.shapes, expected_dark));
 
-        let out_acked_bubble = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let out_acked_bubble = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 render_thread_bubble(ui, &msg, false, false);
             });
         });
         assert!(!has_orange_stroke(&out_acked_bubble.shapes, expected_dark));
+    }
+
+    #[test]
+    fn right_clicking_message_card_keeps_context_menu_open_across_frames() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let msg = Message {
+            id: "m-ctx".into(),
+            channel_id: "c1".into(),
+            parent_id: None,
+            author_id: "u1".into(),
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            body: "Right-click me".into(),
+            created_at: 1,
+            reply_count: 0,
+        };
+        let watcher = watch::WatcherSnapshot::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0));
+        let click_pos = egui::pos2(60.0, 30.0);
+        let mut popup_id = None;
+
+        // Frame 1: press secondary button over the message card.
+        run_test_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    popup_id = Some(ui.make_persistent_id(("msg_card_ctx", &msg.id)));
+                    render_message_card(
+                        ui,
+                        &msg,
+                        true,
+                        &[],
+                        &[],
+                        CardUnreadState {
+                            self_unacked: false,
+                            thread_unread_count: 0,
+                        },
+                        &watcher,
+                    );
+                });
+            },
+        );
+
+        // Frame 2: release secondary button to complete secondary_clicked().
+        run_test_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_message_card(
+                        ui,
+                        &msg,
+                        true,
+                        &[],
+                        &[],
+                        CardUnreadState {
+                            self_unacked: false,
+                            thread_unread_count: 0,
+                        },
+                        &watcher,
+                    );
+                });
+            },
+        );
+
+        let popup_id = popup_id.expect("popup id recorded");
+        assert!(
+            egui::Popup::is_id_open(&ctx, popup_id),
+            "expected context menu to open on right-click"
+        );
+
+        // Frame 3: idle frame with no input — popup must stay open (not flash closed).
+        run_test_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_message_card(
+                        ui,
+                        &msg,
+                        true,
+                        &[],
+                        &[],
+                        CardUnreadState {
+                            self_unacked: false,
+                            thread_unread_count: 0,
+                        },
+                        &watcher,
+                    );
+                });
+            },
+        );
+        assert!(
+            egui::Popup::is_id_open(&ctx, popup_id),
+            "expected context menu to remain open on subsequent frames"
+        );
     }
 }
