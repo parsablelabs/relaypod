@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod config;
 pub mod exec_adapter;
 pub mod herdr_adapter;
+pub mod rpc_client;
 pub mod supervisor;
 
 use crate::{run_live_ws_loop_with_outgoing, RelayPodClient, DEFAULT_PING_INTERVAL};
@@ -17,7 +18,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch as tokio_watch};
 use tracing::{error, info, warn};
 
-use self::adapter::{ActivityUpdate, DispatchContext, WatcherAdapter};
+use self::adapter::{ActivityUpdate, ApprovalBroker, DispatchContext, WatcherAdapter};
 pub use self::config::{
     append_watcher_token_to_config, ensure_default_config, ensure_default_server_config,
     remove_watcher_token_from_config, update_client_token_in_config,
@@ -349,7 +350,7 @@ impl SessionStore {
 
 fn build_adapter(runner: RunnerKind) -> Arc<dyn WatcherAdapter> {
     match runner {
-        RunnerKind::Exec => Arc::new(ExecAdapter),
+        RunnerKind::Exec => Arc::new(ExecAdapter::new()),
         RunnerKind::Herdr => Arc::new(HerdrAdapter),
     }
 }
@@ -779,6 +780,7 @@ pub(crate) async fn watch_single_target(
     let unread_queue = Arc::new(Mutex::new(UnreadDispatchQueue::default()));
     let (tx, mut rx) = mpsc::unbounded_channel::<UnreadItem>();
     let (ws_out_tx, ws_out_rx) = mpsc::unbounded_channel::<WsClientMessage>();
+    let approvals = ApprovalBroker::new(ws_out_tx.clone());
 
     // Sequential worker so one handle never runs overlapping dispatches at the same time
     let worker_client = client.clone();
@@ -787,12 +789,15 @@ pub(crate) async fn watch_single_target(
     let worker_handle = Arc::clone(&live_handle);
     let worker_sessions = sessions.clone();
     let worker_ws_tx = ws_out_tx.clone();
+    let worker_approvals = approvals.clone();
     let worker_reporter = reporter.clone();
     let worker_token_name = token_name.clone();
     let worker_ws_live = Arc::clone(&ws_live_flag);
     let worker_unread_queue = Arc::clone(&unread_queue);
     let mut worker_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
+        let exec_adapter = ExecAdapter::new();
+        let herdr_adapter = HerdrAdapter;
         while let Some(item) = rx.recv().await {
             if *worker_shutdown_rx.borrow() {
                 break;
@@ -814,7 +819,10 @@ pub(crate) async fn watch_single_target(
                 .lock()
                 .expect("live_target lock poisoned")
                 .clone();
-            let adapter = build_adapter(current_target.runner);
+            let adapter: &dyn WatcherAdapter = match current_target.runner {
+                RunnerKind::Exec => &exec_adapter,
+                RunnerKind::Herdr => &herdr_adapter,
+            };
 
             if let Some(ref rep) = worker_reporter {
                 rep.set_target_phase(
@@ -853,12 +861,13 @@ pub(crate) async fn watch_single_target(
             };
 
             let dispatch_env = DispatchEnv {
-                adapter: adapter.as_ref(),
+                adapter,
                 client: &worker_client,
                 target: &current_target,
                 identity_id: &worker_identity_id,
                 sessions: &worker_sessions,
                 ws_out_tx: &worker_ws_tx,
+                approvals: Some(&worker_approvals),
                 on_activity_change: &on_phase,
             };
 
@@ -891,6 +900,7 @@ pub(crate) async fn watch_single_target(
                 }
             }
         }
+        exec_adapter.shutdown().await;
     });
 
     let ws_url = client.ws_url();
@@ -904,6 +914,7 @@ pub(crate) async fn watch_single_target(
     let status_reporter = reporter.clone();
     let status_token_name = token_name.clone();
     let status_ws_live = Arc::clone(&ws_live_flag);
+    let status_approvals = approvals.clone();
 
     let event_handle = Arc::clone(&live_handle);
     let event_target = Arc::clone(&live_target);
@@ -913,6 +924,7 @@ pub(crate) async fn watch_single_target(
     let event_unread_queue = unread_queue;
     let event_reporter = reporter;
     let event_token_name = token_name;
+    let event_approvals = approvals.clone();
 
     tokio::select! {
         _ = wait_for_shutdown(&mut shutdown_rx) => {}
@@ -960,6 +972,7 @@ pub(crate) async fn watch_single_target(
                         });
                     }
                 } else {
+                    status_approvals.cancel_all();
                     warn!(handle = %h, "WebSocket disconnected — reconnecting...");
                     if let Some(ref rep) = status_reporter {
                         rep.push_log(format!("[@{h}] disconnected — reconnecting..."));
@@ -1034,11 +1047,20 @@ pub(crate) async fn watch_single_target(
                         .expect("unread queue lock poisoned")
                         .acknowledge(unread_id);
                 }
+                WsEvent::ApprovalResolved {
+                    request_id,
+                    identity_id,
+                    decision,
+                    ..
+                } if identity_id == event_me_id => {
+                    event_approvals.resolve(&request_id, decision);
+                }
                 _ => {}
             },
         ) => {}
     }
 
+    approvals.cancel_all();
     Ok(())
 }
 
@@ -1094,6 +1116,7 @@ struct DispatchEnv<'a> {
     identity_id: &'a str,
     sessions: &'a SessionStore,
     ws_out_tx: &'a mpsc::UnboundedSender<WsClientMessage>,
+    approvals: Option<&'a ApprovalBroker>,
     on_activity_change: &'a (dyn Fn(ActivityState) + Send + Sync),
 }
 
@@ -1188,16 +1211,29 @@ async fn dispatch_unread_item(
         detail: None,
     });
 
+    let progress_aware = adapter.progress_aware(target);
+    let last_activity_state = Mutex::new(ActivityState::Working);
     let on_activity = |update: ActivityUpdate| {
+        let detail = if update.state == ActivityState::Working && !progress_aware {
+            None
+        } else {
+            update.detail
+        };
         let _ = ws_out_tx.send(WsClientMessage::Activity {
             channel_id: item.channel_id.clone(),
             thread_id: Some(thread_id.clone()),
             active: true,
             state: update.state,
             pane_id: update.pane_id,
-            detail: update.detail,
+            detail,
         });
-        (env.on_activity_change)(update.state);
+        let mut prev = last_activity_state
+            .lock()
+            .expect("activity state lock poisoned");
+        if *prev != update.state {
+            *prev = update.state;
+            (env.on_activity_change)(update.state);
+        }
     };
 
     let ctx = DispatchContext {
@@ -1209,6 +1245,7 @@ async fn dispatch_unread_item(
         thread_id: &thread_id,
         sessions,
         on_activity: &on_activity,
+        approvals: env.approvals,
     };
 
     let outcome = adapter.dispatch(ctx).await;

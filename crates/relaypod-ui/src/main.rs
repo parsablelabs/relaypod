@@ -11,8 +11,8 @@ use relaypod_client::{
     mcp_config_snippet, spawn_runtime, ActiveWorker, ClientCommand, ClientRuntime, WorkspaceState,
 };
 use relaypod_core::{
-    ActivityState, AgentConfig, Channel, CreatedIdentity, Identity, IdentityKind, Message,
-    UpdateChannelRequest, UpdateIdentityRequest,
+    ActivityState, AgentConfig, ApprovalDecision, ApprovalRequest, Channel, CreatedIdentity,
+    Identity, IdentityKind, Message, UpdateChannelRequest, UpdateIdentityRequest,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -1962,14 +1962,28 @@ impl eframe::App for RelayPodApp {
                                     .cloned()
                                     .collect();
                                 if !thread_workers.is_empty() {
-                                    if let Some(pane_id) = render_activity_banners(
+                                    if let Some(banner_action) = render_activity_banners(
                                         ui,
                                         &thread_workers,
+                                        &self.state.pending_approvals,
                                         true,
                                         &self.state.watcher,
                                     ) {
-                                        self.runtime
-                                            .send(ClientCommand::FocusHerdrPane { pane_id });
+                                        match banner_action {
+                                            ActivityBannerAction::FocusHerdrPane(pane_id) => {
+                                                self.runtime
+                                                    .send(ClientCommand::FocusHerdrPane { pane_id });
+                                            }
+                                            ActivityBannerAction::ResolveApproval {
+                                                request_id,
+                                                decision,
+                                            } => {
+                                                self.runtime.send(ClientCommand::ResolveApproval {
+                                                    request_id,
+                                                    decision,
+                                                });
+                                            }
+                                        }
                                     }
                                     ui.add_space(6.0);
                                 }
@@ -2083,6 +2097,7 @@ impl eframe::App for RelayPodApp {
                                             &msg,
                                             can_delete,
                                             &workers,
+                                            &self.state.pending_approvals,
                                             CardUnreadState {
                                                 self_unacked,
                                                 thread_unread_count: thread_unread_ids.len(),
@@ -2114,6 +2129,15 @@ impl eframe::App for RelayPodApp {
                                             MessageCardAction::FocusHerdrPane(pane_id) => {
                                                 self.runtime.send(ClientCommand::FocusHerdrPane {
                                                     pane_id,
+                                                });
+                                            }
+                                            MessageCardAction::ResolveApproval {
+                                                request_id,
+                                                decision,
+                                            } => {
+                                                self.runtime.send(ClientCommand::ResolveApproval {
+                                                    request_id,
+                                                    decision,
                                                 });
                                             }
                                             MessageCardAction::None => {}
@@ -3056,12 +3080,22 @@ fn can_focus_worker_in_herdr(watcher: &watch::WatcherSnapshot, worker: &ActiveWo
             .is_some()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActivityBannerAction {
+    FocusHerdrPane(String),
+    ResolveApproval {
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+}
+
 fn render_blocked_banner(
     ui: &mut egui::Ui,
     worker: &ActiveWorker,
+    approval: Option<&ApprovalRequest>,
     default_peek_open: bool,
     can_focus_locally: bool,
-) -> Option<String> {
+) -> Option<ActivityBannerAction> {
     let dark = ui.visuals().dark_mode;
     let (fill, border, text_color, peek_bg, peek_border, peek_text) = if dark {
         (
@@ -3093,7 +3127,10 @@ fn render_blocked_banner(
     let mut peek_open = ui
         .data_mut(|d| d.get_temp::<bool>(peek_id))
         .unwrap_or(default_peek_open);
-    let mut focus_pane: Option<String> = None;
+    let mut action: Option<ActivityBannerAction> = None;
+    let detail_text = approval
+        .and_then(|a| a.detail.as_deref())
+        .or(worker.detail.as_deref());
 
     egui::Frame::new()
         .fill(fill)
@@ -3104,13 +3141,17 @@ fn render_blocked_banner(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 draw_activity_dots(ui, ActivityState::Blocked);
-                ui.label(
-                    egui::RichText::new(format_workers_label(
+                let header_label = match approval {
+                    Some(req) => format!("@{} needs approval: {}", worker.handle, req.summary),
+                    None => format_workers_label(
                         std::slice::from_ref(&worker.handle),
                         ActivityState::Blocked,
-                    ))
-                    .size(12.0)
-                    .color(text_color),
+                    ),
+                };
+                ui.label(
+                    egui::RichText::new(header_label)
+                        .size(12.0)
+                        .color(text_color),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if can_focus_locally {
@@ -3120,11 +3161,12 @@ fn render_blocked_banner(
                                 .on_hover_text(format!("Focus pane {pane_id} in Herdr"))
                                 .clicked()
                             {
-                                focus_pane = Some(pane_id.clone());
+                                action =
+                                    Some(ActivityBannerAction::FocusHerdrPane(pane_id.clone()));
                             }
                         }
                     }
-                    if worker.detail.is_some() {
+                    if detail_text.is_some() {
                         let toggle_label = if peek_open { "Hide peek" } else { "Peek" };
                         if ui
                             .small_button(toggle_label)
@@ -3138,8 +3180,78 @@ fn render_blocked_banner(
                 });
             });
 
+            if let Some(req) = approval {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let approve_fill = if dark {
+                        Color32::from_rgb(22, 101, 52)
+                    } else {
+                        Color32::from_rgb(22, 163, 74)
+                    };
+                    let always_fill = if dark {
+                        Color32::from_rgb(30, 64, 175)
+                    } else {
+                        Color32::from_rgb(37, 99, 235)
+                    };
+                    let deny_fill = if dark {
+                        Color32::from_rgb(127, 29, 29)
+                    } else {
+                        Color32::from_rgb(220, 38, 38)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Approve")
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(approve_fill),
+                        )
+                        .on_hover_text("Approve this permission request once")
+                        .clicked()
+                    {
+                        action = Some(ActivityBannerAction::ResolveApproval {
+                            request_id: req.request_id.clone(),
+                            decision: ApprovalDecision::Approve,
+                        });
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Always allow")
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(always_fill),
+                        )
+                        .on_hover_text("Approve and don't ask again for this permission in the current session")
+                        .clicked()
+                    {
+                        action = Some(ActivityBannerAction::ResolveApproval {
+                            request_id: req.request_id.clone(),
+                            decision: ApprovalDecision::ApproveForSession,
+                        });
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Deny").size(11.5).color(Color32::WHITE),
+                            )
+                            .fill(deny_fill),
+                        )
+                        .on_hover_text("Deny this agent permission request")
+                        .clicked()
+                    {
+                        action = Some(ActivityBannerAction::ResolveApproval {
+                            request_id: req.request_id.clone(),
+                            decision: ApprovalDecision::Deny,
+                        });
+                    }
+                });
+            }
+
             if peek_open {
-                if let Some(ref detail) = worker.detail {
+                if let Some(detail) = detail_text {
                     ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(peek_bg)
@@ -3168,42 +3280,166 @@ fn render_blocked_banner(
             }
         });
 
-    focus_pane
+    action
+}
+
+fn render_working_progress_banner(
+    ui: &mut egui::Ui,
+    worker: &ActiveWorker,
+    detail: &str,
+    default_live_open: bool,
+) {
+    let dark = ui.visuals().dark_mode;
+    let (fill, border, text_color, live_bg, live_border, live_text) = if dark {
+        (
+            Color32::from_rgb(42, 38, 56),
+            Color32::from_rgb(92, 74, 140),
+            Color32::from_rgb(216, 204, 255),
+            Color32::from_rgb(26, 23, 38),
+            Color32::from_rgb(72, 58, 112),
+            Color32::from_rgb(228, 222, 248),
+        )
+    } else {
+        (
+            Color32::from_rgb(243, 238, 255),
+            Color32::from_rgb(196, 181, 253),
+            Color32::from_rgb(91, 33, 182),
+            Color32::from_rgb(250, 248, 255),
+            Color32::from_rgb(216, 204, 255),
+            Color32::from_rgb(59, 25, 118),
+        )
+    };
+
+    let live_id = ui.make_persistent_id((
+        "working_live_open",
+        &worker.identity_id,
+        &worker.channel_id,
+        &worker.thread_id,
+        default_live_open,
+    ));
+    let mut live_open = ui
+        .data_mut(|d| d.get_temp::<bool>(live_id))
+        .unwrap_or(default_live_open);
+
+    let first_line = detail.lines().next().unwrap_or("").trim();
+    let step_label = first_line
+        .strip_prefix("Step: ")
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{} is working — {s}", worker.handle))
+        .unwrap_or_else(|| format!("@{} is working...", worker.handle));
+    let body_text = detail
+        .strip_prefix(first_line)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && first_line.starts_with("Step: "))
+        .unwrap_or(detail);
+
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                draw_activity_dots(ui, ActivityState::Working);
+                ui.label(egui::RichText::new(step_label).size(12.0).color(text_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if live_open { "Hide live" } else { "Live" };
+                    if ui
+                        .small_button(toggle_label)
+                        .on_hover_text("Toggle live streaming progress from this agent")
+                        .clicked()
+                    {
+                        live_open = !live_open;
+                        ui.data_mut(|d| d.insert_temp(live_id, live_open));
+                    }
+                });
+            });
+
+            if live_open && !body_text.is_empty() {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(live_bg)
+                    .stroke(Stroke::new(1.0_f32, live_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::both()
+                            .id_salt(live_id.with("scroll"))
+                            .max_height(160.0)
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(body_text)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(live_text),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                    });
+            }
+        });
 }
 
 fn render_activity_banners(
     ui: &mut egui::Ui,
     workers: &[ActiveWorker],
+    pending_approvals: &[ApprovalRequest],
     default_peek_open: bool,
     watcher: &watch::WatcherSnapshot,
-) -> Option<String> {
+) -> Option<ActivityBannerAction> {
     let blocked: Vec<&ActiveWorker> = workers
         .iter()
         .filter(|w| w.state == ActivityState::Blocked)
         .collect();
-    let working: Vec<String> = workers
+    let working_with_progress: Vec<(&ActiveWorker, &str)> = workers
         .iter()
         .filter(|w| w.state == ActivityState::Working)
+        .filter_map(|w| w.detail.as_deref().map(|d| (w, d)))
+        .collect();
+    let working_plain: Vec<String> = workers
+        .iter()
+        .filter(|w| w.state == ActivityState::Working && w.detail.is_none())
         .map(|w| w.handle.clone())
         .collect();
 
-    let mut focus_pane: Option<String> = None;
-    for (idx, worker) in blocked.iter().enumerate() {
-        if idx > 0 {
+    let mut action: Option<ActivityBannerAction> = None;
+    let mut rendered_any = false;
+    for worker in &blocked {
+        if rendered_any {
             ui.add_space(4.0);
         }
         let can_focus = can_focus_worker_in_herdr(watcher, worker);
-        if let Some(pane_id) = render_blocked_banner(ui, worker, default_peek_open, can_focus) {
-            focus_pane = Some(pane_id);
+        let approval = pending_approvals.iter().find(|a| {
+            a.identity_id == worker.identity_id
+                && a.channel_id == worker.channel_id
+                && a.thread_id == worker.thread_id
+        });
+        if let Some(act) = render_blocked_banner(ui, worker, approval, default_peek_open, can_focus)
+        {
+            action = Some(act);
         }
+        rendered_any = true;
     }
-    if !working.is_empty() {
-        if !blocked.is_empty() {
+    for (worker, detail) in &working_with_progress {
+        if rendered_any {
             ui.add_space(4.0);
         }
-        render_activity_banner(ui, &working, ActivityState::Working);
+        render_working_progress_banner(ui, worker, detail, default_peek_open);
+        rendered_any = true;
     }
-    focus_pane
+    if !working_plain.is_empty() {
+        if rendered_any {
+            ui.add_space(4.0);
+        }
+        render_activity_banner(ui, &working_plain, ActivityState::Working);
+    }
+    action
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3220,6 +3456,10 @@ enum MessageCardAction {
     UnackMessage,
     Delete,
     FocusHerdrPane(String),
+    ResolveApproval {
+        request_id: String,
+        decision: ApprovalDecision,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3256,6 +3496,7 @@ fn render_message_card(
     msg: &Message,
     can_delete: bool,
     workers: &[ActiveWorker],
+    pending_approvals: &[ApprovalRequest],
     unread: CardUnreadState,
     watcher: &watch::WatcherSnapshot,
 ) -> MessageCardAction {
@@ -3310,8 +3551,21 @@ fn render_message_card(
         }
         if !workers.is_empty() {
             ui.add_space(6.0);
-            if let Some(pane_id) = render_activity_banners(ui, workers, false, watcher) {
-                action = MessageCardAction::FocusHerdrPane(pane_id);
+            if let Some(banner_action) =
+                render_activity_banners(ui, workers, pending_approvals, false, watcher)
+            {
+                action = match banner_action {
+                    ActivityBannerAction::FocusHerdrPane(pane_id) => {
+                        MessageCardAction::FocusHerdrPane(pane_id)
+                    }
+                    ActivityBannerAction::ResolveApproval {
+                        request_id,
+                        decision,
+                    } => MessageCardAction::ResolveApproval {
+                        request_id,
+                        decision,
+                    },
+                };
             }
         }
     });
@@ -4292,6 +4546,7 @@ mod tests {
                     &msg,
                     false,
                     &[],
+                    &[],
                     CardUnreadState {
                         self_unacked: false,
                         thread_unread_count: 1,
@@ -4308,6 +4563,7 @@ mod tests {
                     ui,
                     &msg,
                     false,
+                    &[],
                     &[],
                     CardUnreadState {
                         self_unacked: false,

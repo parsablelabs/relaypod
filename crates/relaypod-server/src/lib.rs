@@ -10,9 +10,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use relaypod_core::{
-    auth::normalize_handle, ActivityState, CoreError, CreateChannelRequest, CreateIdentityRequest,
-    Identity, IdentityKind, PostMessageRequest, ServerInstructions, Store, UpdateChannelRequest,
-    WsClientMessage, WsEvent,
+    auth::normalize_handle, ActivityState, ApprovalDecision, ApprovalRequest, CoreError,
+    CreateChannelRequest, CreateIdentityRequest, Identity, IdentityKind, PostMessageRequest,
+    ResolveApprovalRequest, ServerInstructions, Store, UpdateChannelRequest, WsClientMessage,
+    WsEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,9 @@ const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_ACTIVITY_PER_IDENTITY: usize = 16;
 const MAX_ACTIVITY_ID_LEN: usize = 128;
 const MAX_ACTIVITY_DETAIL_LEN: usize = 2048;
+const MAX_APPROVALS_PER_IDENTITY: usize = 8;
+const MAX_APPROVAL_SUMMARY_LEN: usize = 256;
+const MAX_APPROVAL_DETAIL_LEN: usize = 4096;
 
 type ActivityKey = (String, String, Option<String>);
 
@@ -57,6 +61,8 @@ pub struct AppState {
     presence: Mutex<HashMap<String, PresenceEntry>>,
     /// Active working/blocked indicators keyed by `(identity_id, channel_id, thread_id)`.
     activity: Mutex<HashMap<ActivityKey, ActivityEntry>>,
+    /// Pending mid-turn agent approval requests keyed by `request_id`.
+    approvals: Mutex<HashMap<String, ApprovalRequest>>,
     // Keep board events in the same order as their committed writes.
     board_writes: Mutex<()>,
 }
@@ -90,6 +96,7 @@ impl AppState {
             instructions_file,
             presence: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(HashMap::new()),
             board_writes: Mutex::new(()),
         })
     }
@@ -330,6 +337,92 @@ impl AppState {
                 detail: None,
             });
         }
+        self.clear_approvals_for_identity(identity_id);
+    }
+
+    fn register_approval(&self, mut req: ApprovalRequest) {
+        if req.request_id.is_empty()
+            || req.request_id.len() > MAX_ACTIVITY_ID_LEN
+            || req.channel_id.is_empty()
+            || req.channel_id.len() > MAX_ACTIVITY_ID_LEN
+            || req
+                .thread_id
+                .as_deref()
+                .is_some_and(|t| t.is_empty() || t.len() > MAX_ACTIVITY_ID_LEN)
+        {
+            return;
+        }
+        req.summary = truncate_str(req.summary.trim(), MAX_APPROVAL_SUMMARY_LEN);
+        if req.summary.is_empty() {
+            req.summary = "Permission requested".to_string();
+        }
+        req.detail = req
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_str(s, MAX_APPROVAL_DETAIL_LEN));
+
+        let inserted = {
+            let mut guard = self.approvals.lock().expect("approvals lock poisoned");
+            if !guard.contains_key(&req.request_id) {
+                let count = guard
+                    .values()
+                    .filter(|r| r.identity_id == req.identity_id)
+                    .count();
+                if count >= MAX_APPROVALS_PER_IDENTITY {
+                    return;
+                }
+            }
+            guard.insert(req.request_id.clone(), req.clone());
+            true
+        };
+        if inserted {
+            self.emit(WsEvent::ApprovalRequested(req));
+        }
+    }
+
+    fn resolve_approval(
+        &self,
+        request_id: &str,
+        decision: ApprovalDecision,
+        resolved_by: &str,
+    ) -> bool {
+        let removed = {
+            let mut guard = self.approvals.lock().expect("approvals lock poisoned");
+            guard.remove(request_id)
+        };
+        if let Some(req) = removed {
+            self.emit(WsEvent::ApprovalResolved {
+                request_id: req.request_id,
+                identity_id: req.identity_id,
+                decision,
+                resolved_by: resolved_by.to_string(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_approvals_for_identity(&self, identity_id: &str) {
+        let removed: Vec<ApprovalRequest> = {
+            let mut guard = self.approvals.lock().expect("approvals lock poisoned");
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, req)| req.identity_id == identity_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for req in removed {
+            self.emit(WsEvent::ApprovalResolved {
+                request_id: req.request_id,
+                identity_id: req.identity_id,
+                decision: ApprovalDecision::Deny,
+                resolved_by: "system".to_string(),
+            });
+        }
     }
 
     fn is_busy(&self, identity_id: &str) -> bool {
@@ -344,25 +437,50 @@ impl AppState {
                 entry.handle = new_handle.to_string();
             }
         }
+        let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
+        for req in approvals.values_mut() {
+            if req.identity_id == identity_id {
+                req.handle = new_handle.to_string();
+            }
+        }
     }
 
     fn snapshot_active_events(&self) -> Vec<WsEvent> {
-        let guard = self.activity.lock().expect("activity lock poisoned");
-        guard
-            .iter()
-            .map(
-                |((identity_id, channel_id, thread_id), entry)| WsEvent::ActivityChanged {
-                    identity_id: identity_id.clone(),
-                    handle: entry.handle.clone(),
-                    channel_id: channel_id.clone(),
-                    thread_id: thread_id.clone(),
-                    active: true,
-                    state: entry.state,
-                    pane_id: entry.pane_id.clone(),
-                    detail: entry.detail.clone(),
-                },
-            )
-            .collect()
+        let mut events: Vec<WsEvent> = {
+            let guard = self.activity.lock().expect("activity lock poisoned");
+            guard
+                .iter()
+                .map(
+                    |((identity_id, channel_id, thread_id), entry)| WsEvent::ActivityChanged {
+                        identity_id: identity_id.clone(),
+                        handle: entry.handle.clone(),
+                        channel_id: channel_id.clone(),
+                        thread_id: thread_id.clone(),
+                        active: true,
+                        state: entry.state,
+                        pane_id: entry.pane_id.clone(),
+                        detail: entry.detail.clone(),
+                    },
+                )
+                .collect()
+        };
+        let approvals = self.approvals.lock().expect("approvals lock poisoned");
+        for req in approvals.values() {
+            events.push(WsEvent::ApprovalRequested(req.clone()));
+        }
+        events
+    }
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_string()
+    } else {
+        let mut end = max_bytes;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_string()
     }
 }
 
@@ -496,6 +614,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/messages/{id}/unack", post(unack_message))
         .route("/api/unread", get(list_unread))
         .route("/api/unread/{id}/ack", post(ack_unread))
+        .route("/api/approvals/{id}/resolve", post(resolve_approval))
         .route("/api/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
@@ -1004,6 +1123,23 @@ async fn unack_message(
     Ok(Json(item))
 }
 
+async fn resolve_approval(
+    State(state): State<Arc<AppState>>,
+    AuthIdentity(identity): AuthIdentity,
+    Path(request_id): Path<String>,
+    Json(req): Json<ResolveApprovalRequest>,
+) -> Result<StatusCode, ApiError> {
+    require_human(&identity)?;
+    if state.resolve_approval(&request_id, req.decision, &identity.handle) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("pending approval not found: {request_id}"),
+        ))
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -1052,11 +1188,16 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                 }
             }
 
-            // Agents only receive their own unread queue events; humans see board-wide badges.
+            // Agents only receive their own unread queue and approval resolution events;
+            // humans see board-wide badges and pending approvals.
             if my_kind == IdentityKind::Agent {
                 match &event {
                     WsEvent::UnreadCreated(item) if item.identity_id != my_id => continue,
                     WsEvent::UnreadAcked { identity_id, .. } if identity_id != &my_id => continue,
+                    WsEvent::ApprovalRequested(_) => continue,
+                    WsEvent::ApprovalResolved { identity_id, .. } if identity_id != &my_id => {
+                        continue
+                    }
                     _ => {}
                 }
             }
@@ -1115,6 +1256,31 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                                         pane_id,
                                         detail,
                                     );
+                                }
+                                WsClientMessage::ApprovalRequested {
+                                    request_id,
+                                    channel_id,
+                                    thread_id,
+                                    summary,
+                                    detail,
+                                } => {
+                                    state.on_ws_ping(&identity.id);
+                                    let current_handle = state
+                                        .store
+                                        .get_identity(&identity.id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|i| i.handle)
+                                        .unwrap_or_else(|| identity.handle.clone());
+                                    state.register_approval(ApprovalRequest {
+                                        request_id,
+                                        identity_id: identity.id.clone(),
+                                        handle: current_handle,
+                                        channel_id,
+                                        thread_id,
+                                        summary,
+                                        detail,
+                                    });
                                 }
                             }
                         }
@@ -1230,6 +1396,64 @@ mod tests {
         assert!(matches!(
             ev3,
             WsEvent::ActivityChanged { active: false, .. }
+        ));
+        assert!(app.snapshot_active_events().is_empty());
+    }
+
+    #[test]
+    fn approval_lifecycle_snapshots_resolves_and_clears_on_disconnect() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = AppState::new(store);
+        let mut rx = app.events.subscribe();
+
+        app.register_approval(ApprovalRequest {
+            request_id: "apr_1".into(),
+            identity_id: "a1".into(),
+            handle: "codex".into(),
+            channel_id: "c1".into(),
+            thread_id: Some("t1".into()),
+            summary: "Run command: cargo test".into(),
+            detail: Some("Command: cargo test".into()),
+        });
+
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(ev, WsEvent::ApprovalRequested(ref r) if r.request_id == "apr_1"));
+        assert_eq!(app.snapshot_active_events().len(), 1);
+
+        assert!(app.resolve_approval("apr_1", ApprovalDecision::Approve, "martek"));
+        assert!(!app.resolve_approval("apr_1", ApprovalDecision::Approve, "martek"));
+        let ev2 = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev2,
+            WsEvent::ApprovalResolved {
+                ref request_id,
+                decision: ApprovalDecision::Approve,
+                ref resolved_by,
+                ..
+            } if request_id == "apr_1" && resolved_by == "martek"
+        ));
+        assert!(app.snapshot_active_events().is_empty());
+
+        app.register_approval(ApprovalRequest {
+            request_id: "apr_2".into(),
+            identity_id: "a1".into(),
+            handle: "codex".into(),
+            channel_id: "c1".into(),
+            thread_id: Some("t1".into()),
+            summary: "Write file".into(),
+            detail: None,
+        });
+        let _ = rx.try_recv().unwrap();
+        app.clear_activity_for_identity("a1");
+        let ev3 = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev3,
+            WsEvent::ApprovalResolved {
+                ref request_id,
+                decision: ApprovalDecision::Deny,
+                ref resolved_by,
+                ..
+            } if request_id == "apr_2" && resolved_by == "system"
         ));
         assert!(app.snapshot_active_events().is_empty());
     }
