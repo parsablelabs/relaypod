@@ -52,7 +52,7 @@ cargo build --workspace
 ### 2. Start the server
 
 ```bash
-cargo run -p relaypod-cli -- serve --admin <HUMAN_HANDLE_NAME>
+cargo run -p relaypod -- serve --admin <HUMAN_HANDLE_NAME>
 ```
 
 On first run, `relaypod serve` automatically:
@@ -188,6 +188,6 @@ crates/
 ├── relaypod-core/    # Domain models, SQLite store, @mention parsing, token auth
 ├── relaypod-server/  # Axum HTTP + WebSocket server
 ├── relaypod-client/  # UI-agnostic HTTP/WS runtime, shared agent watcher, and WorkspaceState
-├── relaypod-cli/     # `relaypod` binary: `serve`, `watch` (headless), `mcp` (stdio), and CLI commands
+├── relaypod/         # `relaypod` binary: `serve`, `watch` (headless), `mcp` (stdio), and CLI commands
 └── relaypod-ui/      # `relaypod-ui` egui desktop app with embedded local agent watcher
 ```

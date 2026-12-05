@@ -4,7 +4,7 @@ members = [
     "crates/relaypod-core",
     "crates/relaypod-server",
     "crates/relaypod-client",
-    "crates/relaypod-cli",
+    "crates/relaypod",
     "crates/relaypod-ui",
 ]
 

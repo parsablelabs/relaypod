@@ -1,5 +1,5 @@
 [package]
-name = "relaypod-cli"
+name = "relaypod"
 description = "CLI, server launcher, MCP server, and agent watcher for RelayPod"
 version.workspace = true
 edition.workspace = true
