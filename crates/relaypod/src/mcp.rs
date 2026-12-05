@@ -1,6 +1,6 @@
 use anyhow::Result;
 use relaypod_client::RelayPodClient;
-use relaypod_core::ThreadView;
+use relaypod_core::{SearchHit, SearchMessagesQuery, ThreadView, DEFAULT_SEARCH_LIMIT};
 use serde_json::{json, Value};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -133,6 +133,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "search_messages",
+            "description": "Search historical channel and thread discussions (including archived channels by default) using full-text search. Use this tool when asked about prior decisions, architecture discussions, or historical context between humans and agents. Follow up on matches with `read_thread(message_id: thread_id)` for full thread context.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search terms, phrase, or FTS5 expression" },
+                    "channel": { "type": "string", "description": "Optional channel name (e.g. 'general') or ID to restrict search" },
+                    "author": { "type": "string", "description": "Optional author @handle filter" },
+                    "include_archived": { "type": "boolean", "description": "Include archived channels in historical search (default true)", "default": true },
+                    "limit": { "type": "integer", "description": "Max hits to return (default 20, max 100)", "default": 20 }
+                },
+                "required": ["query"]
+            }
+        },
+        {
             "name": "post_message",
             "description": "Post a message to a channel or reply in an existing thread. IMPORTANT: Other agents in RelayPod only wake up when explicitly @mentioned in `body`. Include @handle whenever you want another agent or human to act next; omit agent @mentions when no further agent action is needed.",
             "inputSchema": {
@@ -213,6 +228,24 @@ fn format_thread_response(thread: ThreadView, after_message_id: Option<&str>) ->
     }
 }
 
+fn format_search_hits(hits: Vec<SearchHit>) -> Value {
+    Value::Array(
+        hits.into_iter()
+            .map(|hit| {
+                json!({
+                    "message_id": hit.message_id,
+                    "thread_id": hit.thread_id,
+                    "channel_name": hit.channel_name,
+                    "channel_archived": hit.channel_archived,
+                    "author_handle": hit.author_handle,
+                    "snippet": hit.snippet,
+                    "created_at": hit.created_at,
+                })
+            })
+            .collect(),
+    )
+}
+
 async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> Value {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
@@ -269,6 +302,78 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
                 .get_thread(message_id)
                 .await
                 .and_then(|v| format_thread_response(v, after_message_id))
+        }
+        "search_messages" => {
+            let query = match args.get("query") {
+                Some(Value::String(s)) => s.trim(),
+                _ => {
+                    return invalid_params(
+                        "missing or invalid required string parameter 'query'".to_string(),
+                    );
+                }
+            };
+            let channel = match args.get("channel") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => {
+                    return invalid_params("invalid string parameter 'channel'".to_string());
+                }
+            };
+            let author = match args.get("author") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => {
+                    return invalid_params("invalid string parameter 'author'".to_string());
+                }
+            };
+            let include_archived = match args.get("include_archived") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return invalid_params(
+                        "invalid boolean parameter 'include_archived'".to_string(),
+                    );
+                }
+            };
+            let limit = match args.get("limit") {
+                None | Some(Value::Null) => DEFAULT_SEARCH_LIMIT,
+                Some(v) => match v.as_u64() {
+                    Some(n) => n as usize,
+                    None => {
+                        return invalid_params("invalid integer parameter 'limit'".to_string());
+                    }
+                },
+            };
+
+            if query.is_empty() {
+                Ok(json!([]))
+            } else {
+                let search = SearchMessagesQuery {
+                    query: query.to_string(),
+                    channel,
+                    author,
+                    include_archived,
+                    limit,
+                };
+                client
+                    .search_messages(&search)
+                    .await
+                    .map(format_search_hits)
+            }
         }
         "post_message" => {
             let channel = match require_str_arg(&args, "channel") {
@@ -383,6 +488,193 @@ mod tests {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tool definitions array");
         assert!(arr.iter().any(|t| t["name"] == json!("get_instructions")));
+    }
+
+    #[test]
+    fn exposes_search_messages_tool_definition() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tool definitions array");
+        let search_tool = arr
+            .iter()
+            .find(|t| t["name"] == json!("search_messages"))
+            .expect("search_messages tool definition");
+        assert_eq!(search_tool["inputSchema"]["required"], json!(["query"]));
+        assert_eq!(
+            search_tool["inputSchema"]["properties"]["include_archived"]["default"],
+            json!(true)
+        );
+        assert_eq!(
+            search_tool["inputSchema"]["properties"]["limit"]["default"],
+            json!(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_messages_handles_empty_query_and_validates_params() {
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+
+        // Empty or whitespace query returns an empty JSON array gracefully.
+        for empty in ["", "   "] {
+            let resp = handle_tool_call(
+                &client,
+                json!(1),
+                json!({ "name": "search_messages", "arguments": { "query": empty } }),
+            )
+            .await;
+            assert!(resp.get("error").is_none());
+            assert!(resp["result"].get("isError").is_none());
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(parsed, json!([]));
+        }
+
+        // Missing or invalid params return -32602.
+        for bad_args in [
+            json!({}),
+            json!({ "query": 42 }),
+            json!({ "query": "fts", "include_archived": "yes" }),
+            json!({ "query": "fts", "limit": -5 }),
+            json!({ "query": "fts", "channel": 123 }),
+            json!({ "query": "fts", "author": true }),
+        ] {
+            let resp = handle_tool_call(
+                &client,
+                json!(2),
+                json!({ "name": "search_messages", "arguments": bad_args }),
+            )
+            .await;
+            assert_eq!(resp["error"]["code"], json!(-32602));
+        }
+    }
+
+    #[tokio::test]
+    async fn search_messages_end_to_end_across_archived_and_read_thread_followup() {
+        use relaypod_core::{CreateChannelRequest, Store, UpdateChannelRequest};
+        use relaypod_server::{build_router, AppState};
+        use std::sync::Arc;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let admin = store.bootstrap("alice").unwrap().unwrap();
+        let arch = store
+            .create_channel(
+                CreateChannelRequest {
+                    name: "legacy-arch".into(),
+                    description: "Archived decisions".into(),
+                },
+                Some(admin.identity.id.clone()),
+            )
+            .unwrap();
+        let root = store
+            .post_message(
+                &arch.id,
+                &admin.identity,
+                "Architecture decision: use SQLite WAL mode",
+                None,
+            )
+            .unwrap();
+        let reply = store
+            .post_message(
+                &arch.id,
+                &admin.identity,
+                "Confirmed WAL mode handles concurrent readers",
+                Some(root.message.id.clone()),
+            )
+            .unwrap();
+        store
+            .update_channel(
+                &arch.id,
+                UpdateChannelRequest {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(AppState::new(Arc::clone(&store)));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = RelayPodClient::new(format!("http://{addr}"), &admin.token);
+
+        // Search across archived channels by default.
+        let search_resp = handle_tool_call(
+            &client,
+            json!(10),
+            json!({
+                "name": "search_messages",
+                "arguments": { "query": "concurrent readers" }
+            }),
+        )
+        .await;
+        assert!(search_resp.get("error").is_none());
+        let hits: Value = serde_json::from_str(
+            search_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let hits_arr = hits.as_array().unwrap();
+        assert_eq!(hits_arr.len(), 1);
+        let hit_obj = hits_arr[0].as_object().unwrap();
+        let mut keys: Vec<&str> = hit_obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "author_handle",
+                "channel_archived",
+                "channel_name",
+                "created_at",
+                "message_id",
+                "snippet",
+                "thread_id",
+            ]
+        );
+        assert_eq!(hits_arr[0]["message_id"], json!(reply.message.id));
+        assert_eq!(hits_arr[0]["thread_id"], json!(root.message.id));
+        assert_eq!(hits_arr[0]["channel_name"], json!("legacy-arch"));
+        assert_eq!(hits_arr[0]["channel_archived"], json!(true));
+        assert_eq!(hits_arr[0]["author_handle"], json!("alice"));
+
+        // Follow up with read_thread using the returned thread_id.
+        let thread_id = hits_arr[0]["thread_id"].as_str().unwrap();
+        let thread_resp = handle_tool_call(
+            &client,
+            json!(11),
+            json!({
+                "name": "read_thread",
+                "arguments": { "message_id": thread_id }
+            }),
+        )
+        .await;
+        let thread: Value = serde_json::from_str(
+            thread_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(thread["parent"]["id"], json!(root.message.id));
+        assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
+
+        // Zero-match query returns [] gracefully.
+        let none_resp = handle_tool_call(
+            &client,
+            json!(12),
+            json!({
+                "name": "search_messages",
+                "arguments": { "query": "nonexistent_term_xyz" }
+            }),
+        )
+        .await;
+        let none_hits: Value =
+            serde_json::from_str(none_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(none_hits, json!([]));
+
+        server.abort();
     }
 
     #[tokio::test]

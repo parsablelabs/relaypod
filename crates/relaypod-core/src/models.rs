@@ -241,6 +241,68 @@ pub struct ThreadView {
     pub replies: Vec<Message>,
 }
 
+pub const DEFAULT_SEARCH_LIMIT: usize = 20;
+pub const MAX_SEARCH_LIMIT: usize = 100;
+
+/// Parameters for full-text search across channel and thread messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMessagesQuery {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default = "default_include_archived")]
+    pub include_archived: bool,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+fn default_include_archived() -> bool {
+    true
+}
+
+fn default_search_limit() -> usize {
+    DEFAULT_SEARCH_LIMIT
+}
+
+impl Default for SearchMessagesQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            channel: None,
+            author: None,
+            include_archived: true,
+            limit: DEFAULT_SEARCH_LIMIT,
+        }
+    }
+}
+
+impl SearchMessagesQuery {
+    /// Creates a search query with default filters (archived channels included, limit 20).
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Ranked full-text search hit across channel and thread messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub message_id: String,
+    pub thread_id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub channel_archived: bool,
+    pub author_handle: String,
+    pub author_kind: IdentityKind,
+    pub snippet: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnreadReason {
