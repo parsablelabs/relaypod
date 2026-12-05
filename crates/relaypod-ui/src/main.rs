@@ -1925,8 +1925,7 @@ impl eframe::App for RelayPodApp {
                         }
                     }
 
-                    let (watcher_label, watcher_color, watcher_pulse) =
-                        watcher_pill_summary(&self.state.watcher);
+                    let watcher_label = watcher_pill_summary(&self.state.watcher);
                     if ui
                         .add(
                             ShadcnButton::new(watcher_label)
@@ -1942,7 +1941,6 @@ impl eframe::App for RelayPodApp {
                     {
                         self.show_watcher_modal = !self.show_watcher_modal;
                     }
-                    draw_status_dot(ui, watcher_color, watcher_pulse);
                 });
             });
             if let Some(err) = self.state.status_error.clone() {
@@ -3005,12 +3003,12 @@ fn format_agent_config_tooltip(cfg: &AgentConfig) -> String {
     lines.join("\n")
 }
 
-fn watcher_pill_summary(snapshot: &watch::WatcherSnapshot) -> (String, Color32, bool) {
+fn watcher_pill_summary(snapshot: &watch::WatcherSnapshot) -> String {
     if snapshot.last_error.is_some() {
-        return ("Watcher (err)".to_string(), Color32::LIGHT_RED, false);
+        return "Watcher (err)".to_string();
     }
     if !snapshot.running || snapshot.targets.is_empty() {
-        return ("Watcher: Off".to_string(), Color32::from_gray(145), false);
+        return "Watcher: Off".to_string();
     }
     let total = snapshot.targets.len();
     let connected = snapshot.connected_count();
@@ -3018,38 +3016,14 @@ fn watcher_pill_summary(snapshot: &watch::WatcherSnapshot) -> (String, Color32, 
     let blocked = snapshot.blocked_count();
     let errors = snapshot.error_count();
 
-    if errors > 0 {
-        (
-            format!("Watcher ({connected}/{total})"),
-            Color32::LIGHT_RED,
-            false,
-        )
-    } else if connected < total {
-        (
-            format!("Watcher ({connected}/{total} • reconnecting)"),
-            Color32::YELLOW,
-            false,
-        )
+    if errors > 0 || connected < total {
+        format!("Watcher ({connected}/{total})")
     } else if blocked > 0 {
-        (
-            format!("Watcher ({total} • blocked)"),
-            Color32::from_rgb(248, 113, 113),
-            true,
-        )
+        format!("Watcher ({total} • blocked)")
     } else if working > 0 {
-        (
-            format!("Watcher ({total} • working)"),
-            Color32::from_rgb(96, 165, 250),
-            true,
-        )
-    } else if connected == total {
-        (format!("Watcher ({total})"), Color32::LIGHT_GREEN, true)
+        format!("Watcher ({total} • working)")
     } else {
-        (
-            format!("Watcher ({connected}/{total})"),
-            Color32::YELLOW,
-            false,
-        )
+        format!("Watcher ({total})")
     }
 }
 
@@ -5284,13 +5258,13 @@ mod tests {
     #[test]
     fn formats_watcher_pill_summary_for_all_states() {
         let off = watch::WatcherSnapshot::default();
-        assert_eq!(watcher_pill_summary(&off).0, "Watcher: Off");
+        assert_eq!(watcher_pill_summary(&off), "Watcher: Off");
 
         let err = watch::WatcherSnapshot {
             last_error: Some("bad yaml".into()),
             ..Default::default()
         };
-        assert_eq!(watcher_pill_summary(&err).0, "Watcher (err)");
+        assert_eq!(watcher_pill_summary(&err), "Watcher (err)");
 
         let mk_target = |name: &str, phase: TargetPhase| watch::WatchedTargetState {
             token_name: name.into(),
@@ -5309,20 +5283,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (label, color, pulse) = watcher_pill_summary(&connected);
-        assert_eq!(label, "Watcher (2)");
-        assert_eq!(color, Color32::LIGHT_GREEN);
-        assert!(pulse);
+        assert_eq!(watcher_pill_summary(&connected), "Watcher (2)");
 
         let reconnecting = watch::WatcherSnapshot {
             running: true,
             targets: vec![mk_target("codex", TargetPhase::Reconnecting)],
             ..Default::default()
         };
-        let (label, color, pulse) = watcher_pill_summary(&reconnecting);
-        assert_eq!(label, "Watcher (0/1 • reconnecting)");
-        assert_eq!(color, Color32::YELLOW);
-        assert!(!pulse);
+        assert_eq!(watcher_pill_summary(&reconnecting), "Watcher (0/1)");
 
         let partial = watch::WatcherSnapshot {
             running: true,
@@ -5337,10 +5305,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (label, color, pulse) = watcher_pill_summary(&partial);
-        assert_eq!(label, "Watcher (1/2 • reconnecting)");
-        assert_eq!(color, Color32::YELLOW);
-        assert!(!pulse);
+        assert_eq!(watcher_pill_summary(&partial), "Watcher (1/2)");
 
         let working = watch::WatcherSnapshot {
             running: true,
@@ -5355,9 +5320,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (label, _, pulse) = watcher_pill_summary(&working);
-        assert_eq!(label, "Watcher (2 • working)");
-        assert!(pulse);
+        assert_eq!(watcher_pill_summary(&working), "Watcher (2 • working)");
 
         let blocked = watch::WatcherSnapshot {
             running: true,
@@ -5377,10 +5340,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (label, color, pulse) = watcher_pill_summary(&blocked);
-        assert_eq!(label, "Watcher (2 • blocked)");
-        assert_eq!(color, Color32::from_rgb(248, 113, 113));
-        assert!(pulse);
+        assert_eq!(watcher_pill_summary(&blocked), "Watcher (2 • blocked)");
 
         assert_eq!(
             format_workers_label(&["codex".into()], ActivityState::Working),
