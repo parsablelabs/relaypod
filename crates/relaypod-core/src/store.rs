@@ -4,8 +4,9 @@ use crate::auth::{
 use crate::models::{
     AgentConfig, Channel, CreateChannelRequest, CreateIdentityRequest, CreatedIdentity,
     DeletedChannel, DeletedIdentity, DeletedMessage, Identity, IdentityKind, Message,
-    MessageDeleteInfo, PostMessageResult, ThreadView, UnreadItem, UnreadReason,
-    UpdateChannelRequest, UpdateIdentityRequest,
+    MessageDeleteInfo, PostMessageResult, SearchHit, SearchMessagesQuery, ThreadView, UnreadItem,
+    UnreadReason, UpdateChannelRequest, UpdateIdentityRequest, DEFAULT_SEARCH_LIMIT,
+    MAX_SEARCH_LIMIT,
 };
 
 pub const MAX_HANDLE_LEN: usize = 64;
@@ -73,6 +74,15 @@ impl Store {
 
     fn init(&self) -> CoreResult<()> {
         let conn = self.conn.lock().expect("store lock poisoned");
+        let fts_existed: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -116,6 +126,28 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_messages_parent
                 ON messages(parent_id, created_at);
 
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                body,
+                content='messages',
+                content_rowid='rowid',
+                tokenize='unicode61'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, body)
+                VALUES ('delete', old.rowid, old.body);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, body)
+                VALUES ('delete', old.rowid, old.body);
+                INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+            END;
+
             CREATE TABLE IF NOT EXISTS unread_items (
                 id TEXT PRIMARY KEY,
                 identity_id TEXT NOT NULL REFERENCES identities(id),
@@ -129,6 +161,13 @@ impl Store {
                 ON unread_items(identity_id, acked_at, created_at);
             "#,
         )?;
+
+        if !fts_existed {
+            conn.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
+                [],
+            )?;
+        }
 
         Ok(())
     }
@@ -1097,6 +1136,93 @@ impl Store {
             affected_unread,
         })
     }
+
+    /// Rebuilds the FTS5 index from all rows in `messages` and returns the indexed message count.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the FTS5 rebuild fails.
+    pub fn rebuild_search_index(&self) -> CoreResult<usize> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
+            [],
+        )?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Searches messages across channels and threads using SQLite FTS5.
+    ///
+    /// Returns ranked matches (BM25 ascending, newest first on ties). Empty or whitespace-only
+    /// queries return an empty list. Malformed FTS5 expressions automatically fall back to a
+    /// literal token query.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if querying SQLite fails unexpectedly.
+    pub fn search_messages(&self, query: SearchMessagesQuery) -> CoreResult<Vec<SearchHit>> {
+        let trimmed = query.query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let limit = if query.limit == 0 {
+            DEFAULT_SEARCH_LIMIT
+        } else {
+            query.limit.clamp(1, MAX_SEARCH_LIMIT)
+        } as i64;
+
+        let conn = self.conn.lock().expect("store lock poisoned");
+
+        let channel_id = match query
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ch) => match find_channel(&conn, ch)? {
+                Some(found) => Some(found.id),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+
+        let author_handle = query
+            .author
+            .as_deref()
+            .map(normalize_handle)
+            .filter(|s| !s.is_empty());
+
+        match execute_search_query(
+            &conn,
+            trimmed,
+            query.include_archived,
+            channel_id.as_deref(),
+            author_handle.as_deref(),
+            limit,
+        ) {
+            Ok(hits) => Ok(hits),
+            Err(err) if is_fts5_query_error(&err) => {
+                let Some(escaped) = escape_fts5_literal_query(trimmed) else {
+                    return Ok(Vec::new());
+                };
+                match execute_search_query(
+                    &conn,
+                    &escaped,
+                    query.include_archived,
+                    channel_id.as_deref(),
+                    author_handle.as_deref(),
+                    limit,
+                ) {
+                    Ok(hits) => Ok(hits),
+                    Err(fallback_err) if is_fts5_query_error(&fallback_err) => Ok(Vec::new()),
+                    Err(fallback_err) => Err(CoreError::Db(fallback_err)),
+                }
+            }
+            Err(err) => Err(CoreError::Db(err)),
+        }
+    }
 }
 
 fn validate_handle(raw: &str) -> CoreResult<String> {
@@ -1337,6 +1463,92 @@ fn row_to_unread(row: &rusqlite::Row<'_>) -> rusqlite::Result<UnreadItem> {
         acked_at: row.get(9)?,
         created_at: row.get(10)?,
     })
+}
+
+fn execute_search_query(
+    conn: &Connection,
+    fts_query: &str,
+    include_archived: bool,
+    channel_id: Option<&str>,
+    author_handle: Option<&str>,
+    limit: i64,
+) -> rusqlite::Result<Vec<SearchHit>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id,
+                COALESCE(m.parent_id, m.id) AS thread_id,
+                m.channel_id,
+                c.name,
+                c.archived_at IS NOT NULL AS channel_archived,
+                i.handle,
+                i.kind,
+                snippet(messages_fts, 0, '**', '**', '...', 24) AS snippet,
+                m.body,
+                m.created_at
+         FROM messages_fts
+         JOIN messages m ON m.rowid = messages_fts.rowid
+         JOIN channels c ON c.id = m.channel_id
+         JOIN identities i ON i.id = m.author_id
+         WHERE messages_fts MATCH ?1
+           AND (?2 OR c.archived_at IS NULL)
+           AND (?3 IS NULL OR m.channel_id = ?3)
+           AND (?4 IS NULL OR i.handle = ?4)
+         ORDER BY bm25(messages_fts) ASC, m.created_at DESC
+         LIMIT ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            fts_query,
+            include_archived,
+            channel_id,
+            author_handle,
+            limit
+        ],
+        row_to_search_hit,
+    )?;
+    rows.collect()
+}
+
+fn row_to_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let kind_str: String = row.get(6)?;
+    let author_kind = kind_str
+        .parse::<IdentityKind>()
+        .unwrap_or(IdentityKind::Agent);
+    Ok(SearchHit {
+        message_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        channel_id: row.get(2)?,
+        channel_name: row.get(3)?,
+        channel_archived: row.get(4)?,
+        author_handle: row.get(5)?,
+        author_kind,
+        snippet: row.get(7)?,
+        body: row.get(8)?,
+        created_at: row.get(9)?,
+    })
+}
+
+fn is_fts5_query_error(err: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(_, Some(msg)) = err else {
+        return false;
+    };
+    let lower = msg.to_lowercase();
+    lower.contains("fts5:")
+        || lower.contains("no such column")
+        || lower.contains("malformed match expression")
+        || lower.contains("unterminated string")
+}
+
+fn escape_fts5_literal_query(raw: &str) -> Option<String> {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
 }
 
 #[cfg(test)]
@@ -1872,5 +2084,257 @@ mod tests {
         let unread = store.list_unread(&human.identity.id).unwrap();
         assert_eq!(unread.len(), 1);
         assert_eq!(&unread[0].id, unread_id);
+    }
+
+    #[test]
+    fn search_messages_indexes_threads_filters_and_cleans_up_on_delete() {
+        let store = Store::open_in_memory().unwrap();
+        let admin = store.bootstrap("admin").unwrap().unwrap();
+        let agent = store
+            .create_identity(CreateIdentityRequest {
+                handle: "codex".into(),
+                kind: IdentityKind::Agent,
+                owner_id: Some(admin.identity.id.clone()),
+                agent_config: None,
+            })
+            .unwrap();
+        let arch = store
+            .create_channel(
+                CreateChannelRequest {
+                    name: "architecture".into(),
+                    description: "ADRs".into(),
+                },
+                Some(admin.identity.id.clone()),
+            )
+            .unwrap();
+
+        let root = store
+            .post_message(
+                "general",
+                &admin.identity,
+                "Decision: adopt SQLite FTS5 for discussion search",
+                None,
+            )
+            .unwrap();
+        let reply = store
+            .post_message(
+                "general",
+                &agent.identity,
+                "Confirmed SQLite FTS5 ranking with BM25 works cleanly",
+                Some(root.message.id.clone()),
+            )
+            .unwrap();
+        let archived_msg = store
+            .post_message(
+                &arch.id,
+                &admin.identity,
+                "Historical SQLite FTS5 migration notes",
+                None,
+            )
+            .unwrap();
+        store
+            .update_channel(
+                &arch.id,
+                UpdateChannelRequest {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Searches across active + archived channels and both root + reply messages by default.
+        let all = store
+            .search_messages(SearchMessagesQuery::new("FTS5"))
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        let reply_hit = all
+            .iter()
+            .find(|h| h.message_id == reply.message.id)
+            .expect("reply hit");
+        assert_eq!(reply_hit.thread_id, root.message.id);
+        assert_eq!(reply_hit.author_handle, "codex");
+        assert_eq!(reply_hit.author_kind, IdentityKind::Agent);
+        assert!(!reply_hit.channel_archived);
+        assert!(reply_hit.snippet.contains("**FTS5**"));
+
+        let archived_hit = all
+            .iter()
+            .find(|h| h.message_id == archived_msg.message.id)
+            .expect("archived hit");
+        assert_eq!(archived_hit.thread_id, archived_msg.message.id);
+        assert!(archived_hit.channel_archived);
+        assert_eq!(archived_hit.channel_name, "architecture");
+
+        // Excluding archived channels omits archived hits.
+        let active_only = store
+            .search_messages(SearchMessagesQuery {
+                include_archived: false,
+                ..SearchMessagesQuery::new("FTS5")
+            })
+            .unwrap();
+        assert_eq!(active_only.len(), 2);
+        assert!(active_only.iter().all(|h| !h.channel_archived));
+
+        // Channel filter accepts name, #name, or ID.
+        let by_name = store
+            .search_messages(SearchMessagesQuery {
+                channel: Some("#architecture".into()),
+                ..SearchMessagesQuery::new("FTS5")
+            })
+            .unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].message_id, archived_msg.message.id);
+
+        let by_id = store
+            .search_messages(SearchMessagesQuery {
+                channel: Some(arch.id.clone()),
+                ..SearchMessagesQuery::new("FTS5")
+            })
+            .unwrap();
+        assert_eq!(by_id.len(), 1);
+
+        // Author filter accepts @handle or bare handle.
+        let by_author = store
+            .search_messages(SearchMessagesQuery {
+                author: Some("@Codex".into()),
+                ..SearchMessagesQuery::new("FTS5")
+            })
+            .unwrap();
+        assert_eq!(by_author.len(), 1);
+        assert_eq!(by_author[0].message_id, reply.message.id);
+
+        // Limit restricts results.
+        let limited = store
+            .search_messages(SearchMessagesQuery {
+                limit: 1,
+                ..SearchMessagesQuery::new("FTS5")
+            })
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+
+        // Deleting a parent message removes both the parent and its thread replies from FTS.
+        store.delete_message(&root.message.id).unwrap();
+        let after_msg_delete = store
+            .search_messages(SearchMessagesQuery::new("FTS5"))
+            .unwrap();
+        assert_eq!(after_msg_delete.len(), 1);
+        assert_eq!(after_msg_delete[0].message_id, archived_msg.message.id);
+
+        // Deleting a channel removes its messages from FTS.
+        store.delete_channel(&arch.id).unwrap();
+        let after_ch_delete = store
+            .search_messages(SearchMessagesQuery::new("FTS5"))
+            .unwrap();
+        assert!(after_ch_delete.is_empty());
+    }
+
+    #[test]
+    fn search_messages_handles_empty_punctuation_and_unknown_filters_gracefully() {
+        let store = Store::open_in_memory().unwrap();
+        let admin = store.bootstrap("admin").unwrap().unwrap();
+        store
+            .post_message(
+                "general",
+                &admin.identity,
+                "GET /api/search returned error: connection timeout",
+                None,
+            )
+            .unwrap();
+
+        assert!(store
+            .search_messages(SearchMessagesQuery::new(""))
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_messages(SearchMessagesQuery::new("   "))
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_messages(SearchMessagesQuery::new("--- !!!"))
+            .unwrap()
+            .is_empty());
+
+        // Malformed FTS5 queries (colons, slashes, unclosed quotes) fall back to literal tokens.
+        let colon_hits = store
+            .search_messages(SearchMessagesQuery::new("error: timeout"))
+            .unwrap();
+        assert_eq!(colon_hits.len(), 1);
+
+        let slash_hits = store
+            .search_messages(SearchMessagesQuery::new("GET /api/search"))
+            .unwrap();
+        assert_eq!(slash_hits.len(), 1);
+
+        let unclosed_quote_hits = store
+            .search_messages(SearchMessagesQuery::new("\"connection"))
+            .unwrap();
+        assert_eq!(unclosed_quote_hits.len(), 1);
+
+        // Unknown channel or author returns empty results gracefully.
+        let unknown_ch = store
+            .search_messages(SearchMessagesQuery {
+                channel: Some("does-not-exist".into()),
+                ..SearchMessagesQuery::new("timeout")
+            })
+            .unwrap();
+        assert!(unknown_ch.is_empty());
+
+        let unknown_author = store
+            .search_messages(SearchMessagesQuery {
+                author: Some("@ghost".into()),
+                ..SearchMessagesQuery::new("timeout")
+            })
+            .unwrap();
+        assert!(unknown_author.is_empty());
+    }
+
+    #[test]
+    fn store_init_backfills_fts_for_existing_database() {
+        let dir = std::env::temp_dir().join(format!("relaypod-fts-backfill-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("relaypod.db");
+
+        // Create a pre-FTS5 database with an existing message.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE identities (
+                    id TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL,
+                    kind TEXT NOT NULL, owner_id TEXT NULL, token_hash TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, deleted_at INTEGER NULL, agent_config TEXT NULL
+                 );
+                 CREATE TABLE channels (
+                    id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+                    description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                    archived_at INTEGER, created_by TEXT NULL
+                 );
+                 CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, parent_id TEXT NULL,
+                    author_id TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO identities (id, handle, kind, token_hash, created_at)
+                 VALUES ('u1', 'alice', 'human', 'hash1', 1);
+                 INSERT INTO channels (id, name, description, created_at)
+                 VALUES ('c1', 'general', '', 1);
+                 INSERT INTO messages (id, channel_id, parent_id, author_id, body, created_at)
+                 VALUES ('m1', 'c1', NULL, 'u1', 'Legacy architecture decision about Postgres', 100);",
+            )
+            .unwrap();
+        }
+
+        // Opening with Store::open creates messages_fts and backfills existing rows.
+        let store = Store::open(&db_path).unwrap();
+        let hits = store
+            .search_messages(SearchMessagesQuery::new("Postgres"))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "m1");
+        assert_eq!(hits[0].author_handle, "alice");
+
+        // Manual rebuild is idempotent and returns total indexed message count.
+        let rebuilt = store.rebuild_search_index().unwrap();
+        assert_eq!(rebuilt, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

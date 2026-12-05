@@ -3362,6 +3362,7 @@ name = "relaypod"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "relaypod-client",
  "relaypod-core",

@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use relaypod_core::{
     ApprovalDecision, Channel, CreateChannelRequest, CreateIdentityRequest, CreatedIdentity,
-    Identity, Message, PostMessageRequest, ResolveApprovalRequest, ServerInstructions, ThreadView,
-    UnreadItem, UpdateChannelRequest, UpdateIdentityRequest,
+    Identity, Message, PostMessageRequest, ResolveApprovalRequest, SearchHit, SearchMessagesQuery,
+    ServerInstructions, ThreadView, UnreadItem, UpdateChannelRequest, UpdateIdentityRequest,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -265,6 +265,35 @@ impl RelayPodClient {
 
     pub async fn get_thread(&self, message_id: &str) -> Result<ThreadView> {
         let url = self.endpoint_url(&["api", "messages", message_id, "thread"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        Self::parse_json(resp).await
+    }
+
+    /// Searches channel and thread messages via `GET /api/search`.
+    pub async fn search_messages(&self, query: &SearchMessagesQuery) -> Result<Vec<SearchHit>> {
+        let mut url = self.endpoint_url(&["api", "search"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", &query.query);
+            if let Some(channel) = query
+                .channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("channel", channel);
+            }
+            if let Some(author) = query
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("author", author);
+            }
+            pairs.append_pair("include_archived", &query.include_archived.to_string());
+            pairs.append_pair("limit", &query.limit.to_string());
+        }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         Self::parse_json(resp).await
     }

@@ -12,8 +12,8 @@ use futures_util::{SinkExt, StreamExt};
 use relaypod_core::{
     auth::normalize_handle, ActivityState, ApprovalDecision, ApprovalRequest, CoreError,
     CreateChannelRequest, CreateIdentityRequest, Identity, IdentityKind, PostMessageRequest,
-    ResolveApprovalRequest, ServerInstructions, Store, UpdateChannelRequest, WsClientMessage,
-    WsEvent,
+    ResolveApprovalRequest, SearchHit, SearchMessagesQuery, ServerInstructions, Store,
+    UpdateChannelRequest, WsClientMessage, WsEvent, DEFAULT_SEARCH_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -612,6 +612,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/messages/{id}", delete(delete_message))
         .route("/api/messages/{id}/thread", get(get_thread))
         .route("/api/messages/{id}/unack", post(unack_message))
+        .route("/api/search", get(search_messages))
         .route("/api/unread", get(list_unread))
         .route("/api/unread/{id}/ack", post(ack_unread))
         .route("/api/approvals/{id}/resolve", post(resolve_approval))
@@ -1072,6 +1073,41 @@ async fn get_thread(
 ) -> Result<Json<relaypod_core::ThreadView>, ApiError> {
     let thread = state.store.get_thread(&message_id)?;
     Ok(Json(thread))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    channel: Option<String>,
+    author: Option<String>,
+    #[serde(default = "default_search_include_archived")]
+    include_archived: bool,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+fn default_search_include_archived() -> bool {
+    true
+}
+
+fn default_search_limit() -> usize {
+    DEFAULT_SEARCH_LIMIT
+}
+
+async fn search_messages(
+    State(state): State<Arc<AppState>>,
+    AuthIdentity(_): AuthIdentity,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<SearchHit>>, ApiError> {
+    let hits = state.store.search_messages(SearchMessagesQuery {
+        query: query.q,
+        channel: query.channel,
+        author: query.author,
+        include_archived: query.include_archived,
+        limit: query.limit,
+    })?;
+    Ok(Json(hits))
 }
 
 #[derive(Deserialize)]

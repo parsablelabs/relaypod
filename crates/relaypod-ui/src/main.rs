@@ -12,8 +12,8 @@ use relaypod_client::{
 };
 use relaypod_core::{
     ActivityState, AgentConfig, ApprovalDecision, ApprovalRequest, Channel, CreatedIdentity,
-    EffortLevel, Identity, IdentityKind, Message, PermissionLevel, UpdateChannelRequest,
-    UpdateIdentityRequest,
+    EffortLevel, Identity, IdentityKind, Message, PermissionLevel, SearchHit, SearchMessagesQuery,
+    UpdateChannelRequest, UpdateIdentityRequest, DEFAULT_SEARCH_LIMIT,
 };
 use shadcn_egui::components::alert::{Alert, AlertVariant};
 use shadcn_egui::components::badge::{Badge, BadgeVariant};
@@ -28,6 +28,7 @@ use shadcn_egui::components::separator::Separator;
 use shadcn_egui::components::textarea::Textarea;
 use shadcn_egui::icons::lucide;
 use shadcn_egui::Theme as ShadcnTheme;
+use std::time::{Duration, Instant};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 
@@ -442,7 +443,8 @@ struct RelayPodApp {
     send_error: Option<String>,
     channel_mention: MentionState,
     thread_mention: MentionState,
-    thread_panel_open_seq: u64,
+    right_panel_open_seq: u64,
+    last_right_pane_kind: RightPaneKind,
     last_min_window_width: f32,
 
     show_new_channel_modal: bool,
@@ -473,6 +475,9 @@ struct RelayPodApp {
     channel_search: String,
     channels_section: CollapsibleSection,
     archived_channels_section: CollapsibleSection,
+    search: MessageSearchState,
+    pending_thread_scroll_to: Option<String>,
+    pending_channel_scroll_to: Option<(String, String)>,
 }
 
 impl RelayPodApp {
@@ -521,7 +526,8 @@ impl RelayPodApp {
             send_error: None,
             channel_mention: MentionState::default(),
             thread_mention: MentionState::default(),
-            thread_panel_open_seq: 0,
+            right_panel_open_seq: 0,
+            last_right_pane_kind: RightPaneKind::None,
             last_min_window_width: 0.0,
             show_new_channel_modal: false,
             new_channel_name: String::new(),
@@ -547,6 +553,9 @@ impl RelayPodApp {
             channel_search: String::new(),
             channels_section: CollapsibleSection::new(true),
             archived_channels_section: CollapsibleSection::new(false),
+            search: MessageSearchState::default(),
+            pending_thread_scroll_to: None,
+            pending_channel_scroll_to: None,
         }
     }
 
@@ -559,6 +568,9 @@ impl RelayPodApp {
                         self.send_error = Some(error);
                     }
                 }
+            }
+            if let Some((request_id, result)) = effects.search_results {
+                self.search.apply_result(request_id, result);
             }
             for cmd in effects.commands {
                 self.runtime.send(cmd);
@@ -679,11 +691,17 @@ impl RelayPodApp {
     }
 
     fn select_channel(&mut self, channel_id: String) {
-        if self.state.active_thread.is_some() {
-            self.thread_panel_open_seq = self.thread_panel_open_seq.wrapping_add(1);
-        }
         let cmd = self.state.select_channel(channel_id);
         self.runtime.send(cmd);
+    }
+
+    fn open_thread_in_right_pane(&mut self, thread_id: String, scroll_to: Option<String>) {
+        self.search.open = false;
+        self.show_unread_drawer = false;
+        self.pending_thread_scroll_to = scroll_to;
+        self.runtime.send(ClientCommand::LoadThread {
+            message_id: thread_id,
+        });
     }
 
     fn is_admin(&self) -> bool {
@@ -1759,7 +1777,10 @@ impl eframe::App for RelayPodApp {
         } else {
             const MIN_SIDEBAR_WIDTH: f32 = 180.0;
             const MIN_PANE_WIDTH: f32 = 300.0;
-            let right_pane_w = if self.state.active_thread.is_some() || self.show_unread_drawer {
+            let right_pane_w = if self.state.active_thread.is_some()
+                || self.show_unread_drawer
+                || self.search.open
+            {
                 MIN_PANE_WIDTH
             } else {
                 0.0
@@ -1777,6 +1798,12 @@ impl eframe::App for RelayPodApp {
         if !self.state.connected {
             self.render_connect_screen(ui);
             return;
+        }
+
+        // Global shortcut: Cmd+K (macOS) / Ctrl+K opens & focuses the search drawer.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.show_unread_drawer = false;
+            self.search.open_and_focus();
         }
 
         let theme = ShadcnTheme::current(&ctx);
@@ -1821,6 +1848,10 @@ impl eframe::App for RelayPodApp {
                         self.regenerated_token = None;
                         self.regenerated_watcher_note = None;
                         self.show_watcher_modal = false;
+                        self.show_unread_drawer = false;
+                        self.search.reset_on_disconnect();
+                        self.pending_thread_scroll_to = None;
+                        self.pending_channel_scroll_to = None;
                         self.composers.clear();
                         self.send_error = None;
                         self.runtime.send(ClientCommand::Disconnect);
@@ -1864,7 +1895,33 @@ impl eframe::App for RelayPodApp {
                     {
                         self.show_unread_drawer = !self.show_unread_drawer;
                         if self.show_unread_drawer {
+                            self.search.open = false;
                             self.runtime.send(ClientCommand::RefreshUnread);
+                        }
+                    }
+
+                    let search_shortcut_hint = if cfg!(target_os = "macos") {
+                        "Search messages (⌘K)"
+                    } else {
+                        "Search messages (Ctrl+K)"
+                    };
+                    if ui
+                        .add(
+                            ShadcnButton::new("Search")
+                                .variant(if self.search.open {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .size(ButtonSize::Sm)
+                                .icon(lucide::SEARCH),
+                        )
+                        .on_hover_text(search_shortcut_hint)
+                        .clicked()
+                    {
+                        self.search.toggle();
+                        if self.search.open {
+                            self.show_unread_drawer = false;
                         }
                     }
 
@@ -2141,14 +2198,28 @@ impl eframe::App for RelayPodApp {
                 });
             });
 
-        // Right panel: Unread queue or active thread
-        if self.show_unread_drawer {
-            egui::Panel::right("unread_panel")
-                .default_size(360.0)
-                .show(ui, |ui| {
-                    let items = self.state.unread.clone();
+        // Right panel: Search results, unread queue, or active thread
+        let current_right_pane = if self.search.open {
+            RightPaneKind::Search
+        } else if self.show_unread_drawer {
+            RightPaneKind::Unread
+        } else if self.state.active_thread.is_some() {
+            RightPaneKind::Thread
+        } else {
+            RightPaneKind::None
+        };
+        if current_right_pane != self.last_right_pane_kind {
+            if current_right_pane != RightPaneKind::None {
+                self.right_panel_open_seq = self.right_panel_open_seq.wrapping_add(1);
+            }
+            self.last_right_pane_kind = current_right_pane;
+        }
+
+        if self.search.open {
+            let now = Instant::now();
+            right_drawer_panel(ui, self.right_panel_open_seq).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong("Unread Queue");
+                        ui.strong("Search Messages");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
@@ -2160,23 +2231,7 @@ impl eframe::App for RelayPodApp {
                                 .on_hover_text("Close")
                                 .clicked()
                             {
-                                self.show_unread_drawer = false;
-                            }
-                            if !items.is_empty()
-                                && ui
-                                    .add(
-                                        ShadcnButton::new("Ack All")
-                                            .variant(ButtonVariant::Outline)
-                                            .size(ButtonSize::Xs)
-                                            .icon(lucide::CHECK),
-                                    )
-                                    .clicked()
-                            {
-                                for item in &items {
-                                    self.runtime.send(ClientCommand::AckUnread {
-                                        unread_id: item.id.clone(),
-                                    });
-                                }
+                                self.search.open = false;
                             }
                         });
                     });
@@ -2184,72 +2239,292 @@ impl eframe::App for RelayPodApp {
                     ui.add(Separator::new());
                     ui.add_space(6.0);
 
-                    if items.is_empty() {
-                        ui.label(
-                            egui::RichText::new("All caught up!").color(palette.muted_foreground),
-                        );
+                    let mut force_search = false;
+                    let mut input_changed = false;
+                    let mut close_search = false;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.search.query.is_empty()
+                                && ui
+                                    .add(
+                                        ShadcnButton::new("Clear")
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ButtonSize::IconXs)
+                                            .icon(lucide::X),
+                                    )
+                                    .on_hover_text("Clear search")
+                                    .clicked()
+                            {
+                                self.search.clear();
+                                self.search.focus_input = true;
+                            }
+
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.search.query)
+                                    .id_salt("global_message_search_input")
+                                    .hint_text("Search across channels & threads...")
+                                    .desired_width(ui.available_width()),
+                            );
+                            if self.search.focus_input {
+                                resp.request_focus();
+                                self.search.focus_input = false;
+                            }
+                            if resp.changed() {
+                                input_changed = true;
+                            }
+                            if resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                force_search = true;
+                            }
+                            if (resp.has_focus() || resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                if self.search.query.is_empty() {
+                                    close_search = true;
+                                } else {
+                                    self.search.clear();
+                                }
+                            }
+                        });
+                    });
+
+                    if close_search {
+                        self.search.open = false;
                     }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for item in items {
-                            egui::Frame::new()
-                                .fill(palette.card)
-                                .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(card_radius))
-                                .inner_margin(10.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            Badge::new(format!("#{}", item.channel_name))
-                                                .variant(BadgeVariant::Secondary),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "by @{}",
-                                                item.author_handle
-                                            ))
-                                            .color(palette.muted_foreground),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                    markdown::render_markdown(ui, &item.body);
+                    if input_changed {
+                        self.search.mark_dirty(now);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Checkbox::new(&mut self.search.include_archived))
+                            .changed()
+                            && !self.search.query.trim().is_empty()
+                        {
+                            force_search = true;
+                        }
+                        ui.add(ShadcnLabel::new("Include archived channels"));
+                    });
+
+                    if let Some(cmd) = self.search.poll_command(now, force_search) {
+                        self.runtime.send(cmd);
+                    } else if let Some(remaining) = self.search.debounce_remaining(now) {
+                        ctx.request_repaint_after(remaining);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.add(Separator::new());
+                    ui.add_space(6.0);
+
+                    if let Some(err) = self.search.error.clone() {
+                        ui.colored_label(palette.destructive, err);
+                        ui.add_space(6.0);
+                    }
+
+                    if self.search.query.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "Enter keywords or a phrase to search across active and archived channels.",
+                            )
+                            .color(palette.muted_foreground),
+                        );
+                    } else if self.search.is_searching() && self.search.hits.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Searching...").color(palette.muted_foreground),
+                        );
+                    } else if self.search.hits.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No matching messages.")
+                                .color(palette.muted_foreground),
+                        );
+                    } else {
+                        let count_label = if self.search.hits.len() == 1 {
+                            "1 match".to_string()
+                        } else {
+                            format!("{} matches", self.search.hits.len())
+                        };
+                        let status = if self.search.is_searching() {
+                            format!("{count_label} (updating...)")
+                        } else {
+                            count_label
+                        };
+                        ui.label(
+                            egui::RichText::new(status)
+                                .small()
+                                .color(palette.muted_foreground),
+                        );
+                        ui.add_space(4.0);
+
+                        let hits = self.search.hits.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("search_results_scroll")
+                            .show(ui, |ui| {
+                                for hit in hits {
+                                    egui::Frame::new()
+                                        .fill(palette.card)
+                                        .stroke(Stroke::new(1.0_f32, palette.border))
+                                        .corner_radius(CornerRadius::same(card_radius))
+                                        .inner_margin(10.0)
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    Badge::new(format!("#{}", hit.channel_name))
+                                                        .variant(BadgeVariant::Secondary),
+                                                );
+                                                if hit.channel_archived {
+                                                    ui.add(
+                                                        Badge::new("archived")
+                                                            .variant(BadgeVariant::Outline),
+                                                    );
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "by @{}",
+                                                        hit.author_handle
+                                                    ))
+                                                    .color(palette.muted_foreground),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            markdown::render_markdown(ui, &hit.snippet);
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        ShadcnButton::new("Open thread")
+                                                            .variant(ButtonVariant::Outline)
+                                                            .size(ButtonSize::Xs),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.pending_channel_scroll_to = Some((
+                                                        hit.channel_id.clone(),
+                                                        hit.thread_id.clone(),
+                                                    ));
+                                                    if self.state.selected_channel_id.as_deref()
+                                                        != Some(hit.channel_id.as_str())
+                                                    {
+                                                        let cmd = self
+                                                            .state
+                                                            .select_channel(hit.channel_id.clone());
+                                                        self.runtime.send(cmd);
+                                                    }
+                                                    self.open_thread_in_right_pane(
+                                                        hit.thread_id.clone(),
+                                                        Some(hit.message_id.clone()),
+                                                    );
+                                                }
+                                            });
+                                        });
                                     ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                ShadcnButton::new("Open thread")
-                                                    .variant(ButtonVariant::Outline)
-                                                    .size(ButtonSize::Xs),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.show_unread_drawer = false;
-                                            let target = item
-                                                .parent_id
-                                                .clone()
-                                                .unwrap_or(item.message_id.clone());
-                                            self.runtime.send(ClientCommand::LoadThread {
-                                                message_id: target,
-                                            });
-                                        }
-                                        if ui
-                                            .add(
-                                                ShadcnButton::new("Ack")
-                                                    .variant(ButtonVariant::Secondary)
-                                                    .size(ButtonSize::Xs),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.runtime.send(ClientCommand::AckUnread {
-                                                unread_id: item.id.clone(),
-                                            });
-                                        }
-                                    });
+                                }
+                            });
+                    }
+                });
+        } else if self.show_unread_drawer {
+            right_drawer_panel(ui, self.right_panel_open_seq).show(ui, |ui| {
+                let items = self.state.unread.clone();
+                ui.horizontal(|ui| {
+                    ui.strong("Unread Queue");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                ShadcnButton::new("Close")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::IconXs)
+                                    .icon(lucide::X),
+                            )
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            self.show_unread_drawer = false;
+                        }
+                        if !items.is_empty()
+                            && ui
+                                .add(
+                                    ShadcnButton::new("Ack All")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Xs)
+                                        .icon(lucide::CHECK),
+                                )
+                                .clicked()
+                        {
+                            for item in &items {
+                                self.runtime.send(ClientCommand::AckUnread {
+                                    unread_id: item.id.clone(),
                                 });
-                            ui.add_space(6.0);
+                            }
                         }
                     });
                 });
+                ui.add_space(4.0);
+                ui.add(Separator::new());
+                ui.add_space(6.0);
+
+                if items.is_empty() {
+                    ui.label(egui::RichText::new("All caught up!").color(palette.muted_foreground));
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for item in items {
+                        egui::Frame::new()
+                            .fill(palette.card)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .corner_radius(CornerRadius::same(card_radius))
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        Badge::new(format!("#{}", item.channel_name))
+                                            .variant(BadgeVariant::Secondary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("by @{}", item.author_handle))
+                                            .color(palette.muted_foreground),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                markdown::render_markdown(ui, &item.body);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            ShadcnButton::new("Open thread")
+                                                .variant(ButtonVariant::Outline)
+                                                .size(ButtonSize::Xs),
+                                        )
+                                        .clicked()
+                                    {
+                                        let target = item
+                                            .parent_id
+                                            .clone()
+                                            .unwrap_or(item.message_id.clone());
+                                        self.open_thread_in_right_pane(
+                                            target,
+                                            Some(item.message_id.clone()),
+                                        );
+                                    }
+                                    if ui
+                                        .add(
+                                            ShadcnButton::new("Ack")
+                                                .variant(ButtonVariant::Secondary)
+                                                .size(ButtonSize::Xs),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.runtime.send(ClientCommand::AckUnread {
+                                            unread_id: item.id.clone(),
+                                        });
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
         } else if let Some(thread) = self.state.active_thread.clone() {
             let my_id = self.state.me.as_ref().map(|m| m.id.clone());
             let my_handle = self.state.me.as_ref().map(|m| m.handle.clone());
@@ -2266,22 +2541,7 @@ impl eframe::App for RelayPodApp {
             .unwrap_or_default();
             self.composers
                 .ensure_thread_draft(&composer_target, prefill);
-            const MIN_PANE_WIDTH: f32 = 300.0;
-            let available_w = ui.available_width();
-            let min_thread_w = MIN_PANE_WIDTH.min((available_w * 0.5).max(160.0));
-            let max_thread_w = (available_w - MIN_PANE_WIDTH)
-                .min(available_w * 0.75)
-                .max(min_thread_w);
-            let default_thread_w = (available_w * 0.5).clamp(min_thread_w, max_thread_w);
-            egui::Panel::right(egui::Id::unique((
-                "thread_drawer_panel",
-                self.thread_panel_open_seq,
-            )))
-            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(12, 8)))
-            .default_size(default_thread_w)
-            .min_size(min_thread_w)
-            .max_size(max_thread_w)
-            .show(ui, |ui| {
+            right_drawer_panel(ui, self.right_panel_open_seq).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Thread");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2296,7 +2556,6 @@ impl eframe::App for RelayPodApp {
                             .clicked()
                         {
                             self.state.active_thread = None;
-                            self.thread_panel_open_seq = self.thread_panel_open_seq.wrapping_add(1);
                         }
                     });
                 });
@@ -2355,9 +2614,18 @@ impl eframe::App for RelayPodApp {
                         }
                     });
 
+                let scroll_target_in_thread = self
+                    .pending_thread_scroll_to
+                    .as_deref()
+                    .is_some_and(|target| {
+                        thread.parent.id == target
+                            || thread.replies.iter().any(|r| r.id == target)
+                    });
+                let mut scrolled_thread_target = false;
+
                 egui::ScrollArea::vertical()
                     .id_salt("thread_messages_scroll")
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(!scroll_target_in_thread)
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .inner_margin(message_scroll_content_margin(ui))
@@ -2372,12 +2640,23 @@ impl eframe::App for RelayPodApp {
                                     .filter(|u| u.message_id == thread.parent.id)
                                     .map(|u| u.id.clone())
                                     .collect();
-                                match render_thread_bubble(
-                                    ui,
-                                    &thread.parent,
-                                    parent_is_me,
-                                    !parent_unread_ids.is_empty(),
-                                ) {
+                                let parent_scope = ui.scope(|ui| {
+                                    render_thread_bubble(
+                                        ui,
+                                        &thread.parent,
+                                        parent_is_me,
+                                        !parent_unread_ids.is_empty(),
+                                    )
+                                });
+                                if self.pending_thread_scroll_to.as_deref()
+                                    == Some(thread.parent.id.as_str())
+                                {
+                                    parent_scope
+                                        .response
+                                        .scroll_to_me(Some(egui::Align::Center));
+                                    scrolled_thread_target = true;
+                                }
+                                match parent_scope.inner {
                                     ThreadBubbleAction::Ack => {
                                         for unread_id in parent_unread_ids {
                                             self.runtime
@@ -2421,12 +2700,23 @@ impl eframe::App for RelayPodApp {
                                         .filter(|u| u.message_id == reply.id)
                                         .map(|u| u.id.clone())
                                         .collect();
-                                    match render_thread_bubble(
-                                        ui,
-                                        reply,
-                                        is_me,
-                                        !reply_unread_ids.is_empty(),
-                                    ) {
+                                    let reply_scope = ui.scope(|ui| {
+                                        render_thread_bubble(
+                                            ui,
+                                            reply,
+                                            is_me,
+                                            !reply_unread_ids.is_empty(),
+                                        )
+                                    });
+                                    if self.pending_thread_scroll_to.as_deref()
+                                        == Some(reply.id.as_str())
+                                    {
+                                        reply_scope
+                                            .response
+                                            .scroll_to_me(Some(egui::Align::Center));
+                                        scrolled_thread_target = true;
+                                    }
+                                    match reply_scope.inner {
                                         ThreadBubbleAction::Ack => {
                                             for unread_id in reply_unread_ids {
                                                 self.runtime
@@ -2477,6 +2767,9 @@ impl eframe::App for RelayPodApp {
                                 }
                             });
                     });
+                if scrolled_thread_target {
+                    self.pending_thread_scroll_to = None;
+                }
             });
         }
 
@@ -2552,9 +2845,22 @@ impl eframe::App for RelayPodApp {
                         );
                     });
                 } else {
+                    let channel_scroll_target = self
+                        .pending_channel_scroll_to
+                        .as_ref()
+                        .filter(|(ch_id, _)| *ch_id == ch.id)
+                        .map(|(_, msg_id)| msg_id.clone());
+                    let channel_target_loaded = channel_scroll_target
+                        .as_deref()
+                        .is_some_and(|target| msgs.iter().any(|m| m.id == target));
+                    if channel_scroll_target.is_some() && !channel_target_loaded {
+                        self.pending_channel_scroll_to = None;
+                    }
+                    let mut scrolled_channel_target = false;
+
                     egui::ScrollArea::vertical()
                         .id_salt("channel_messages_scroll")
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(!channel_target_loaded)
                         .show(ui, |ui| {
                             egui::Frame::new()
                                 .inner_margin(message_scroll_content_margin(ui))
@@ -2583,24 +2889,34 @@ impl eframe::App for RelayPodApp {
                                             .map(|u| u.id.clone())
                                             .collect();
                                         let can_delete = !archived && self.can_delete_message(&msg);
-                                        let action = render_message_card(
-                                            ui,
-                                            &msg,
-                                            can_delete,
-                                            &workers,
-                                            &self.state.pending_approvals,
-                                            CardUnreadState {
-                                                self_unacked,
-                                                thread_unread_count: thread_unread_ids.len(),
-                                            },
-                                            &self.state.watcher,
-                                        );
+                                        let card_scope = ui.scope(|ui| {
+                                            render_message_card(
+                                                ui,
+                                                &msg,
+                                                can_delete,
+                                                &workers,
+                                                &self.state.pending_approvals,
+                                                CardUnreadState {
+                                                    self_unacked,
+                                                    thread_unread_count: thread_unread_ids.len(),
+                                                },
+                                                &self.state.watcher,
+                                            )
+                                        });
+                                        if channel_scroll_target.as_deref() == Some(msg.id.as_str())
+                                        {
+                                            card_scope
+                                                .response
+                                                .scroll_to_me(Some(egui::Align::Center));
+                                            scrolled_channel_target = true;
+                                        }
+                                        let action = card_scope.inner;
                                         match action {
                                             MessageCardAction::OpenThread => {
-                                                self.show_unread_drawer = false;
-                                                self.runtime.send(ClientCommand::LoadThread {
-                                                    message_id: msg.id.clone(),
-                                                });
+                                                self.open_thread_in_right_pane(
+                                                    msg.id.clone(),
+                                                    None,
+                                                );
                                             }
                                             MessageCardAction::AckThread => {
                                                 for unread_id in thread_unread_ids {
@@ -2637,6 +2953,9 @@ impl eframe::App for RelayPodApp {
                                     }
                                 });
                         });
+                    if scrolled_channel_target {
+                        self.pending_channel_scroll_to = None;
+                    }
                 }
             } else {
                 ui.centered_and_justified(|ui| {
@@ -2873,6 +3192,166 @@ fn filter_identities<'a>(identities: &'a [Identity], query: &str) -> Vec<&'a Ide
 
     prefix_matches.extend(contains_matches);
     prefix_matches
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightPaneKind {
+    None,
+    Search,
+    Unread,
+    Thread,
+}
+
+fn right_drawer_panel(ui: &egui::Ui, open_seq: u64) -> egui::Panel {
+    const MIN_PANE_WIDTH: f32 = 300.0;
+    let available_w = ui.available_width();
+    let min_w = MIN_PANE_WIDTH.min((available_w * 0.5).max(160.0));
+    let max_w = (available_w - MIN_PANE_WIDTH)
+        .min(available_w * 0.75)
+        .max(min_w);
+    let default_w = (available_w * 0.5).clamp(min_w, max_w);
+    egui::Panel::right(egui::Id::unique(("right_drawer_panel", open_seq)))
+        .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(12, 8)))
+        .default_size(default_w)
+        .min_size(min_w)
+        .max_size(max_w)
+}
+
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+struct MessageSearchState {
+    open: bool,
+    focus_input: bool,
+    query: String,
+    include_archived: bool,
+    next_request_id: u64,
+    in_flight_request_id: Option<u64>,
+    pending_since: Option<Instant>,
+    last_executed: Option<(String, bool)>,
+    hits: Vec<SearchHit>,
+    error: Option<String>,
+}
+
+impl Default for MessageSearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            focus_input: false,
+            query: String::new(),
+            include_archived: true,
+            next_request_id: 1,
+            in_flight_request_id: None,
+            pending_since: None,
+            last_executed: None,
+            hits: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+impl MessageSearchState {
+    fn open_and_focus(&mut self) {
+        self.open = true;
+        self.focus_input = true;
+    }
+
+    fn toggle(&mut self) {
+        if self.open {
+            self.open = false;
+        } else {
+            self.open_and_focus();
+        }
+    }
+
+    fn is_searching(&self) -> bool {
+        self.in_flight_request_id.is_some() || self.pending_since.is_some()
+    }
+
+    fn mark_dirty(&mut self, now: Instant) {
+        if self.query.trim().is_empty() {
+            self.hits.clear();
+            self.error = None;
+            self.in_flight_request_id = None;
+            self.pending_since = None;
+            self.last_executed = None;
+        } else {
+            self.pending_since = Some(now);
+        }
+    }
+
+    fn debounce_remaining(&self, now: Instant) -> Option<Duration> {
+        let since = self.pending_since?;
+        Some(SEARCH_DEBOUNCE.saturating_sub(now.duration_since(since)))
+    }
+
+    fn poll_command(&mut self, now: Instant, force: bool) -> Option<ClientCommand> {
+        let trimmed = self.query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let debounce_elapsed = self
+            .pending_since
+            .is_some_and(|since| now.duration_since(since) >= SEARCH_DEBOUNCE);
+        if !force && !debounce_elapsed {
+            return None;
+        }
+
+        let trimmed = trimmed.to_string();
+        if !force && self.last_executed.as_ref() == Some(&(trimmed.clone(), self.include_archived))
+        {
+            self.pending_since = None;
+            return None;
+        }
+
+        self.pending_since = None;
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        self.in_flight_request_id = Some(request_id);
+        self.error = None;
+        self.last_executed = Some((trimmed.clone(), self.include_archived));
+
+        Some(ClientCommand::SearchMessages {
+            request_id,
+            query: SearchMessagesQuery {
+                query: trimmed,
+                channel: None,
+                author: None,
+                include_archived: self.include_archived,
+                limit: DEFAULT_SEARCH_LIMIT,
+            },
+        })
+    }
+
+    fn apply_result(&mut self, request_id: u64, result: Result<Vec<SearchHit>, String>) {
+        if self.in_flight_request_id != Some(request_id) {
+            return;
+        }
+        self.in_flight_request_id = None;
+        match result {
+            Ok(hits) => {
+                self.hits = hits;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.query.clear();
+        self.hits.clear();
+        self.error = None;
+        self.in_flight_request_id = None;
+        self.pending_since = None;
+        self.last_executed = None;
+    }
+
+    fn reset_on_disconnect(&mut self) {
+        self.open = false;
+        self.focus_input = false;
+        self.clear();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5310,5 +5789,81 @@ mod tests {
             content_right <= screen.right() + 0.5,
             "expected blocked banner to wrap inside {screen:?}, got right edge {content_right}"
         );
+    }
+
+    #[test]
+    fn message_search_state_debounces_and_drops_stale_responses() {
+        let mut search = MessageSearchState::default();
+        let t0 = Instant::now();
+
+        search.open_and_focus();
+        assert!(search.open);
+        assert!(search.focus_input);
+
+        // Typing starts debounce timer; command is not emitted before SEARCH_DEBOUNCE.
+        search.query = "fts".to_string();
+        search.mark_dirty(t0);
+        assert!(search.is_searching());
+        assert!(search.poll_command(t0, false).is_none());
+
+        // Once debounce elapses, emits request 1.
+        let t1 = t0 + SEARCH_DEBOUNCE;
+        let cmd1 = search
+            .poll_command(t1, false)
+            .expect("expected debounced search command");
+        let req1 = match cmd1 {
+            ClientCommand::SearchMessages { request_id, query } => {
+                assert_eq!(query.query, "fts");
+                assert!(query.include_archived);
+                request_id
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+
+        // User refines query and forces immediate search (Enter) -> emits request 2.
+        search.query = "fts5".to_string();
+        search.include_archived = false;
+        let cmd2 = search
+            .poll_command(t1, true)
+            .expect("expected forced search command");
+        let req2 = match cmd2 {
+            ClientCommand::SearchMessages { request_id, query } => {
+                assert_eq!(query.query, "fts5");
+                assert!(!query.include_archived);
+                request_id
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_ne!(req1, req2);
+
+        let hit = |id: &str| SearchHit {
+            message_id: id.into(),
+            thread_id: id.into(),
+            channel_id: "c1".into(),
+            channel_name: "general".into(),
+            channel_archived: false,
+            author_handle: "alice".into(),
+            author_kind: IdentityKind::Human,
+            snippet: format!("**{id}**"),
+            body: id.into(),
+            created_at: 1,
+        };
+
+        // Stale response from req1 is ignored while req2 is in-flight.
+        search.apply_result(req1, Ok(vec![hit("stale")]));
+        assert!(search.hits.is_empty());
+        assert!(search.is_searching());
+
+        // Response from req2 populates hits and clears searching state.
+        search.apply_result(req2, Ok(vec![hit("fresh")]));
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].message_id, "fresh");
+        assert!(!search.is_searching());
+
+        // Clearing resets query, hits, and in-flight state.
+        search.clear();
+        assert!(search.query.is_empty());
+        assert!(search.hits.is_empty());
+        assert!(!search.is_searching());
     }
 }

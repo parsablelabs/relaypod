@@ -4,8 +4,8 @@ use anyhow::{anyhow, Result};
 use clap::{Args, Parser, Subcommand};
 use relaypod_client::{mcp_config_snippet, watch, RelayPodClient};
 use relaypod_core::{
-    AgentConfig, CreateChannelRequest, CreateIdentityRequest, IdentityKind, Store,
-    UpdateChannelRequest, UpdateIdentityRequest,
+    AgentConfig, CreateChannelRequest, CreateIdentityRequest, IdentityKind, SearchMessagesQuery,
+    Store, UpdateChannelRequest, UpdateIdentityRequest, DEFAULT_SEARCH_LIMIT,
 };
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -108,6 +108,23 @@ enum Commands {
     Thread {
         /// Parent (or reply) message ID
         message_id: String,
+    },
+    /// Search messages across channels and threads (including archived channels by default)
+    Search {
+        /// Search terms or FTS5 expression
+        query: String,
+        /// Restrict search to a specific channel name or ID
+        #[arg(long)]
+        channel: Option<String>,
+        /// Filter results by author @handle
+        #[arg(long)]
+        author: Option<String>,
+        /// Exclude archived channels from results
+        #[arg(long)]
+        no_archived: bool,
+        /// Max hits to return (default: 20, max: 100)
+        #[arg(long, default_value_t = DEFAULT_SEARCH_LIMIT)]
+        limit: usize,
     },
     /// Delete a message (and its thread replies if it is a parent message)
     Delete {
@@ -517,9 +534,8 @@ async fn main() -> Result<()> {
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                        "relaypod_client=info,relaypod=info".into()
-                    }),
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "relaypod_client=info,relaypod=info".into()),
                 )
                 .init();
 
@@ -1065,6 +1081,43 @@ async fn main() -> Result<()> {
             );
             for r in thread.replies {
                 println!("  └ [{}] @{}: {}", r.id, r.author_handle, r.body);
+            }
+        }
+        Commands::Search {
+            query,
+            channel,
+            author,
+            no_archived,
+            limit,
+        } => {
+            let client = require_client(&cli)?;
+            let hits = client
+                .search_messages(&SearchMessagesQuery {
+                    query: query.clone(),
+                    channel: channel.clone(),
+                    author: author.clone(),
+                    include_archived: !*no_archived,
+                    limit: *limit,
+                })
+                .await?;
+            if hits.is_empty() {
+                println!("No matching messages.");
+            } else {
+                for hit in hits {
+                    let archived = if hit.channel_archived {
+                        " [archived]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "#{}{archived} @{}: {} (msg:{}, thread:{})",
+                        hit.channel_name,
+                        hit.author_handle,
+                        hit.snippet,
+                        hit.message_id,
+                        hit.thread_id
+                    );
+                }
             }
         }
         Commands::Delete { message_id } => {
