@@ -3,8 +3,8 @@ use crate::watch::{WatcherSnapshot, WatcherSupervisor};
 use crate::ws::{run_live_ws_loop, DEFAULT_PING_INTERVAL};
 use relaypod_core::{
     AgentConfig, ApprovalDecision, Channel, CreateChannelRequest, CreateIdentityRequest,
-    CreatedIdentity, Identity, IdentityKind, Message, ThreadView, UnreadItem, UpdateChannelRequest,
-    UpdateIdentityRequest, WsEvent,
+    CreatedIdentity, Identity, IdentityKind, Message, SearchHit, SearchMessagesQuery, ThreadView,
+    UnreadItem, UpdateChannelRequest, UpdateIdentityRequest, WsEvent,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,6 +23,10 @@ pub enum ClientCommand {
     },
     LoadThread {
         message_id: String,
+    },
+    SearchMessages {
+        request_id: u64,
+        query: SearchMessagesQuery,
     },
     PostMessage {
         request_id: u64,
@@ -109,6 +113,10 @@ pub enum ClientEvent {
     MessagePostResult {
         request_id: u64,
         result: Result<(), String>,
+    },
+    SearchResults {
+        request_id: u64,
+        result: Result<Vec<SearchHit>, String>,
     },
 }
 
@@ -227,6 +235,20 @@ where
                                 }
                             }
                         }
+                    }
+                    ClientCommand::SearchMessages { request_id, query } => {
+                        let result = if let Some(c) = &client {
+                            c.search_messages(&query)
+                                .await
+                                .map_err(|err| err.to_string())
+                        } else {
+                            Err("Not connected to the server.".into())
+                        };
+                        emit(
+                            &event_tx,
+                            &notify,
+                            ClientEvent::SearchResults { request_id, result },
+                        );
                     }
                     ClientCommand::PostMessage {
                         request_id,
