@@ -1,0 +1,27 @@
+[package]
+name = "relaypod-desktop"
+description = "RelayPod Tauri v2 desktop application (embeds relaypod-server + relaypod-runtime)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "relaypod-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+relaypod-client = { path = "../relaypod-client" }
+relaypod-core = { path = "../relaypod-core" }
+relaypod-runtime = { path = "../relaypod-runtime" }
+relaypod-server = { path = "../relaypod-server" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

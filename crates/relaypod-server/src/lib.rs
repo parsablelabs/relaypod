@@ -583,8 +583,72 @@ fn extract_bearer_token(parts: &Parts) -> Option<String> {
     None
 }
 
+async fn cors_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    if req.method() == axum::http::Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(resp.headers_mut(), origin.as_deref());
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    apply_cors_headers(resp.headers_mut(), origin.as_deref());
+    resp
+}
+
+fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>) {
+    let allow_origin = origin
+        .and_then(|o| axum::http::HeaderValue::from_str(o).ok())
+        .unwrap_or_else(|| axum::http::HeaderValue::from_static("*"));
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        axum::http::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        axum::http::HeaderValue::from_static("Authorization, Content-Type"),
+    );
+}
+
+#[cfg(feature = "embedded-ui")]
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../../web/dist"]
+struct EmbeddedUiAssets;
+
+#[cfg(feature = "embedded-ui")]
+async fn serve_embedded_ui(uri: axum::http::Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    let asset = EmbeddedUiAssets::get(path).or_else(|| EmbeddedUiAssets::get("index.html"));
+    match asset {
+        Some(file) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            (
+                [(header::CONTENT_TYPE, mime.as_ref().to_string())],
+                file.data,
+            )
+                .into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         .route("/api/me", get(get_me))
         .route("/api/instructions", get(get_instructions))
@@ -616,17 +680,66 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/unread", get(list_unread))
         .route("/api/unread/{id}/ack", post(ack_unread))
         .route("/api/approvals/{id}/resolve", post(resolve_approval))
-        .route("/api/ws", get(ws_handler))
+        .route("/api/ws", get(ws_handler));
+
+    #[cfg(feature = "embedded-ui")]
+    let router = router.fallback(serve_embedded_ui);
+
+    router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(state)
 }
 
-pub async fn serve(
+pub struct EmbeddedServerHandle {
+    pub addr: SocketAddr,
+    pub url: String,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    sweeper_task: tokio::task::JoinHandle<()>,
+    server_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl EmbeddedServerHandle {
+    /// Gracefully stops the embedded server and its presence sweeper.
+    pub async fn shutdown(mut self) {
+        self.signal_shutdown();
+        if let Some(task) = self.server_task.take() {
+            let _ = task.await;
+        }
+    }
+
+    /// Awaits the server task until exit.
+    pub async fn wait(mut self) -> anyhow::Result<()> {
+        let res = match self.server_task.take() {
+            Some(task) => task.await?,
+            None => Ok(()),
+        };
+        self.signal_shutdown();
+        res
+    }
+
+    /// Signals shutdown without awaiting completion (useful in Drop/sync paths).
+    pub fn signal_shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.sweeper_task.abort();
+    }
+}
+
+impl Drop for EmbeddedServerHandle {
+    fn drop(&mut self) {
+        self.signal_shutdown();
+    }
+}
+
+/// Starts an embedded `relaypod-server` bound to `addr` (supports ephemeral port `0` on `127.0.0.1`).
+pub async fn serve_embedded(
     addr: SocketAddr,
     store: Arc<Store>,
     admin_handles: Vec<String>,
     instructions_file: Option<PathBuf>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<EmbeddedServerHandle> {
     if !addr.ip().is_loopback() {
         warn!(
             "RelayPod is binding to non-loopback address {addr} over plaintext HTTP/WS; terminate TLS with a reverse proxy"
@@ -634,7 +747,7 @@ pub async fn serve(
     }
     let state = AppState::with_config(store, admin_handles, instructions_file);
     let sweeper_state = Arc::clone(&state);
-    tokio::spawn(async move {
+    let sweeper_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         loop {
             interval.tick().await;
@@ -644,9 +757,39 @@ pub async fn serve(
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!("RelayPod server listening on http://{addr}");
-    axum::serve(listener, app).await?;
-    Ok(())
+    let local_addr = listener.local_addr()?;
+    let url = format!("http://{local_addr}");
+    info!("Embedded RelayPod server listening on {url}");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await?;
+        Ok(())
+    });
+
+    Ok(EmbeddedServerHandle {
+        addr: local_addr,
+        url,
+        shutdown_tx: Some(shutdown_tx),
+        sweeper_task,
+        server_task: Some(server_task),
+    })
+}
+
+pub async fn serve(
+    addr: SocketAddr,
+    store: Arc<Store>,
+    admin_handles: Vec<String>,
+    instructions_file: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    serve_embedded(addr, store, admin_handles, instructions_file)
+        .await?
+        .wait()
+        .await
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -1176,14 +1319,49 @@ async fn resolve_approval(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct WsAuthQuery {
+    token: Option<String>,
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    AuthIdentity(identity): AuthIdentity,
-) -> impl IntoResponse {
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+    Query(query): Query<WsAuthQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "missing Authorization: Bearer <token> or ?token=<token>",
+            )
+        })?;
+
+    let identity = state
+        .store
+        .authenticate(&bearer)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid token"))?;
+
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_ws(socket, state, identity))
+        .on_upgrade(move |socket| handle_ws(socket, state, identity)))
 }
 
 async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) {

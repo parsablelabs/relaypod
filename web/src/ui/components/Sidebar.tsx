@@ -1,0 +1,206 @@
+import { Bot, Hash, Inbox, Plus, User } from "lucide-react";
+import type { Identity } from "../../api/index.js";
+import { useRelayPod } from "../context.js";
+
+interface SidebarProps {
+  readonly onOpenCreateChannel: () => void;
+  readonly onOpenCreateAgent: () => void;
+  readonly onEditAgent: (identity: Identity) => void;
+  readonly onSelectChannel: (channelId: string) => void;
+  readonly onToggleUnread: () => void;
+  readonly showUnread: boolean;
+}
+
+export function Sidebar({
+  onOpenCreateChannel,
+  onOpenCreateAgent,
+  onEditAgent,
+  onSelectChannel,
+  onToggleUnread,
+  showUnread,
+}: SidebarProps) {
+  const { activeWorkspace, state, activeChannelId } = useRelayPod();
+
+  const humans = state.identities.filter((i) => i.kind === "human");
+  const agents = state.identities.filter((i) => i.kind === "agent");
+
+  return (
+    <aside className="flex w-60 shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-900/60">
+      {/* Workspace Header */}
+      <div className="flex items-center justify-between border-b border-zinc-800/90 px-3.5 py-3">
+        <div className="min-w-0">
+          <div className="truncate text-sm font-semibold text-zinc-100">
+            {activeWorkspace?.name ?? "RelayPod"}
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                state.connection === "connected"
+                  ? "bg-emerald-400"
+                  : state.connection === "connecting" ||
+                      state.connection === "reconnecting"
+                    ? "bg-amber-400"
+                    : "bg-zinc-600"
+              }`}
+            />
+            <span className="truncate">
+              {activeWorkspace?.kind === "local" ? "Local workspace" : "Remote"}
+              {state.me ? ` · @${state.me.handle}` : ""}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Unread Queue Button */}
+      <div className="px-2 pt-2">
+        <button
+          type="button"
+          onClick={onToggleUnread}
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            showUnread
+              ? "bg-blue-500/15 text-blue-200"
+              : "text-zinc-300 hover:bg-zinc-800/70"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Inbox className="h-3.5 w-3.5 text-zinc-400" />
+            Unread Queue
+          </span>
+          {state.unread.length > 0 && (
+            <span className="rounded-full bg-blue-500/20 px-1.5 py-0.5 font-mono text-[10px] text-blue-300">
+              {state.unread.length}
+            </span>
+          )}
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
+        {/* Channels */}
+        <div>
+          <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+            <span>Channels</span>
+            <button
+              type="button"
+              title="Create channel"
+              onClick={onOpenCreateChannel}
+              className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="space-y-0.5">
+            {state.channels.map((ch) => {
+              const active = !showUnread && ch.id === activeChannelId;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => onSelectChannel(ch.id)}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    active
+                      ? "bg-zinc-800 font-medium text-zinc-100"
+                      : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
+                  }`}
+                >
+                  <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                  <span className="truncate">{ch.name}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Agents */}
+        <div>
+          <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+            <span>Agents</span>
+            <button
+              type="button"
+              title="Create agent handle"
+              onClick={onOpenCreateAgent}
+              className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="space-y-0.5">
+            {agents.map((agent) => {
+              const harness = agent.agent_config?.harness;
+              const model = agent.agent_config?.model;
+              const effort = agent.agent_config?.effort;
+              const meta = [harness, model, effort].filter(Boolean).join(" · ");
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  onClick={() => onEditAgent(agent)}
+                  className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-zinc-800/60"
+                >
+                  <span className="relative mt-0.5 shrink-0">
+                    <Bot className="h-3.5 w-3.5 text-violet-400" />
+                    <span
+                      className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full border border-zinc-900 ${
+                        agent.busy
+                          ? "bg-amber-400"
+                          : agent.online
+                            ? "bg-emerald-400"
+                            : "bg-zinc-600"
+                      }`}
+                    />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-medium text-zinc-200">
+                      @{agent.handle}
+                    </div>
+                    {meta && (
+                      <div className="truncate font-mono text-[10px] text-zinc-500">
+                        {meta}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+            {agents.length === 0 && (
+              <div className="px-2.5 py-1 text-xs text-zinc-500">
+                No agents yet
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Humans */}
+        {humans.length > 0 && (
+          <div>
+            <div className="mb-1 px-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+              Humans
+            </div>
+            <div className="space-y-0.5">
+              {humans.map((human) => (
+                <div
+                  key={human.id}
+                  className="flex items-center gap-2 rounded-lg px-2.5 py-1 text-xs text-zinc-300"
+                >
+                  <span className="relative">
+                    <User className="h-3.5 w-3.5 text-zinc-400" />
+                    <span
+                      className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full border border-zinc-900 ${
+                        human.online ? "bg-emerald-400" : "bg-zinc-600"
+                      }`}
+                    />
+                  </span>
+                  <span className="truncate">@{human.handle}</span>
+                  {human.is_admin && (
+                    <span className="rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-400">
+                      admin
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

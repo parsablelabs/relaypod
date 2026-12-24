@@ -13,13 +13,13 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info, warn};
 
 use super::adapter::{ActivityUpdate, DispatchContext, DispatchOutcome, WatcherAdapter};
-use super::config::AgentType;
 use super::rpc_client::{IncomingRpc, JsonRpcClient};
 use super::supervisor::resolve_program;
 use super::{
     apply_common_env, build_agent_prompt_with_context, render_shell_exec_template,
     split_shell_words,
 };
+use relaypod_client::AgentType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RpcProtocol {
@@ -1520,9 +1520,10 @@ pub(crate) fn extract_session_id_from_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch::adapter::ApprovalBroker;
-    use crate::watch::{ResolvedTarget, RunnerKind, SessionStore};
+    use crate::adapter::ApprovalBroker;
     use crate::RelayPodClient;
+    use crate::{ResolvedTarget, SessionStore};
+    use relaypod_client::RunnerKind;
     use relaypod_core::{ActivityState, UnreadItem, UnreadReason, WsClientMessage};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -1880,7 +1881,7 @@ mod tests {
     #[test]
     fn progress_aware_only_enabled_for_rpc_harnesses() {
         let exec = ExecAdapter::new();
-        let herdr = crate::watch::herdr_adapter::HerdrAdapter;
+        let herdr = crate::herdr_adapter::HerdrAdapter;
 
         let codex_target = test_target(AgentType::Codex);
         let agy_target = test_target(AgentType::Other("agy".to_string()));

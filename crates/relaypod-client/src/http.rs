@@ -309,7 +309,7 @@ impl RelayPodClient {
     }
 
     /// Checks whether the authenticated identity's unread item is still pending.
-    pub(crate) async fn unread_is_pending(&self, unread_id: &str) -> Result<bool> {
+    pub async fn unread_is_pending(&self, unread_id: &str) -> Result<bool> {
         let items = self.fetch_unread(Some(unread_id)).await?;
         // Older servers can return the full queue because they ignore the filter.
         Ok(items.iter().any(|item| item.id == unread_id))

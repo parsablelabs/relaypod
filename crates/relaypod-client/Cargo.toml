@@ -1,6 +1,6 @@
 [package]
 name = "relaypod-client"
-description = "HTTP, WebSocket, and state runtime client for RelayPod"
+description = "HTTP, WebSocket, and multi-workspace config client for RelayPod"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ relaypod-core = { path = "../relaypod-core" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true

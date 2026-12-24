@@ -1,31 +1,34 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tokio::sync::watch as tokio_watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use super::{
-    default_config_candidates, resolve_config_path, resolve_watch_plan, watch_single_target,
-    SessionStore, WatchOptions,
+    default_config_candidates, resolve_config_path, resolve_runtime_plans, watch_single_target,
+    RuntimeOptions, SessionStore,
 };
 
 const MAX_RECENT_LOGS: usize = 80;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TargetPhase {
     Connecting,
     Connected,
     Working { channel: String },
     Blocked { channel: String },
     Reconnecting,
-    Error(String),
+    Stopped,
+    Error { message: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WatchedTargetState {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeTargetState {
     pub token_name: String,
     pub identity_id: Option<String>,
     pub handle: Option<String>,
@@ -34,16 +37,17 @@ pub struct WatchedTargetState {
     pub phase: TargetPhase,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WatcherSnapshot {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuntimeSnapshot {
+    pub workspace_id: Option<String>,
     pub running: bool,
     pub config_path: Option<PathBuf>,
-    pub targets: Vec<WatchedTargetState>,
+    pub targets: Vec<RuntimeTargetState>,
     pub last_error: Option<String>,
     pub recent_logs: Vec<String>,
 }
 
-impl WatcherSnapshot {
+impl RuntimeSnapshot {
     pub fn connected_count(&self) -> usize {
         self.targets
             .iter()
@@ -75,7 +79,7 @@ impl WatcherSnapshot {
     pub fn error_count(&self) -> usize {
         self.targets
             .iter()
-            .filter(|t| matches!(t.phase, TargetPhase::Error(_)))
+            .filter(|t| matches!(t.phase, TargetPhase::Error { .. }))
             .count()
     }
 
@@ -88,11 +92,11 @@ impl WatcherSnapshot {
 }
 
 struct SharedState {
-    snapshot: WatcherSnapshot,
+    snapshot: RuntimeSnapshot,
     logs: VecDeque<String>,
 }
 
-type SnapshotCallback = Arc<dyn Fn(WatcherSnapshot) + Send + Sync>;
+type SnapshotCallback = Arc<dyn Fn(RuntimeSnapshot) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct WatcherReporter {
@@ -102,13 +106,14 @@ pub(crate) struct WatcherReporter {
 
 impl WatcherReporter {
     fn new(
+        workspace_id: Option<String>,
         config_path: Option<PathBuf>,
         token_names: Vec<String>,
         on_update: SnapshotCallback,
     ) -> Self {
         let targets = token_names
             .into_iter()
-            .map(|token_name| WatchedTargetState {
+            .map(|token_name| RuntimeTargetState {
                 token_name,
                 identity_id: None,
                 handle: None,
@@ -117,7 +122,8 @@ impl WatcherReporter {
                 phase: TargetPhase::Connecting,
             })
             .collect();
-        let snapshot = WatcherSnapshot {
+        let snapshot = RuntimeSnapshot {
+            workspace_id,
             running: true,
             config_path,
             targets,
@@ -221,43 +227,55 @@ impl WatcherReporter {
         self.emit();
     }
 
-    pub(crate) fn snapshot(&self) -> WatcherSnapshot {
-        let mut guard = self.state.lock().expect("watcher state lock poisoned");
+    pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
+        let mut guard = self.state.lock().expect("runtime state lock poisoned");
         guard.snapshot.recent_logs = guard.logs.iter().cloned().collect();
         guard.snapshot.clone()
     }
 }
 
-/// Manages the lifecycle of embedded watcher tasks inside a Tokio runtime (e.g. `relaypod-ui`).
-pub struct WatcherSupervisor {
-    on_update: SnapshotCallback,
-    shutdown_tx: Option<tokio_watch::Sender<bool>>,
-    tasks: Vec<JoinHandle<()>>,
-    reporter: Option<WatcherReporter>,
-    last_snapshot: WatcherSnapshot,
+struct RunningTarget {
+    shutdown_tx: tokio_watch::Sender<bool>,
+    task: JoinHandle<()>,
 }
 
-impl WatcherSupervisor {
+/// Manages the lifecycle of embedded Agent Runtime tasks for a single workspace inside a Tokio runtime.
+pub struct RuntimeSupervisor {
+    on_update: SnapshotCallback,
+    targets: BTreeMap<String, RunningTarget>,
+    reporter: Option<WatcherReporter>,
+    last_snapshot: RuntimeSnapshot,
+}
+
+impl RuntimeSupervisor {
     pub fn new<F>(on_update: F) -> Self
     where
-        F: Fn(WatcherSnapshot) + Send + Sync + 'static,
+        F: Fn(RuntimeSnapshot) + Send + Sync + 'static,
     {
         Self {
             on_update: Arc::new(on_update),
-            shutdown_tx: None,
-            tasks: Vec::new(),
+            targets: BTreeMap::new(),
             reporter: None,
-            last_snapshot: WatcherSnapshot::default(),
+            last_snapshot: RuntimeSnapshot::default(),
+        }
+    }
+
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        self.reporter
+            .as_ref()
+            .map(|r| r.snapshot())
+            .unwrap_or_else(|| self.last_snapshot.clone())
+    }
+
+    fn abort_all_targets(&mut self) {
+        for (_, running) in std::mem::take(&mut self.targets) {
+            let _ = running.shutdown_tx.send(true);
+            running.task.abort();
         }
     }
 
     pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
-        }
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
+        self.abort_all_targets();
         let mut snap = self
             .reporter
             .take()
@@ -270,22 +288,60 @@ impl WatcherSupervisor {
             if snap.recent_logs.len() >= MAX_RECENT_LOGS {
                 snap.recent_logs.remove(0);
             }
-            snap.recent_logs.push("Watcher stopped".to_string());
+            snap.recent_logs.push("Agent Runtime stopped".to_string());
         }
         self.last_snapshot = snap.clone();
         (self.on_update)(snap);
     }
 
-    /// Starts (or cleanly reloads) watching all `watcher.agent_tokens` configured in `config.yaml`.
-    /// Missing config files or empty `agent_tokens` maps leave the watcher idle without error.
-    pub fn start_or_reload(&mut self, default_url: String, config_path: Option<PathBuf>) {
-        // Stop any existing run silently before starting fresh.
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
+    /// Stops a single agent target by `token_name` (or matching handle/identity_id) without stopping other agents.
+    pub fn stop_target(&mut self, token_name_or_handle: &str) -> bool {
+        let resolved_key = if self.targets.contains_key(token_name_or_handle) {
+            Some(token_name_or_handle.to_string())
+        } else {
+            self.reporter.as_ref().and_then(|r| {
+                r.snapshot()
+                    .targets
+                    .into_iter()
+                    .find(|t| {
+                        t.token_name == token_name_or_handle
+                            || t.handle.as_deref() == Some(token_name_or_handle)
+                            || t.identity_id.as_deref() == Some(token_name_or_handle)
+                    })
+                    .map(|t| t.token_name)
+            })
+        };
+
+        let Some(key) = resolved_key else {
+            return false;
+        };
+        let Some(running) = self.targets.remove(&key) else {
+            return false;
+        };
+        let _ = running.shutdown_tx.send(true);
+        running.task.abort();
+
+        if let Some(ref reporter) = self.reporter {
+            reporter.set_target_phase(&key, TargetPhase::Stopped);
+            if self.targets.is_empty() {
+                let mut guard = reporter.state.lock().expect("runtime state lock poisoned");
+                guard.snapshot.running = false;
+            }
+            reporter.push_log(format!("[{key}] stopped by user"));
+            self.last_snapshot = reporter.snapshot();
         }
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
+        true
+    }
+
+    /// Starts (or cleanly reloads) the Agent Runtime for `workspace_id` configured in `config.yaml`.
+    /// Missing config files or empty `runtime.agent_tokens` maps leave the runtime idle without error.
+    pub fn start_or_reload(
+        &mut self,
+        workspace_id: Option<String>,
+        url_override: Option<String>,
+        config_path: Option<PathBuf>,
+    ) {
+        self.abort_all_targets();
         let prior_logs = self
             .reporter
             .take()
@@ -296,7 +352,8 @@ impl WatcherSupervisor {
             Ok(Some(path)) => Some(path),
             Ok(None) => {
                 let default_path = default_config_candidates().into_iter().next();
-                let snap = WatcherSnapshot {
+                let snap = RuntimeSnapshot {
+                    workspace_id,
                     running: false,
                     config_path: default_path,
                     targets: Vec::new(),
@@ -310,7 +367,8 @@ impl WatcherSupervisor {
             Err(err) => {
                 let mut logs = prior_logs;
                 push_capped(&mut logs, format!("Config error: {err}"));
-                let snap = WatcherSnapshot {
+                let snap = RuntimeSnapshot {
+                    workspace_id,
                     running: false,
                     config_path,
                     targets: Vec::new(),
@@ -323,10 +381,12 @@ impl WatcherSupervisor {
             }
         };
 
-        let opts = WatchOptions {
-            default_url,
+        let opts = RuntimeOptions {
+            default_url: url_override,
             default_token: None,
             config_path: resolved_path.clone(),
+            workspace_id: workspace_id.clone(),
+            all_workspaces: false,
             handle_filter: None,
             exec_override: None,
             cwd_override: None,
@@ -334,12 +394,13 @@ impl WatcherSupervisor {
             no_drain: false,
         };
 
-        let plan = match resolve_watch_plan(&opts) {
-            Ok(plan) => plan,
+        let mut plans = match resolve_runtime_plans(&opts) {
+            Ok(plans) => plans,
             Err(err) => {
                 let mut logs = prior_logs;
-                push_capped(&mut logs, format!("Failed to load watcher config: {err}"));
-                let snap = WatcherSnapshot {
+                push_capped(&mut logs, format!("Failed to load runtime config: {err}"));
+                let snap = RuntimeSnapshot {
+                    workspace_id,
                     running: false,
                     config_path: resolved_path,
                     targets: Vec::new(),
@@ -352,8 +413,23 @@ impl WatcherSupervisor {
             }
         };
 
+        let Some(plan) = plans.pop() else {
+            let snap = RuntimeSnapshot {
+                workspace_id,
+                running: false,
+                config_path: resolved_path,
+                targets: Vec::new(),
+                last_error: None,
+                recent_logs: prior_logs,
+            };
+            self.last_snapshot = snap.clone();
+            (self.on_update)(snap);
+            return;
+        };
+
         if plan.targets.is_empty() {
-            let snap = WatcherSnapshot {
+            let snap = RuntimeSnapshot {
+                workspace_id: Some(plan.workspace_id),
                 running: false,
                 config_path: resolved_path,
                 targets: Vec::new(),
@@ -366,10 +442,14 @@ impl WatcherSupervisor {
         }
 
         let token_names: Vec<String> = plan.targets.iter().map(|t| t.label.clone()).collect();
-        let reporter =
-            WatcherReporter::new(resolved_path, token_names, Arc::clone(&self.on_update));
+        let reporter = WatcherReporter::new(
+            Some(plan.workspace_id.clone()),
+            resolved_path,
+            token_names,
+            Arc::clone(&self.on_update),
+        );
         {
-            let mut guard = reporter.state.lock().expect("watcher state lock poisoned");
+            let mut guard = reporter.state.lock().expect("runtime state lock poisoned");
             for line in prior_logs {
                 if guard.logs.len() >= MAX_RECENT_LOGS {
                     guard.logs.pop_front();
@@ -378,58 +458,113 @@ impl WatcherSupervisor {
             }
         }
         reporter.push_log(format!(
-            "Starting local watcher for {} agent(s)",
+            "Starting Agent Runtime for workspace '{}' ({} agent(s))",
+            plan.workspace_id,
             plan.targets.len()
         ));
 
-        let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
         let sessions = SessionStore::load_in(&plan.data_dir);
 
         info!(
-            "Starting embedded RelayPod watcher for {} target(s)",
-            plan.targets.len()
+            workspace = %plan.workspace_id,
+            targets = plan.targets.len(),
+            "Starting embedded RelayPod Agent Runtime"
         );
 
-        let mut tasks = Vec::with_capacity(plan.targets.len());
+        let mut running_targets = BTreeMap::new();
         for target in plan.targets {
+            let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
             let sessions_clone = sessions.clone();
             let default_workspace = plan.default_workspace.clone();
             let rep_clone = reporter.clone();
-            let rx_clone = shutdown_rx.clone();
             let label = target.label.clone();
-            tasks.push(tokio::spawn(async move {
+            let key = label.clone();
+            let task = tokio::spawn(async move {
                 if let Err(err) = watch_single_target(
                     target,
                     sessions_clone,
                     default_workspace,
                     Some(rep_clone.clone()),
-                    rx_clone,
+                    shutdown_rx,
                 )
                 .await
                 {
                     let msg = format!("{err:#}");
-                    error!(target = %label, error = %msg, "embedded watcher exited with error");
-                    rep_clone.set_target_phase(&label, TargetPhase::Error(msg.clone()));
+                    error!(target = %label, error = %msg, "embedded agent runtime exited with error");
+                    rep_clone.set_target_phase(&label, TargetPhase::Error { message: msg.clone() });
                     rep_clone.push_log(format!("[{label}] error: {msg}"));
                 }
-            }));
+            });
+            running_targets.insert(key, RunningTarget { shutdown_tx, task });
         }
 
-        self.shutdown_tx = Some(shutdown_tx);
-        self.tasks = tasks;
+        self.targets = running_targets;
         self.last_snapshot = reporter.snapshot();
         self.reporter = Some(reporter);
     }
 }
 
-impl Drop for WatcherSupervisor {
+impl Drop for RuntimeSupervisor {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
+        self.abort_all_targets();
+    }
+}
+
+/// Manages concurrent `RuntimeSupervisor` instances keyed by `workspace_id`.
+pub struct MultiWorkspaceRuntimeManager {
+    on_update: Arc<dyn Fn(String, RuntimeSnapshot) + Send + Sync>,
+    supervisors: BTreeMap<String, RuntimeSupervisor>,
+}
+
+impl MultiWorkspaceRuntimeManager {
+    pub fn new<F>(on_update: F) -> Self
+    where
+        F: Fn(String, RuntimeSnapshot) + Send + Sync + 'static,
+    {
+        Self {
+            on_update: Arc::new(on_update),
+            supervisors: BTreeMap::new(),
         }
-        for task in self.tasks.drain(..) {
-            task.abort();
+    }
+
+    pub fn start_or_reload(
+        &mut self,
+        workspace_id: &str,
+        url_override: Option<String>,
+        config_path: Option<PathBuf>,
+    ) {
+        let on_update = Arc::clone(&self.on_update);
+        let ws_key = workspace_id.to_string();
+        let sup = self.supervisors.entry(ws_key.clone()).or_insert_with(|| {
+            let ws_for_cb = ws_key.clone();
+            RuntimeSupervisor::new(move |snap| on_update(ws_for_cb.clone(), snap))
+        });
+        sup.start_or_reload(Some(workspace_id.to_string()), url_override, config_path);
+    }
+
+    pub fn stop(&mut self, workspace_id: &str) {
+        if let Some(sup) = self.supervisors.get_mut(workspace_id) {
+            sup.stop();
         }
+    }
+
+    pub fn stop_target(&mut self, workspace_id: &str, token_name_or_handle: &str) -> bool {
+        self.supervisors
+            .get_mut(workspace_id)
+            .is_some_and(|sup| sup.stop_target(token_name_or_handle))
+    }
+
+    pub fn stop_all(&mut self) {
+        for sup in self.supervisors.values_mut() {
+            sup.stop();
+        }
+    }
+
+    pub fn snapshots(&self) -> BTreeMap<String, RuntimeSnapshot> {
+        self.supervisors
+            .iter()
+            .map(|(k, v)| (k.clone(), v.snapshot()))
+            .collect()
     }
 }
 

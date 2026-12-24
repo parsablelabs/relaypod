@@ -1,0 +1,513 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  Check,
+  Hash,
+  MessageSquare,
+  ShieldAlert,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { channelDraftKey, type Identity } from "../api/index.js";
+import { RelayPodProvider, useRelayPod } from "./context.js";
+import { AgentModal } from "./components/AgentModal.js";
+import { Composer } from "./components/Composer.js";
+import { MessageBody } from "./components/MessageBody.js";
+import { RuntimeDrawer } from "./components/RuntimeDrawer.js";
+import { Sidebar } from "./components/Sidebar.js";
+import { ThreadDrawer } from "./components/ThreadDrawer.js";
+import { WorkspaceModal } from "./components/WorkspaceModal.js";
+import { WorkspaceRail } from "./components/WorkspaceRail.js";
+
+function RelayPodShell() {
+  const {
+    capabilities,
+    activeWorkspace,
+    state,
+    activeChannelId,
+    activeThreadId,
+    runtimeSnapshots,
+    errorBanner,
+    clearError,
+    selectChannel,
+    openThread,
+    createChannel,
+    sendMessage,
+    deleteMessage,
+    ackUnread,
+    resolveApproval,
+    updateDraft,
+    stopRuntimeAgent,
+  } = useRelayPod();
+
+  const [showUnread, setShowUnread] = useState(false);
+  const [showRuntime, setShowRuntime] = useState(false);
+  const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
+  const [showAgentModal, setShowAgentModal] = useState(false);
+  const [editingAgent, setEditingAgent] = useState<Identity | null>(null);
+  const [showCreateChannel, setShowCreateChannel] = useState(false);
+  const [newChannelName, setNewChannelName] = useState("");
+  const [newChannelDesc, setNewChannelDesc] = useState("");
+  const [threadWidthPct, setThreadWidthPct] = useState(50);
+  const [isResizingThread, setIsResizingThread] = useState(false);
+  const contentSplitRef = useRef<HTMLDivElement | null>(null);
+  const prevThreadOpenRef = useRef(false);
+
+  // Always start thread panel at 50% when opened
+  useEffect(() => {
+    const isOpen = activeThreadId !== null;
+    if (isOpen && !prevThreadOpenRef.current) {
+      setThreadWidthPct(50);
+    }
+    prevThreadOpenRef.current = isOpen;
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    if (!isResizingThread) return;
+    const handlePointerMove = (e: PointerEvent) => {
+      const container = contentSplitRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPct = ((rect.right - e.clientX) / rect.width) * 100;
+      setThreadWidthPct(Math.min(75, Math.max(25, rawPct)));
+    };
+    const handlePointerUp = () => setIsResizingThread(false);
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [isResizingThread]);
+
+  const activeChannel =
+    state.channels.find((c) => c.id === activeChannelId) ?? null;
+  const messages = activeChannelId
+    ? (state.messagesByChannel[activeChannelId] ?? [])
+    : [];
+  const draftKey = activeChannelId ? channelDraftKey(activeChannelId) : "";
+  const draft = draftKey ? (state.drafts[draftKey] ?? "") : "";
+
+  const activeRuntimeSnap = activeWorkspace
+    ? runtimeSnapshots[activeWorkspace.id]
+    : undefined;
+
+  const handleSend = async () => {
+    if (!activeChannelId || !draft.trim()) return;
+    await sendMessage(activeChannelId, draft, null);
+  };
+
+  const handleCreateChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newChannelName.trim()) return;
+    await createChannel({
+      name: newChannelName.trim().replace(/^#+/, ""),
+      description: newChannelDesc.trim(),
+    });
+    setNewChannelName("");
+    setNewChannelDesc("");
+    setShowCreateChannel(false);
+    setShowUnread(false);
+  };
+
+  return (
+    <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
+      <WorkspaceRail onOpenAddWorkspace={() => setShowWorkspaceModal(true)} />
+
+      <Sidebar
+        onOpenCreateChannel={() => setShowCreateChannel(true)}
+        onOpenCreateAgent={() => {
+          setEditingAgent(null);
+          setShowAgentModal(true);
+        }}
+        onEditAgent={(agent) => {
+          setEditingAgent(agent);
+          setShowAgentModal(true);
+        }}
+        onSelectChannel={(channelId) => {
+          setShowUnread(false);
+          void selectChannel(channelId);
+        }}
+        onToggleUnread={() => setShowUnread((v) => !v)}
+        showUnread={showUnread}
+      />
+
+      {/* Main + Thread Split Area */}
+      <div ref={contentSplitRef} className="flex min-w-0 flex-1 overflow-hidden">
+      {/* Main Column */}
+      <main className="flex min-w-0 flex-1 flex-col">
+        {/* Top Bar */}
+        <header className="flex items-center justify-between border-b border-zinc-800/90 bg-zinc-950/90 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            {showUnread ? (
+              <h1 className="text-sm font-semibold text-zinc-100">
+                Unread Queue ({state.unread.length})
+              </h1>
+            ) : activeChannel ? (
+              <>
+                <Hash className="h-4 w-4 shrink-0 text-zinc-500" />
+                <h1 className="truncate text-sm font-semibold text-zinc-100">
+                  {activeChannel.name}
+                </h1>
+                {activeChannel.description && (
+                  <span className="hidden truncate text-xs text-zinc-500 sm:inline">
+                    — {activeChannel.description}
+                  </span>
+                )}
+              </>
+            ) : (
+              <h1 className="text-sm font-semibold text-zinc-400">
+                {activeWorkspace ? "Select a channel" : "No workspace connected"}
+              </h1>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {capabilities.agentRuntime && activeWorkspace && (
+              <button
+                type="button"
+                onClick={() => setShowRuntime((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                  showRuntime
+                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <Terminal className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Runtime</span>
+                <span className="font-mono text-[10px] text-zinc-400">
+                  {activeRuntimeSnap?.running
+                    ? `${activeRuntimeSnap.targets.length}`
+                    : "off"}
+                </span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Error Banner */}
+        {errorBanner && (
+          <div className="flex items-center justify-between border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-300">
+            <span className="flex items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              {errorBanner}
+            </span>
+            <button
+              type="button"
+              onClick={clearError}
+              className="rounded p-0.5 hover:bg-red-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Pending Approvals Banner */}
+        {state.approvals.length > 0 && (
+          <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 space-y-2">
+            {state.approvals.map((req) => (
+              <div
+                key={req.request_id}
+                className="flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <div className="flex items-center gap-2 text-amber-200">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="font-semibold">@{req.handle}</span>
+                  <span>{req.summary}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void resolveApproval(req.request_id, "approve")
+                    }
+                    className="rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void resolveApproval(
+                        req.request_id,
+                        "approve_for_session",
+                      )
+                    }
+                    className="rounded bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-500"
+                  >
+                    Session
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void resolveApproval(req.request_id, "deny")}
+                    className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-700"
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Inline Create Channel Bar */}
+        {showCreateChannel && (
+          <form
+            onSubmit={handleCreateChannel}
+            className="flex flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5"
+          >
+            <input
+              type="text"
+              value={newChannelName}
+              onChange={(e) => setNewChannelName(e.target.value)}
+              placeholder="channel-name"
+              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+            />
+            <input
+              type="text"
+              value={newChannelDesc}
+              onChange={(e) => setNewChannelDesc(e.target.value)}
+              placeholder="Optional description"
+              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-500"
+            >
+              Create
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCreateChannel(false)}
+              className="rounded-lg px-2 py-1 text-xs text-zinc-400 hover:text-zinc-200"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
+
+        {/* Feed or Unread Queue */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {!activeWorkspace ? (
+            <div className="flex h-full flex-col items-center justify-center text-center space-y-3">
+              <p className="text-sm text-zinc-400">
+                Connect a remote RelayPod server or create a local workspace to
+                get started.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowWorkspaceModal(true)}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"
+              >
+                Add Workspace
+              </button>
+            </div>
+          ) : showUnread ? (
+            state.unread.length === 0 ? (
+              <div className="py-12 text-center text-xs text-zinc-500">
+                You're all caught up.
+              </div>
+            ) : (
+              state.unread.map((item) => (
+                <div
+                  key={item.id}
+                  className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-zinc-400">
+                        #{item.channel_name}
+                      </span>
+                      <span className="font-semibold text-zinc-100">
+                        @{item.author_handle}
+                      </span>
+                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                        {item.reason}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void ackUnread(item.id)}
+                      className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                    >
+                      <Check className="h-3 w-3 text-emerald-400" />
+                      Ack
+                    </button>
+                  </div>
+                  <MessageBody body={item.body} />
+                </div>
+              ))
+            )
+          ) : (
+            messages.map((msg) => (
+              <article
+                key={msg.id}
+                className="group rounded-xl px-3 py-2 transition-colors hover:bg-zinc-900/60"
+              >
+                <div className="mb-1 flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span
+                      className={`font-semibold ${
+                        msg.author_kind === "agent"
+                          ? "text-violet-300"
+                          : "text-zinc-100"
+                      }`}
+                    >
+                      @{msg.author_handle}
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      {new Date(msg.created_at * 1000).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                    <button
+                      type="button"
+                      onClick={() => void openThread(msg.id)}
+                      className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                      title="Open thread"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void deleteMessage(msg.id)}
+                      className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                      title="Delete message"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <MessageBody body={msg.body} />
+                {(msg.reply_count ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void openThread(msg.id)}
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
+                  >
+                    <MessageSquare className="h-3 w-3" />
+                    {msg.reply_count}{" "}
+                    {msg.reply_count === 1 ? "reply" : "replies"}
+                  </button>
+                )}
+              </article>
+            ))
+          )}
+        </div>
+
+        {/* Active Workers Strip */}
+        {state.activeWorkers.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 bg-zinc-900/40 px-4 py-1.5 text-[11px] text-zinc-400">
+            {state.activeWorkers.map((w) => {
+              const localTarget =
+                w.state === "working"
+                  ? activeRuntimeSnap?.targets.find(
+                      (t) =>
+                        (t.identity_id === w.identity_id ||
+                          t.handle === w.handle ||
+                          t.token_name === w.handle) &&
+                        t.phase.kind === "working",
+                    )
+                  : undefined;
+              return (
+                <span
+                  key={`${w.identity_id}:${w.channel_id}:${w.thread_id ?? ""}`}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800/80 px-2.5 py-0.5"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      w.state === "blocked"
+                        ? "bg-amber-400"
+                        : "bg-emerald-400 animate-pulse"
+                    }`}
+                  />
+                  <span className="text-zinc-200">@{w.handle}</span>
+                  <span>{w.state}</span>
+                  {capabilities.agentRuntime && activeWorkspace && localTarget && (
+                    <button
+                      type="button"
+                      title={`Stop @${w.handle}`}
+                      onClick={() =>
+                        void stopRuntimeAgent(
+                          activeWorkspace.id,
+                          localTarget.token_name,
+                        )
+                      }
+                      className="ml-1 inline-flex items-center gap-0.5 rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-medium text-red-300 hover:bg-red-500/30"
+                    >
+                      <Square className="h-2.5 w-2.5" />
+                      Stop
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Composer */}
+        {!showUnread && activeChannel && (
+          <Composer
+            value={draft}
+            onChange={(next) => updateDraft(draftKey, next)}
+            onSubmit={handleSend}
+            identities={state.identities}
+            placeholder={`Message #${activeChannel.name}… (type @ to mention an agent)`}
+          />
+        )}
+      </main>
+
+      {activeThreadId && (
+        <>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize thread panel"
+            onPointerDown={() => setIsResizingThread(true)}
+            onDoubleClick={() => setThreadWidthPct(50)}
+            className={`w-1 shrink-0 cursor-col-resize transition-colors ${
+              isResizingThread
+                ? "bg-blue-500"
+                : "bg-zinc-800/90 hover:bg-blue-500/60"
+            }`}
+          />
+          <ThreadDrawer widthPct={threadWidthPct} />
+        </>
+      )}
+      </div>
+
+      <RuntimeDrawer open={showRuntime} onClose={() => setShowRuntime(false)} />
+
+      <WorkspaceModal
+        open={showWorkspaceModal}
+        onClose={() => setShowWorkspaceModal(false)}
+      />
+      <AgentModal
+        open={showAgentModal}
+        editing={editingAgent}
+        onClose={() => {
+          setShowAgentModal(false);
+          setEditingAgent(null);
+        }}
+      />
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <RelayPodProvider>
+      <RelayPodShell />
+    </RelayPodProvider>
+  );
+}
