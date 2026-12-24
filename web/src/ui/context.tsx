@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
 import {
   type AddRemoteWorkspaceInput,
@@ -18,6 +19,7 @@ import {
   type CreateIdentityInput,
   type CreateLocalWorkspaceInput,
   emptyWorkspaceStoreState,
+  type ForkToTerminalInput,
   type HarnessWithAvailability,
   HostApi,
   type HostCapabilities,
@@ -26,6 +28,8 @@ import {
   mergeHarnessAvailability,
   type RuntimeSnapshot,
   setDraft,
+  type SwitchToChatResult,
+  type TerminalSessionInfo,
   threadDraftKey,
   type UpdateIdentityInput,
   WorkspaceApi,
@@ -63,6 +67,10 @@ export interface RelayPodContextValue {
   readonly activeThreadId: string | null;
   readonly runtimeSnapshots: Readonly<Record<string, RuntimeSnapshot>>;
   readonly harnesses: ReadonlyArray<HarnessWithAvailability>;
+  readonly terminalSessions: ReadonlyArray<TerminalSessionInfo>;
+  readonly activeTerminalId: string | null;
+  readonly terminalPanelOpen: boolean;
+  readonly switchingTerminalIds: ReadonlySet<string>;
   readonly errorBanner: string | null;
   readonly clearError: () => void;
   readonly selectWorkspace: (workspaceId: string) => Promise<void>;
@@ -106,7 +114,26 @@ export interface RelayPodContextValue {
     tokenName: string,
   ) => Promise<void>;
   readonly refreshRuntimeSnapshots: () => Promise<void>;
-  readonly focusHerdrPane: (paneId: string) => Promise<void>;
+  readonly refreshTerminals: () => Promise<void>;
+  readonly forkSessionToTerminal: (
+    input: Omit<ForkToTerminalInput, "workspaceId">,
+  ) => Promise<TerminalSessionInfo | null>;
+  readonly switchTerminalToChat: (
+    terminalId: string,
+  ) => Promise<SwitchToChatResult | null>;
+  readonly openTerminalTab: (terminalId: string) => void;
+  readonly setActiveTerminalId: (terminalId: string | null) => void;
+  readonly closeTerminalPanel: () => void;
+  readonly readTerminalBuffer: (terminalId: string) => Promise<string>;
+  readonly writeTerminal: (
+    terminalId: string,
+    dataBase64: string,
+  ) => Promise<void>;
+  readonly resizeTerminal: (
+    terminalId: string,
+    cols: number,
+    rows: number,
+  ) => Promise<void>;
 }
 
 const RelayPodContext = createContext<RelayPodContextValue | null>(null);
@@ -141,6 +168,14 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   const [harnesses, setHarnesses] = useState<
     ReadonlyArray<HarnessWithAvailability>
   >(() => mergeHarnessAvailability([]));
+  const [terminalSessions, setTerminalSessions] = useState<
+    ReadonlyArray<TerminalSessionInfo>
+  >([]);
+  const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
+  const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
+  const [switchingTerminalIds, setSwitchingTerminalIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const activeWorkspace = useMemo(
@@ -588,10 +623,154 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [refreshRuntimeSnapshots, runEffect],
   );
 
-  const focusHerdrPane = useCallback(
-    async (paneId: string) => {
+  const refreshTerminals = useCallback(async () => {
+    if (!activeWorkspace || !capabilities.agentRuntime) {
+      setTerminalSessions([]);
+      return;
+    }
+    try {
+      const list = await runEffect(
+        Effect.flatMap(HostApi, (h) => h.listTerminals(activeWorkspace.id)),
+      );
+      setTerminalSessions(list);
+      setActiveTerminalId((prev) =>
+        prev && list.some((t) => t.terminal_id === prev)
+          ? prev
+          : (list[0]?.terminal_id ?? null),
+      );
+    } catch {
+      // Ignore in browser mode
+    }
+  }, [activeWorkspace, capabilities.agentRuntime, runEffect]);
+
+  useEffect(() => {
+    void refreshTerminals();
+  }, [refreshTerminals]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<{ terminalId: string }>("terminal-exit", (event) => {
+      const tid = event.payload?.terminalId;
+      if (!tid) return;
+      setTerminalSessions((prev) =>
+        prev.map((s) => (s.terminal_id === tid ? { ...s, alive: false } : s)),
+      );
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const forkSessionToTerminal = useCallback(
+    async (
+      input: Omit<ForkToTerminalInput, "workspaceId">,
+    ): Promise<TerminalSessionInfo | null> => {
+      if (!activeWorkspace) return null;
+      try {
+        const info = await runEffect(
+          Effect.flatMap(HostApi, (h) =>
+            h.forkSessionToTerminal({
+              ...input,
+              workspaceId: activeWorkspace.id,
+            }),
+          ),
+        );
+        setTerminalSessions((prev) => {
+          const exists = prev.some((t) => t.terminal_id === info.terminal_id);
+          return exists
+            ? prev.map((t) => (t.terminal_id === info.terminal_id ? info : t))
+            : [...prev, info];
+        });
+        setActiveTerminalId(info.terminal_id);
+        setTerminalPanelOpen(true);
+        return info;
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+        return null;
+      }
+    },
+    [activeWorkspace, runEffect],
+  );
+
+  const switchTerminalToChat = useCallback(
+    async (terminalId: string): Promise<SwitchToChatResult | null> => {
+      const existing = terminalSessions.find(
+        (t) => t.terminal_id === terminalId,
+      );
+      setSwitchingTerminalIds((prev) => {
+        const next = new Set(prev);
+        next.add(terminalId);
+        return next;
+      });
+      try {
+        const result = await runEffect(
+          Effect.flatMap(HostApi, (h) => h.switchTerminalToChat(terminalId)),
+        );
+        if (!result.posted && existing) {
+          await sendMessage(
+            existing.channel_id,
+            `*[Terminal → Chat summary]*\n\n${result.summary}`,
+            existing.thread_id,
+          );
+        }
+        setTerminalSessions((prev) => {
+          const remaining = prev.filter((t) => t.terminal_id !== terminalId);
+          setActiveTerminalId((cur) =>
+            cur === terminalId ? (remaining[0]?.terminal_id ?? null) : cur,
+          );
+          if (remaining.length === 0) {
+            setTerminalPanelOpen(false);
+          }
+          return remaining;
+        });
+        return result;
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+        return null;
+      } finally {
+        setSwitchingTerminalIds((prev) => {
+          const next = new Set(prev);
+          next.delete(terminalId);
+          return next;
+        });
+      }
+    },
+    [runEffect, sendMessage, terminalSessions],
+  );
+
+  const openTerminalTab = useCallback((terminalId: string) => {
+    setActiveTerminalId(terminalId);
+    setTerminalPanelOpen(true);
+  }, []);
+
+  const closeTerminalPanel = useCallback(() => {
+    setTerminalPanelOpen(false);
+  }, []);
+
+  const readTerminalBuffer = useCallback(
+    async (terminalId: string) =>
+      runEffect(
+        Effect.flatMap(HostApi, (h) => h.readTerminalBuffer(terminalId)),
+      ),
+    [runEffect],
+  );
+
+  const writeTerminal = useCallback(
+    async (terminalId: string, dataBase64: string) => {
       await runEffect(
-        Effect.flatMap(HostApi, (h) => h.focusHerdrPane(paneId)),
+        Effect.flatMap(HostApi, (h) => h.writeTerminal(terminalId, dataBase64)),
+      );
+    },
+    [runEffect],
+  );
+
+  const resizeTerminal = useCallback(
+    async (terminalId: string, cols: number, rows: number) => {
+      await runEffect(
+        Effect.flatMap(HostApi, (h) => h.resizeTerminal(terminalId, cols, rows)),
       );
     },
     [runEffect],
@@ -607,6 +786,10 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       activeThreadId,
       runtimeSnapshots,
       harnesses,
+      terminalSessions,
+      activeTerminalId,
+      terminalPanelOpen,
+      switchingTerminalIds,
       errorBanner,
       clearError: () => setErrorBanner(null),
       selectWorkspace,
@@ -629,7 +812,15 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       stopRuntime,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
-      focusHerdrPane,
+      refreshTerminals,
+      forkSessionToTerminal,
+      switchTerminalToChat,
+      openTerminalTab,
+      setActiveTerminalId,
+      closeTerminalPanel,
+      readTerminalBuffer,
+      writeTerminal,
+      resizeTerminal,
     }),
     [
       capabilities,
@@ -640,6 +831,10 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       activeThreadId,
       runtimeSnapshots,
       harnesses,
+      terminalSessions,
+      activeTerminalId,
+      terminalPanelOpen,
+      switchingTerminalIds,
       errorBanner,
       selectWorkspace,
       createLocalWorkspace,
@@ -661,7 +856,14 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       stopRuntime,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
-      focusHerdrPane,
+      refreshTerminals,
+      forkSessionToTerminal,
+      switchTerminalToChat,
+      openTerminalTab,
+      closeTerminalPanel,
+      readTerminalBuffer,
+      writeTerminal,
+      resizeTerminal,
     ],
   );
 

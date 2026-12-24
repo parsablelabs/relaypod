@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod terminal;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use relaypod_client::{
     add_remote_workspace, create_local_workspace, ensure_default_local_workspace,
     remove_runtime_agent_token, remove_workspace, set_active_workspace, upsert_runtime_agent_token,
-    RelayPodConfig, RuntimeEndpointInfo, WorkspaceEntry, WorkspaceKind,
+    RelayPodClient, RelayPodConfig, RuntimeEndpointInfo, WorkspaceEntry, WorkspaceKind,
 };
-use relaypod_core::Store;
+use relaypod_core::{EffortLevel, Store};
 use relaypod_runtime::{
-    detect_installed_harnesses, focus_herdr_pane, HarnessStatus, MultiWorkspaceRuntimeManager,
-    RuntimeSnapshot,
+    detect_installed_harnesses, discover_newest_codex_session_id, fork_terminal_session_to_chat,
+    HarnessStatus, MultiWorkspaceRuntimeManager, RuntimeSnapshot,
 };
 use relaypod_server::{serve_embedded, EmbeddedServerHandle};
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::State;
+use terminal::{TerminalManager, TerminalSessionInfo};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +72,7 @@ impl Drop for RunningLocalServer {
 struct DesktopHost {
     local_servers: tokio::sync::Mutex<BTreeMap<String, RunningLocalServer>>,
     runtime_manager: Mutex<MultiWorkspaceRuntimeManager>,
+    terminals: TerminalManager,
 }
 
 impl DesktopHost {
@@ -83,6 +88,7 @@ impl DesktopHost {
         Self {
             local_servers: tokio::sync::Mutex::new(BTreeMap::new()),
             runtime_manager: Mutex::new(manager),
+            terminals: TerminalManager::new(),
         }
     }
 
@@ -395,14 +401,233 @@ async fn host_stop_runtime_agent(
     Ok(mgr.stop_target(&workspace_id, &token_name))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkToTerminalInput {
+    workspace_id: String,
+    channel_id: String,
+    thread_id: String,
+    identity_id: String,
+    handle: String,
+    harness: String,
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<EffortLevel>,
+    args: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SwitchToChatResultDto {
+    terminal_id: String,
+    new_session_id: Option<String>,
+    summary: String,
+    posted: bool,
+}
+
 #[tauri::command]
 async fn host_detect_installed_harnesses() -> Result<Vec<HarnessStatus>, String> {
     Ok(detect_installed_harnesses())
 }
 
 #[tauri::command]
-async fn host_focus_herdr_pane(pane_id: String) -> Result<(), String> {
-    focus_herdr_pane(&pane_id).await.map_err(|e| e.to_string())
+async fn host_terminal_list(
+    host: State<'_, Arc<DesktopHost>>,
+    workspace_id: String,
+) -> Result<Vec<TerminalSessionInfo>, String> {
+    Ok(host.terminals.list(&workspace_id))
+}
+
+#[tauri::command]
+async fn host_terminal_fork_from_chat(
+    app: tauri::AppHandle,
+    host: State<'_, Arc<DesktopHost>>,
+    input: ForkToTerminalInput,
+) -> Result<TerminalSessionInfo, String> {
+    let (_, cfg, _) = ensure_default_local_workspace(None, None, None).map_err(|e| e.to_string())?;
+    let ws = cfg
+        .get_workspace(&input.workspace_id)
+        .ok_or_else(|| format!("workspace '{}' not found", input.workspace_id))?;
+    if !ws.runtime.resolved_agent_tokens().contains_key(&input.handle) {
+        return Err(format!(
+            "Agent '@{}' is not managed by this machine's local Agent Runtime",
+            input.handle
+        ));
+    }
+    let data_dir = ws
+        .resolved_data_dir()
+        .map_err(|e| e.to_string())?;
+    let default_cwd = data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&default_cwd);
+    let cwd = input
+        .cwd
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_cwd.to_string_lossy().into_owned());
+
+    let session_store = {
+        let mut mgr = host.runtime_manager.lock().map_err(|e| e.to_string())?;
+        mgr.session_store(&input.workspace_id, &data_dir)
+    };
+
+    let existing_session = session_store
+        .get(&input.identity_id, &input.thread_id)
+        .filter(|s| !s.trim().is_empty());
+
+    let info = host.terminals.fork_from_chat(
+        app,
+        input.workspace_id.clone(),
+        input.channel_id,
+        input.thread_id.clone(),
+        input.identity_id.clone(),
+        input.handle,
+        input.harness,
+        cwd,
+        input.model,
+        input.effort,
+        input.args,
+        existing_session,
+        input.cols.unwrap_or(100),
+        input.rows.unwrap_or(28),
+    )?;
+
+    session_store.set_terminal_mode(&input.identity_id, &input.thread_id, true);
+    Ok(info)
+}
+
+#[tauri::command]
+async fn host_terminal_read_buffer(
+    host: State<'_, Arc<DesktopHost>>,
+    terminal_id: String,
+) -> Result<String, String> {
+    host.terminals.read_buffer_base64(&terminal_id)
+}
+
+#[tauri::command]
+async fn host_terminal_write(
+    host: State<'_, Arc<DesktopHost>>,
+    terminal_id: String,
+    data_base64: String,
+) -> Result<(), String> {
+    let bytes = BASE64
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("invalid base64 terminal input: {e}"))?;
+    host.terminals.write_input(&terminal_id, &bytes)
+}
+
+#[tauri::command]
+async fn host_terminal_resize(
+    host: State<'_, Arc<DesktopHost>>,
+    terminal_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    host.terminals.resize(&terminal_id, cols, rows)
+}
+
+#[tauri::command]
+async fn host_terminal_switch_to_chat(
+    host: State<'_, Arc<DesktopHost>>,
+    terminal_id: String,
+) -> Result<SwitchToChatResultDto, String> {
+    let (info, spawned_at) = host.terminals.take_for_switch_to_chat(&terminal_id)?;
+
+    let (_, cfg, _) = ensure_default_local_workspace(None, None, None).map_err(|e| e.to_string())?;
+    let ws = cfg
+        .get_workspace(&info.workspace_id)
+        .ok_or_else(|| format!("workspace '{}' not found", info.workspace_id))?
+        .clone();
+    let data_dir = ws.resolved_data_dir().map_err(|e| e.to_string())?;
+    let session_store = {
+        let mut mgr = host.runtime_manager.lock().map_err(|e| e.to_string())?;
+        mgr.session_store(&info.workspace_id, &data_dir)
+    };
+
+    // Resolve the terminal session ID (known upfront for Claude; discovered on disk for Codex).
+    let resolved_terminal_sid = info.terminal_session_id.clone().or_else(|| {
+        if info.harness.eq_ignore_ascii_case("codex") {
+            discover_newest_codex_session_id(spawned_at, info.source_session_id.as_deref())
+        } else {
+            None
+        }
+    });
+
+    let (new_session_id, summary) = if let Some(ref s2) = resolved_terminal_sid {
+        match fork_terminal_session_to_chat(
+            &info.harness,
+            s2,
+            &info.cwd,
+            info.model.as_deref(),
+        )
+        .await
+        {
+            Ok(res) => {
+                if !res.new_session_id.is_empty() {
+                    session_store.set(
+                        &info.identity_id,
+                        &info.thread_id,
+                        res.new_session_id.clone(),
+                    );
+                }
+                (Some(res.new_session_id), res.summary)
+            }
+            Err(err) => {
+                warn!(
+                    terminal_id = %terminal_id,
+                    error = %err,
+                    "Failed to fork terminal session back to chat; falling back to plain handoff"
+                );
+                // Preserve S2 as the session ID if fork-back failed so context isn't lost.
+                session_store.set(&info.identity_id, &info.thread_id, s2.clone());
+                (
+                    Some(s2.clone()),
+                    "Switched session back from terminal to chat mode.".to_string(),
+                )
+            }
+        }
+    } else {
+        (
+            info.source_session_id.clone(),
+            "Switched session back from terminal to chat mode.".to_string(),
+        )
+    };
+
+    session_store.set_terminal_mode(&info.identity_id, &info.thread_id, false);
+
+    // Post the mention-free delta summary into the thread using the agent's token if available.
+    let mut posted = false;
+    let url = {
+        let servers = host.local_servers.lock().await;
+        servers
+            .get(&ws.id)
+            .and_then(|s| s.handle.as_ref().map(|h| h.url.clone()))
+            .or_else(|| ws.resolved_url())
+    };
+    let agent_token = ws
+        .runtime
+        .resolved_agent_tokens()
+        .get(&info.handle)
+        .cloned();
+
+    if let (Some(server_url), Some(token)) = (url, agent_token) {
+        let body = format!("*[Terminal → Chat summary]*\n\n{summary}");
+        let client = RelayPodClient::new(&server_url, token);
+        if let Err(err) = client
+            .post_message(&info.channel_id, body, Some(info.thread_id.clone()))
+            .await
+        {
+            warn!(error = %err, "Failed to post terminal delta summary as agent");
+        } else {
+            posted = true;
+        }
+    }
+
+    Ok(SwitchToChatResultDto {
+        terminal_id,
+        new_session_id,
+        summary,
+        posted,
+    })
 }
 
 fn main() {
@@ -439,7 +664,12 @@ fn main() {
             host_stop_runtime,
             host_stop_runtime_agent,
             host_detect_installed_harnesses,
-            host_focus_herdr_pane,
+            host_terminal_list,
+            host_terminal_fork_from_chat,
+            host_terminal_read_buffer,
+            host_terminal_write,
+            host_terminal_resize,
+            host_terminal_switch_to_chat,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RelayPod desktop application");

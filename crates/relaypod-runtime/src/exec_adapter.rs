@@ -117,9 +117,8 @@ impl WatcherAdapter for ExecAdapter {
             let existing_session = ctx
                 .sessions
                 .get(ctx.identity_id, ctx.thread_id)
-                // Ignore session entries written by other adapters (e.g. `herdr:w1:p2`)
-                // or malformed values that could be parsed as CLI flags.
-                .filter(|s| !s.starts_with("herdr:") && is_safe_session_id(s));
+                // Ignore legacy or malformed session entries that could be parsed as CLI flags.
+                .filter(|s| is_safe_session_id(s));
 
             let result = match &ctx.target.agent_type {
                 Some(AgentType::Codex) => {
@@ -1403,12 +1402,12 @@ async fn run_managed_agent_oneshot(
             }
             _ => {
                 let msg = format!(
-                    "exec adapter has no built-in command for `{other}` (use runner `herdr` or custom `exec`)"
+                    "exec adapter has no built-in command for `{other}` (set a custom `exec` command instead)"
                 );
                 error!(
                     handle = %ctx.handle,
                     agent_type = %other,
-                    "ExecAdapter does not have a built-in headless command for `{other}` (use `runner: herdr` or omit `agent_type` and set `exec:`)"
+                    "ExecAdapter does not have a built-in headless command for `{other}` (omit `agent_type` and set `exec:`)"
                 );
                 return Err(msg);
             }
@@ -1881,7 +1880,6 @@ mod tests {
     #[test]
     fn progress_aware_only_enabled_for_rpc_harnesses() {
         let exec = ExecAdapter::new();
-        let herdr = crate::herdr_adapter::HerdrAdapter;
 
         let codex_target = test_target(AgentType::Codex);
         let agy_target = test_target(AgentType::Other("agy".to_string()));
@@ -1895,8 +1893,6 @@ mod tests {
         assert!(!exec.progress_aware(&claude_target));
         assert!(!exec.progress_aware(&gemini_target));
         assert!(!exec.progress_aware(&shell_target));
-        assert!(!herdr.progress_aware(&codex_target));
-        assert!(!herdr.progress_aware(&agy_target));
     }
 
     #[test]

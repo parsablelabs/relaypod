@@ -1,8 +1,8 @@
 pub mod adapter;
 pub mod exec_adapter;
-pub mod herdr_adapter;
 pub mod rpc_client;
 pub mod supervisor;
+pub mod terminal_fork;
 
 use anyhow::{anyhow, Context, Result};
 use relaypod_client::{
@@ -26,12 +26,14 @@ use tracing::{error, info, warn};
 
 use self::adapter::{ActivityUpdate, ApprovalBroker, DispatchContext, WatcherAdapter};
 use self::exec_adapter::ExecAdapter;
-pub use self::herdr_adapter::focus_herdr_pane;
-use self::herdr_adapter::HerdrAdapter;
 use self::supervisor::{resolved_subprocess_path, WatcherReporter};
 pub use self::supervisor::{
     MultiWorkspaceRuntimeManager, RuntimeSnapshot, RuntimeSupervisor, RuntimeTargetState,
     TargetPhase,
+};
+pub use self::terminal_fork::{
+    build_terminal_fork_command, discover_newest_codex_session_id, fork_terminal_session_to_chat,
+    strip_mentions, supports_terminal_fork, ForkBackResult, TerminalForkSpec,
 };
 
 pub fn default_config_candidates() -> Vec<PathBuf> {
@@ -59,7 +61,7 @@ pub struct HarnessStatus {
     pub path: Option<String>,
 }
 
-/// Detects locally installed AI agent harnesses (and `herdr`) on the enriched subprocess `PATH`.
+/// Detects locally installed AI agent harnesses on the enriched subprocess `PATH`.
 pub fn detect_installed_harnesses() -> Vec<HarnessStatus> {
     const KNOWN: &[(&str, &str)] = &[
         ("claude", "claude"),
@@ -69,7 +71,6 @@ pub fn detect_installed_harnesses() -> Vec<HarnessStatus> {
         ("agy", "agy"),
         ("cursor", "cursor-agent"),
         ("pi", "pi"),
-        ("herdr", "herdr"),
     ];
     let path_env = resolved_subprocess_path()
         .map(ToString::to_string)
@@ -144,7 +145,13 @@ enum StoredSession {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        terminal_mode: bool,
     },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl StoredSession {
@@ -161,6 +168,13 @@ impl StoredSession {
             Self::Full {
                 last_message_id, ..
             } => last_message_id.as_deref(),
+        }
+    }
+
+    fn terminal_mode(&self) -> bool {
+        match self {
+            Self::Legacy(_) => false,
+            Self::Full { terminal_mode, .. } => *terminal_mode,
         }
     }
 }
@@ -191,7 +205,7 @@ impl SessionStore {
         }
     }
 
-    pub(crate) fn load_in(data_dir: &std::path::Path) -> Self {
+    pub fn load_in(data_dir: &std::path::Path) -> Self {
         Self::load_from(data_dir.join("sessions.json"))
     }
 
@@ -243,6 +257,34 @@ impl SessionStore {
             .and_then(|entry| entry.last_message_id().map(ToString::to_string))
     }
 
+    pub fn is_terminal_mode(&self, identity_id: &str, thread_id: &str) -> bool {
+        let guard = self.map.lock().expect("session store lock poisoned");
+        guard
+            .get(&Self::key(identity_id, thread_id))
+            .is_some_and(|entry| entry.terminal_mode())
+    }
+
+    pub fn set_terminal_mode(&self, identity_id: &str, thread_id: &str, terminal_mode: bool) {
+        let key = Self::key(identity_id, thread_id);
+        let mut guard = self.map.lock().expect("session store lock poisoned");
+        let (session_id, last_message_id) = match guard.get(&key) {
+            Some(existing) => (
+                existing.session_id().to_string(),
+                existing.last_message_id().map(ToString::to_string),
+            ),
+            None => (String::new(), None),
+        };
+        guard.insert(
+            key,
+            StoredSession::Full {
+                session_id,
+                last_message_id,
+                terminal_mode,
+            },
+        );
+        self.persist_locked(&guard);
+    }
+
     pub fn touch(&self, identity_id: &str, thread_id: &str) {
         let mut ts = self.last_used.lock().expect("last_used lock poisoned");
         ts.insert(Self::key(identity_id, thread_id), self.next_tick());
@@ -266,11 +308,13 @@ impl SessionStore {
             return;
         };
         let session_id = existing.session_id().to_string();
+        let terminal_mode = existing.terminal_mode();
         guard.insert(
             key,
             StoredSession::Full {
                 session_id,
                 last_message_id: Some(message_id),
+                terminal_mode,
             },
         );
         self.persist_locked(&guard);
@@ -348,7 +392,6 @@ impl SessionStore {
 fn build_adapter(runner: RunnerKind) -> Arc<dyn WatcherAdapter> {
     match runner {
         RunnerKind::Exec => Arc::new(ExecAdapter::new()),
-        RunnerKind::Herdr => Arc::new(HerdrAdapter),
     }
 }
 
@@ -447,11 +490,7 @@ pub(crate) fn resolve_plan_for_workspace(
     let mut targets = Vec::new();
     for (name, token) in selected {
         let exec = opts.exec_override.clone().unwrap_or_default();
-        let runner = if opts.exec_override.is_some() {
-            RunnerKind::Exec
-        } else {
-            RunnerKind::Herdr
-        };
+        let runner = RunnerKind::Exec;
 
         targets.push(ResolvedTarget {
             label: name,
@@ -656,12 +695,8 @@ async fn wait_for_shutdown(shutdown_rx: &mut tokio_watch::Receiver<bool>) {
 fn format_runner_and_harness(target: &ResolvedTarget) -> (Option<String>, Option<String>) {
     let runner = match target.runner {
         RunnerKind::Exec => "exec",
-        RunnerKind::Herdr => "herdr",
     };
-    let harness = target
-        .agent_type
-        .as_ref()
-        .map(|at| at.as_herdr_kind().to_string());
+    let harness = target.agent_type.as_ref().map(|at| at.as_str().to_string());
     (Some(runner.to_string()), harness)
 }
 
@@ -974,7 +1009,7 @@ pub(crate) async fn watch_single_target(
         rep.push_log(format!(
             "[@{}] authenticated ({}{})",
             me.handle,
-            runner_name.as_deref().unwrap_or("herdr"),
+            runner_name.as_deref().unwrap_or("exec"),
             harness_name
                 .as_deref()
                 .map(|h| format!("/{h}"))
@@ -1005,7 +1040,6 @@ pub(crate) async fn watch_single_target(
     let mut worker_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
         let exec_adapter = ExecAdapter::new();
-        let herdr_adapter = HerdrAdapter;
         while let Some(item) = rx.recv().await {
             if *worker_shutdown_rx.borrow() {
                 break;
@@ -1029,8 +1063,23 @@ pub(crate) async fn watch_single_target(
                 .clone();
             let adapter: &dyn WatcherAdapter = match current_target.runner {
                 RunnerKind::Exec => &exec_adapter,
-                RunnerKind::Herdr => &herdr_adapter,
             };
+
+            let item_thread_id = item.parent_id.as_deref().unwrap_or(&item.message_id);
+            if worker_sessions.is_terminal_mode(&worker_identity_id, item_thread_id) {
+                info!(
+                    handle = %current_handle,
+                    thread_id = %item_thread_id,
+                    "Skipping headless dispatch because session is currently in terminal mode"
+                );
+                if let Some(ref rep) = worker_reporter {
+                    rep.push_log(format!(
+                        "[@{}] skipped #{} (session in terminal mode)",
+                        current_handle, item.channel_name
+                    ));
+                }
+                continue;
+            }
 
             if let Some(ref rep) = worker_reporter {
                 rep.set_target_phase(
@@ -1083,6 +1132,22 @@ pub(crate) async fn watch_single_target(
                 _ = wait_for_shutdown(&mut worker_shutdown_rx) => break,
                 res = dispatch_unread_item(&dispatch_env, &current_handle, &item) => res,
             };
+
+            let item_thread_id = item.parent_id.as_deref().unwrap_or(&item.message_id);
+            if worker_sessions.is_terminal_mode(&worker_identity_id, item_thread_id) {
+                info!(
+                    handle = %current_handle,
+                    thread_id = %item_thread_id,
+                    "Skipping headless dispatch because session is currently in terminal mode"
+                );
+                if let Some(ref rep) = worker_reporter {
+                    rep.push_log(format!(
+                        "[@{}] skipped #{} (session in terminal mode)",
+                        current_handle, item.channel_name
+                    ));
+                }
+                continue;
+            }
 
             if let Some(ref rep) = worker_reporter {
                 let next_phase = if worker_ws_live.load(Ordering::Relaxed) {
@@ -1563,7 +1628,7 @@ pub(crate) async fn server_has_instructions(client: &RelayPodClient) -> bool {
     }
 }
 
-/// Builds the single-line, `@`-free turn-1 instructions directive shared by both `herdr` and `exec`.
+/// Builds the single-line, `@`-free turn-1 instructions directive.
 ///
 /// Server instructions (from `server.yaml` `instructions_file`) are fetched via RelayPod MCP
 /// `get_instructions`. Per-agent `instructions_file` is additive and read after server instructions.
@@ -1991,30 +2056,30 @@ mod tests {
         let path = dir.join("sessions.json");
 
         // Pre-populate with legacy string-only format.
-        std::fs::write(&path, r#"{"id1:t1": "herdr:w1:p1"}"#).unwrap();
+        std::fs::write(&path, r#"{"id1:t1": "sess-1"}"#).unwrap();
 
         let store = SessionStore::load_from(path.clone());
-        assert_eq!(store.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
+        assert_eq!(store.get("id1", "t1").as_deref(), Some("sess-1"));
         assert_eq!(store.get_last_message_id("id1", "t1"), None);
 
         store.set_last_message_id("id1", "t1", "m2".into());
-        assert_eq!(store.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
+        assert_eq!(store.get("id1", "t1").as_deref(), Some("sess-1"));
         assert_eq!(
             store.get_last_message_id("id1", "t1").as_deref(),
             Some("m2")
         );
 
-        // Reload from disk and verify both pane ID and watermark persisted.
+        // Reload from disk and verify both session ID and watermark persisted.
         let reloaded = SessionStore::load_from(path.clone());
-        assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("herdr:w1:p1"));
+        assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("sess-1"));
         assert_eq!(
             reloaded.get_last_message_id("id1", "t1").as_deref(),
             Some("m2")
         );
 
         // Starting a fresh session clears the old watermark.
-        reloaded.set("id1", "t1", "herdr:w1:p2".into());
-        assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("herdr:w1:p2"));
+        reloaded.set("id1", "t1", "sess-2".into());
+        assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("sess-2"));
         assert_eq!(reloaded.get_last_message_id("id1", "t1"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2056,9 +2121,9 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let store = SessionStore::load_from(tmp.clone());
 
-        store.set("codex", "t1", "herdr:w1:p1".into());
-        store.set("codex", "t2", "herdr:w1:p2".into());
-        store.set("codex", "t3", "herdr:w1:p3".into());
+        store.set("codex", "t1", "sess-1".into());
+        store.set("codex", "t2", "sess-2".into());
+        store.set("codex", "t3", "sess-3".into());
         // Touch t1 so t2 becomes the oldest (LRU)
         store.touch("codex", "t1");
 
@@ -2167,7 +2232,7 @@ mod tests {
     fn sample_target(prompt: Option<&str>) -> ResolvedTarget {
         ResolvedTarget {
             label: "codex".into(),
-            runner: RunnerKind::Herdr,
+            runner: RunnerKind::Exec,
             agent_type: Some(AgentType::Codex),
             model: None,
             effort: None,

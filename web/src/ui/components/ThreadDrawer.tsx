@@ -1,6 +1,7 @@
 import { MessageSquare, X } from "lucide-react";
 import { threadDraftKey } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
+import { AgentHandleMenu } from "./AgentHandleMenu.js";
 import { Composer } from "./Composer.js";
 import { MessageBody } from "./MessageBody.js";
 
@@ -54,9 +55,18 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         {parent && (
           <div className="border-b border-zinc-800/80 pb-4">
             <div className="mb-1 flex items-center gap-2 text-xs">
-              <span className="font-semibold text-zinc-100">
-                @{parent.author_handle}
-              </span>
+              {parent.author_kind === "agent" ? (
+                <AgentHandleMenu
+                  identityId={parent.author_id}
+                  handle={parent.author_handle}
+                  channelId={activeChannelId}
+                  threadId={activeThreadId}
+                />
+              ) : (
+                <span className="font-semibold text-zinc-100">
+                  @{parent.author_handle}
+                </span>
+              )}
               <span className="text-[11px] text-zinc-500">
                 {new Date(parent.created_at * 1000).toLocaleTimeString([], {
                   hour: "2-digit",
@@ -72,15 +82,18 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
           {replies.map((reply) => (
             <div key={reply.id} className="rounded-lg bg-zinc-950/50 p-3">
               <div className="mb-1 flex items-center gap-2 text-xs">
-                <span
-                  className={`font-semibold ${
-                    reply.author_kind === "agent"
-                      ? "text-violet-300"
-                      : "text-zinc-100"
-                  }`}
-                >
-                  @{reply.author_handle}
-                </span>
+                {reply.author_kind === "agent" ? (
+                  <AgentHandleMenu
+                    identityId={reply.author_id}
+                    handle={reply.author_handle}
+                    channelId={activeChannelId}
+                    threadId={activeThreadId}
+                  />
+                ) : (
+                  <span className="font-semibold text-zinc-100">
+                    @{reply.author_handle}
+                  </span>
+                )}
                 <span className="text-[11px] text-zinc-500">
                   {new Date(reply.created_at * 1000).toLocaleTimeString([], {
                     hour: "2-digit",

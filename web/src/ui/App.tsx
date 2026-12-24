@@ -12,11 +12,13 @@ import {
 } from "lucide-react";
 import { channelDraftKey, type Identity } from "../api/index.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
+import { AgentHandleMenu } from "./components/AgentHandleMenu.js";
 import { AgentModal } from "./components/AgentModal.js";
 import { Composer } from "./components/Composer.js";
 import { MessageBody } from "./components/MessageBody.js";
 import { RuntimeDrawer } from "./components/RuntimeDrawer.js";
 import { Sidebar } from "./components/Sidebar.js";
+import { TerminalPanel } from "./components/TerminalPanel.js";
 import { ThreadDrawer } from "./components/ThreadDrawer.js";
 import { WorkspaceModal } from "./components/WorkspaceModal.js";
 import { WorkspaceRail } from "./components/WorkspaceRail.js";
@@ -29,6 +31,9 @@ function RelayPodShell() {
     activeChannelId,
     activeThreadId,
     runtimeSnapshots,
+    terminalSessions,
+    terminalPanelOpen,
+    openTerminalTab,
     errorBanner,
     clearError,
     selectChannel,
@@ -139,8 +144,10 @@ function RelayPodShell() {
         showUnread={showUnread}
       />
 
+      {/* Workspace Content + Bottom Terminal Drawer */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
       {/* Main + Thread Split Area */}
-      <div ref={contentSplitRef} className="flex min-w-0 flex-1 overflow-hidden">
+      <div ref={contentSplitRef} className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
       {/* Main Column */}
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Top Bar */}
@@ -353,15 +360,18 @@ function RelayPodShell() {
               >
                 <div className="mb-1 flex items-center justify-between">
                   <div className="flex items-center gap-2 text-xs">
-                    <span
-                      className={`font-semibold ${
-                        msg.author_kind === "agent"
-                          ? "text-violet-300"
-                          : "text-zinc-100"
-                      }`}
-                    >
-                      @{msg.author_handle}
-                    </span>
+                    {msg.author_kind === "agent" ? (
+                      <AgentHandleMenu
+                        identityId={msg.author_id}
+                        handle={msg.author_handle}
+                        channelId={msg.channel_id}
+                        threadId={msg.parent_id ?? msg.id}
+                      />
+                    ) : (
+                      <span className="font-semibold text-zinc-100">
+                        @{msg.author_handle}
+                      </span>
+                    )}
                     <span className="text-[11px] text-zinc-500">
                       {new Date(msg.created_at * 1000).toLocaleTimeString([], {
                         hour: "2-digit",
@@ -389,17 +399,33 @@ function RelayPodShell() {
                   </div>
                 </div>
                 <MessageBody body={msg.body} />
-                {(msg.reply_count ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => void openThread(msg.id)}
-                    className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
-                  >
-                    <MessageSquare className="h-3 w-3" />
-                    {msg.reply_count}{" "}
-                    {msg.reply_count === 1 ? "reply" : "replies"}
-                  </button>
-                )}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {(msg.reply_count ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void openThread(msg.id)}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
+                    >
+                      <MessageSquare className="h-3 w-3" />
+                      {msg.reply_count}{" "}
+                      {msg.reply_count === 1 ? "reply" : "replies"}
+                    </button>
+                  )}
+                  {terminalSessions
+                    .filter((t) => t.thread_id === msg.id)
+                    .map((t) => (
+                      <button
+                        key={t.terminal_id}
+                        type="button"
+                        onClick={() => openTerminalTab(t.terminal_id)}
+                        title={`@${t.handle} is in Terminal mode — click to open terminal`}
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25"
+                      >
+                        <Terminal className="h-3 w-3" />
+                        <span>@{t.handle} TUI</span>
+                      </button>
+                    ))}
+                </div>
               </article>
             ))
           )}
@@ -483,6 +509,36 @@ function RelayPodShell() {
           />
           <ThreadDrawer widthPct={threadWidthPct} />
         </>
+      )}
+      </div>
+
+      {/* VS Code-style Bottom Terminal Drawer */}
+      <TerminalPanel />
+
+      {terminalSessions.length > 0 && !terminalPanelOpen && (
+        <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/90 px-3 py-1 text-xs">
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {terminalSessions.map((t) => (
+              <button
+                key={t.terminal_id}
+                type="button"
+                onClick={() => openTerminalTab(t.terminal_id)}
+                className="inline-flex items-center gap-1.5 rounded bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-zinc-800"
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    t.alive ? "bg-emerald-400" : "bg-zinc-500"
+                  }`}
+                />
+                <Terminal className="h-3 w-3" />
+                <span>@{t.handle}</span>
+              </button>
+            ))}
+          </div>
+          <span className="text-[10px] text-zinc-500">
+            Terminal sessions active
+          </span>
+        </div>
       )}
       </div>
 

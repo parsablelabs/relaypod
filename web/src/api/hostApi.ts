@@ -6,16 +6,36 @@ import {
   type HostApiError,
 } from "./errors.js";
 import {
+  type EffortLevel,
   type HarnessStatus,
   HarnessStatusSchema,
   type HostCapabilities,
   type RuntimeSnapshot,
   RuntimeSnapshotSchema,
+  type SwitchToChatResult,
+  SwitchToChatResultSchema,
+  type TerminalSessionInfo,
+  TerminalSessionInfoSchema,
   type WorkspaceList,
   WorkspaceListSchema,
   type WorkspaceSummary,
   WorkspaceSummarySchema,
 } from "./schemas.js";
+
+export interface ForkToTerminalInput {
+  readonly workspaceId: string;
+  readonly channelId: string;
+  readonly threadId: string;
+  readonly identityId: string;
+  readonly handle: string;
+  readonly harness: string;
+  readonly cwd?: string | null;
+  readonly model?: string | null;
+  readonly effort?: EffortLevel | null;
+  readonly args?: string | null;
+  readonly cols?: number;
+  readonly rows?: number;
+}
 
 export interface CreateLocalWorkspaceInput {
   readonly name: string;
@@ -74,9 +94,27 @@ export interface HostApiService {
     ReadonlyArray<HarnessStatus>,
     HostApiError
   >;
-  readonly focusHerdrPane: (
-    paneId: string,
+  readonly listTerminals: (
+    workspaceId: string,
+  ) => Effect.Effect<ReadonlyArray<TerminalSessionInfo>, HostApiError>;
+  readonly forkSessionToTerminal: (
+    input: ForkToTerminalInput,
+  ) => Effect.Effect<TerminalSessionInfo, HostApiError>;
+  readonly readTerminalBuffer: (
+    terminalId: string,
+  ) => Effect.Effect<string, HostApiError>;
+  readonly writeTerminal: (
+    terminalId: string,
+    dataBase64: string,
   ) => Effect.Effect<void, HostApiError>;
+  readonly resizeTerminal: (
+    terminalId: string,
+    cols: number,
+    rows: number,
+  ) => Effect.Effect<void, HostApiError>;
+  readonly switchTerminalToChat: (
+    terminalId: string,
+  ) => Effect.Effect<SwitchToChatResult, HostApiError>;
 }
 
 export class HostApi extends Context.Tag("@relaypod/HostApi")<
@@ -183,8 +221,32 @@ export function makeTauriHostLayer(
           decodeHost(Schema.Array(HarnessStatusSchema), raw),
         ),
       ),
-    focusHerdrPane: (paneId) =>
-      call("host_focus_herdr_pane", { paneId }).pipe(Effect.asVoid),
+    listTerminals: (workspaceId) =>
+      call("host_terminal_list", { workspaceId }).pipe(
+        Effect.flatMap((raw) =>
+          decodeHost(Schema.Array(TerminalSessionInfoSchema), raw),
+        ),
+      ),
+    forkSessionToTerminal: (input) =>
+      call("host_terminal_fork_from_chat", { input }).pipe(
+        Effect.flatMap((raw) => decodeHost(TerminalSessionInfoSchema, raw)),
+      ),
+    readTerminalBuffer: (terminalId) =>
+      call("host_terminal_read_buffer", { terminalId }).pipe(
+        Effect.flatMap((raw) => decodeHost(Schema.String, raw)),
+      ),
+    writeTerminal: (terminalId, dataBase64) =>
+      call("host_terminal_write", { terminalId, dataBase64 }).pipe(
+        Effect.asVoid,
+      ),
+    resizeTerminal: (terminalId, cols, rows) =>
+      call("host_terminal_resize", { terminalId, cols, rows }).pipe(
+        Effect.asVoid,
+      ),
+    switchTerminalToChat: (terminalId) =>
+      call("host_terminal_switch_to_chat", { terminalId }).pipe(
+        Effect.flatMap((raw) => decodeHost(SwitchToChatResultSchema, raw)),
+      ),
   };
 
   return Layer.succeed(HostApi, service);
@@ -304,7 +366,12 @@ export function makeBrowserHostLayer(
     stopRuntime: () => unsupported("agentRuntime"),
     stopRuntimeAgent: () => unsupported("agentRuntime"),
     detectInstalledHarnesses: () => Effect.succeed([]),
-    focusHerdrPane: () => unsupported("agentRuntime"),
+    listTerminals: () => Effect.succeed([]),
+    forkSessionToTerminal: () => unsupported("agentRuntime"),
+    readTerminalBuffer: () => unsupported("agentRuntime"),
+    writeTerminal: () => unsupported("agentRuntime"),
+    resizeTerminal: () => unsupported("agentRuntime"),
+    switchTerminalToChat: () => unsupported("agentRuntime"),
   };
 
   return Layer.succeed(HostApi, service);

@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
+portable-pty = "0.8"
 relaypod-client = { path = "../relaypod-client" }
 relaypod-core = { path = "../relaypod-core" }
 relaypod-runtime = { path = "../relaypod-runtime" }
@@ -25,3 +27,4 @@ tauri = { version = "2", features = [] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -338,3 +338,27 @@ export const HostCapabilitiesSchema = Schema.Struct({
   harnessDetection: Schema.Boolean,
 });
 export type HostCapabilities = typeof HostCapabilitiesSchema.Type;
+
+export const TerminalSessionInfoSchema = Schema.Struct({
+  terminal_id: Schema.String,
+  workspace_id: Schema.String,
+  channel_id: Schema.String,
+  thread_id: Schema.String,
+  identity_id: Schema.String,
+  handle: Schema.String,
+  harness: Schema.String,
+  cwd: Schema.String,
+  model: Schema.NullOr(Schema.String),
+  source_session_id: Schema.NullOr(Schema.String),
+  terminal_session_id: Schema.NullOr(Schema.String),
+  alive: Schema.Boolean,
+});
+export type TerminalSessionInfo = typeof TerminalSessionInfoSchema.Type;
+
+export const SwitchToChatResultSchema = Schema.Struct({
+  terminal_id: Schema.String,
+  new_session_id: Schema.NullOr(Schema.String),
+  summary: Schema.String,
+  posted: Schema.Boolean,
+});
+export type SwitchToChatResult = typeof SwitchToChatResultSchema.Type;

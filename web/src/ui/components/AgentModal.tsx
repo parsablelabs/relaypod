@@ -51,7 +51,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
     useState<PermissionLevel>("auto_edit");
   const [runLocally, setRunLocally] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [runner, setRunner] = useState<"herdr" | "exec">("herdr");
   const [cwd, setCwd] = useState("");
   const [args, setArgs] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -74,7 +73,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
       setCustomModel(isCatalogModel ? "" : existingModel);
       setEffort(cfg?.effort ?? "medium");
       setPermissionLevel(cfg?.permission_level ?? "auto_edit");
-      setRunner(cfg?.runner === "exec" ? "exec" : "herdr");
       setCwd(cfg?.cwd ?? "");
       setArgs(cfg?.args ?? "");
       setPrompt(cfg?.prompt ?? "");
@@ -90,7 +88,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
       setCustomModel("");
       setEffort(entry?.models[0]?.defaultEffort ?? "medium");
       setPermissionLevel("auto_edit");
-      setRunner("herdr");
       setCwd("");
       setArgs("");
       setPrompt("");
@@ -132,7 +129,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
     setError(null);
     try {
       const agentConfig = {
-        runner,
+        runner: "exec",
         harness: harnessId,
         model: effectiveModel || null,
         effort: supportedEfforts.length > 0 ? effort : null,
@@ -370,34 +367,17 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
 
               {showAdvanced && (
                 <div className="mt-3 space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="mb-1 block text-xs text-zinc-400">
-                        Runner
-                      </label>
-                      <select
-                        value={runner}
-                        onChange={(e) =>
-                          setRunner(e.target.value as "herdr" | "exec")
-                        }
-                        className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-                      >
-                        <option value="herdr">Herdr (interactive panes)</option>
-                        <option value="exec">Direct Exec</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-xs text-zinc-400">
-                        Working directory (cwd)
-                      </label>
-                      <input
-                        type="text"
-                        value={cwd}
-                        onChange={(e) => setCwd(e.target.value)}
-                        placeholder="Defaults to workspace/"
-                        className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
-                      />
-                    </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-zinc-400">
+                      Working directory (cwd)
+                    </label>
+                    <input
+                      type="text"
+                      value={cwd}
+                      onChange={(e) => setCwd(e.target.value)}
+                      placeholder="Defaults to workspace/"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                    />
                   </div>
                   <div>
                     <label className="mb-1 block text-xs text-zinc-400">

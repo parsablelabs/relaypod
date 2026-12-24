@@ -26,14 +26,12 @@ pub const DEFAULT_AGENT_INSTRUCTIONS_MD: &str =
 pub enum RunnerKind {
     #[default]
     Exec,
-    Herdr,
 }
 
 impl RunnerKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "exec" | "direct" => Some(Self::Exec),
-            "herdr" => Some(Self::Herdr),
             _ => None,
         }
     }
@@ -43,8 +41,7 @@ impl RunnerKind {
 pub enum AgentType {
     Codex,
     Claude,
-    /// Additional agent kinds supported by interactive runners such as Herdr
-    /// (e.g. `gemini`, `opencode`, `pi`, `cursor`, `agy`).
+    /// Additional agent harness kinds (e.g. `gemini`, `opencode`, `pi`, `cursor`, `agy`).
     Other(String),
 }
 
@@ -68,7 +65,7 @@ impl AgentType {
         }
     }
 
-    pub fn as_herdr_kind(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",

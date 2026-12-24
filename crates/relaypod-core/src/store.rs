@@ -1293,11 +1293,10 @@ fn normalize_agent_config(raw: Option<AgentConfig>) -> CoreResult<Option<AgentCo
         Some(r) => {
             let lower = r.to_lowercase();
             match lower.as_str() {
-                "herdr" | "exec" => Some(lower),
-                "direct" => Some("exec".to_string()),
+                "exec" | "direct" => Some("exec".to_string()),
                 _ => {
                     return Err(CoreError::InvalidInput(format!(
-                        "invalid agent runner '{r}' (expected 'herdr' or 'exec')"
+                        "invalid agent runner '{r}' (expected 'exec')"
                     )));
                 }
             }
@@ -1934,7 +1933,7 @@ mod tests {
                 kind: IdentityKind::Agent,
                 owner_id: Some(admin.identity.id.clone()),
                 agent_config: Some(AgentConfig {
-                    runner: Some("herdr".into()),
+                    runner: Some("exec".into()),
                     harness: Some("Codex".into()),
                     args: Some("-m o3 -c model_reasoning_effort=high".into()),
                     cooldown_secs: Some(5),

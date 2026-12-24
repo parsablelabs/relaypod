@@ -176,8 +176,8 @@ struct IdentityCreateArgs {
     /// Path to YAML config file to update (defaults to ~/.config/relaypod/config.yaml)
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Watcher runner for the agent: 'herdr' or 'exec'
-    #[arg(long, default_value = "herdr")]
+    /// Watcher runner for the agent: 'exec'
+    #[arg(long, default_value = "exec")]
     runner: String,
     /// Agent harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'opencode', 'cursor', 'pi', or 'custom')
     #[arg(long, alias = "harness")]
@@ -221,7 +221,7 @@ struct IdentityUpdateArgs {
     /// New handle for the agent
     #[arg(long)]
     handle: Option<String>,
-    /// Runner: 'herdr' or 'exec'; pass "" to clear
+    /// Runner: 'exec'; pass "" to clear
     #[arg(long)]
     runner: Option<String>,
     /// Harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'pi'); pass "" to clear
@@ -797,7 +797,7 @@ async fn main() -> Result<()> {
                     // we never leave an orphaned agent if flags are missing/invalid.
                     let runtime_plan = if parsed_kind == IdentityKind::Agent && !*omit_config {
                         let parsed_runner = RunnerKind::parse(runner).ok_or_else(|| {
-                            anyhow!("invalid --runner '{runner}' (expected 'herdr' or 'exec')")
+                            anyhow!("invalid --runner '{runner}' (expected 'exec')")
                         })?;
 
                         let mut raw_harness = agent_type.clone();
@@ -823,11 +823,6 @@ async fn main() -> Result<()> {
                             .as_deref()
                         {
                             Some("custom") => {
-                                if parsed_runner == RunnerKind::Herdr {
-                                    return Err(anyhow!(
-                                        "'custom' harness requires --runner exec (and --exec <cmd>)"
-                                    ));
-                                }
                                 if resolved_exec.is_none() && io::stdin().is_terminal() {
                                     let cmd = prompt_line("Exec command: ")?;
                                     if !cmd.is_empty() {
@@ -844,58 +839,45 @@ async fn main() -> Result<()> {
                             Some(h) => {
                                 let at = AgentType::parse(h)
                                     .ok_or_else(|| anyhow!("invalid --agent-type '{h}'"))?;
-                                match parsed_runner {
-                                    RunnerKind::Herdr => (Some(at), resolved_exec),
-                                    RunnerKind::Exec => match at {
-                                        // ExecAdapter natively manages codex, claude, gemini, agy, and pi.
-                                        AgentType::Codex | AgentType::Claude => {
-                                            (Some(at), resolved_exec)
-                                        }
-                                        AgentType::Other(ref other)
-                                            if matches!(
-                                                other.as_str(),
-                                                "gemini" | "agy" | "pi"
-                                            ) =>
-                                        {
-                                            (Some(at), resolved_exec)
-                                        }
-                                        // Other harnesses run via custom shell `exec:` with a sensible default.
-                                        AgentType::Other(ref other) => {
-                                            let default_cmd = default_exec_for_harness(other);
-                                            if resolved_exec.is_none() {
-                                                if io::stdin().is_terminal() {
-                                                    let input = prompt_line(&format!(
-                                                        "Exec command [{default_cmd}]: "
-                                                    ))?;
-                                                    resolved_exec = Some(if input.is_empty() {
-                                                        default_cmd
-                                                    } else {
-                                                        input
-                                                    });
+                                match at {
+                                    // ExecAdapter natively manages codex, claude, gemini, agy, and pi.
+                                    AgentType::Codex | AgentType::Claude => {
+                                        (Some(at), resolved_exec)
+                                    }
+                                    AgentType::Other(ref other)
+                                        if matches!(other.as_str(), "gemini" | "agy" | "pi") =>
+                                    {
+                                        (Some(at), resolved_exec)
+                                    }
+                                    // Other harnesses run via custom shell `exec:` with a sensible default.
+                                    AgentType::Other(ref other) => {
+                                        let default_cmd = default_exec_for_harness(other);
+                                        if resolved_exec.is_none() {
+                                            if io::stdin().is_terminal() {
+                                                let input = prompt_line(&format!(
+                                                    "Exec command [{default_cmd}]: "
+                                                ))?;
+                                                resolved_exec = Some(if input.is_empty() {
+                                                    default_cmd
                                                 } else {
-                                                    resolved_exec = Some(default_cmd);
-                                                }
+                                                    input
+                                                });
+                                            } else {
+                                                resolved_exec = Some(default_cmd);
                                             }
-                                            (None, resolved_exec)
                                         }
-                                    },
+                                        (None, resolved_exec)
+                                    }
                                 }
                             }
-                            None => match parsed_runner {
-                                RunnerKind::Herdr => {
+                            None => {
+                                if resolved_exec.is_none() {
                                     return Err(anyhow!(
-                                        "--agent-type (or --harness) is required for --runner herdr (e.g. claude, codex, gemini, agy), or pass --omit-config"
+                                        "--agent-type (claude|codex|...) or --exec is required, or pass --omit-config"
                                     ));
                                 }
-                                RunnerKind::Exec => {
-                                    if resolved_exec.is_none() {
-                                        return Err(anyhow!(
-                                            "--agent-type (claude|codex|...) or --exec is required for --runner exec, or pass --omit-config"
-                                        ));
-                                    }
-                                    (None, resolved_exec)
-                                }
-                            },
+                                (None, resolved_exec)
+                            }
                         };
 
                         let resolved_cwd = cwd.clone();
@@ -919,12 +901,11 @@ async fn main() -> Result<()> {
                     )) = runtime_plan
                     {
                         let r = match parsed_runner {
-                            RunnerKind::Herdr => "herdr",
                             RunnerKind::Exec => "exec",
                         };
                         (
                             Some(r.to_string()),
-                            parsed_at.as_ref().map(|t| t.as_herdr_kind().to_string()),
+                            parsed_at.as_ref().map(|t| t.as_str().to_string()),
                             final_exec.clone(),
                             resolved_cwd.clone(),
                         )

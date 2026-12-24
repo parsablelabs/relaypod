@@ -187,8 +187,7 @@ impl DispatchOutcome {
 /// Pluggable execution backend for `relaypod watch`.
 ///
 /// Current implementations:
-/// - `ExecAdapter`: runs headless `codex exec` / `claude -p` or custom shell `exec:` commands.
-/// - `HerdrAdapter`: launches and drives interactive agent panes via the `herdr` CLI.
+/// - `ExecAdapter`: runs headless `codex` / `claude -p` / `agy` or custom shell `exec:` commands.
 ///
 /// Future backends (e.g. `tmux`, remote runners) implement this same trait.
 pub trait WatcherAdapter: Send + Sync {
@@ -197,8 +196,8 @@ pub trait WatcherAdapter: Send + Sync {
     /// Returns `true` if this adapter streams structured live progress updates
     /// (e.g. tool calls and partial text) while working on `target`.
     ///
-    /// Adapters that return `false` (such as `HerdrAdapter` or one-shot `-p`
-    /// commands) only report coarse working/blocked states.
+    /// Adapters that return `false` (such as one-shot `-p` commands)
+    /// only report coarse working/blocked states.
     fn progress_aware(&self, _target: &ResolvedTarget) -> bool {
         false
     }

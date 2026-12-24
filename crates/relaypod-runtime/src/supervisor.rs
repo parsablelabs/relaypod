@@ -244,6 +244,7 @@ pub struct RuntimeSupervisor {
     on_update: SnapshotCallback,
     targets: BTreeMap<String, RunningTarget>,
     reporter: Option<WatcherReporter>,
+    sessions: Option<SessionStore>,
     last_snapshot: RuntimeSnapshot,
 }
 
@@ -256,8 +257,13 @@ impl RuntimeSupervisor {
             on_update: Arc::new(on_update),
             targets: BTreeMap::new(),
             reporter: None,
+            sessions: None,
             last_snapshot: RuntimeSnapshot::default(),
         }
+    }
+
+    pub fn set_session_store(&mut self, sessions: SessionStore) {
+        self.sessions = Some(sessions);
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -463,7 +469,11 @@ impl RuntimeSupervisor {
             plan.targets.len()
         ));
 
-        let sessions = SessionStore::load_in(&plan.data_dir);
+        let sessions = self
+            .sessions
+            .clone()
+            .unwrap_or_else(|| SessionStore::load_in(&plan.data_dir));
+        self.sessions = Some(sessions.clone());
 
         info!(
             workspace = %plan.workspace_id,
@@ -514,6 +524,7 @@ impl Drop for RuntimeSupervisor {
 pub struct MultiWorkspaceRuntimeManager {
     on_update: Arc<dyn Fn(String, RuntimeSnapshot) + Send + Sync>,
     supervisors: BTreeMap<String, RuntimeSupervisor>,
+    session_stores: BTreeMap<String, SessionStore>,
 }
 
 impl MultiWorkspaceRuntimeManager {
@@ -524,7 +535,22 @@ impl MultiWorkspaceRuntimeManager {
         Self {
             on_update: Arc::new(on_update),
             supervisors: BTreeMap::new(),
+            session_stores: BTreeMap::new(),
         }
+    }
+
+    /// Returns the shared `SessionStore` for a workspace, creating it if needed so
+    /// the desktop host and live runtime watchers share the same in-memory state.
+    pub fn session_store(&mut self, workspace_id: &str, data_dir: &std::path::Path) -> SessionStore {
+        let store = self
+            .session_stores
+            .entry(workspace_id.to_string())
+            .or_insert_with(|| SessionStore::load_in(data_dir))
+            .clone();
+        if let Some(sup) = self.supervisors.get_mut(workspace_id) {
+            sup.set_session_store(store.clone());
+        }
+        store
     }
 
     pub fn start_or_reload(
@@ -535,11 +561,18 @@ impl MultiWorkspaceRuntimeManager {
     ) {
         let on_update = Arc::clone(&self.on_update);
         let ws_key = workspace_id.to_string();
+        let existing_store = self.session_stores.get(&ws_key).cloned();
         let sup = self.supervisors.entry(ws_key.clone()).or_insert_with(|| {
             let ws_for_cb = ws_key.clone();
             RuntimeSupervisor::new(move |snap| on_update(ws_for_cb.clone(), snap))
         });
+        if let Some(store) = existing_store {
+            sup.set_session_store(store);
+        }
         sup.start_or_reload(Some(workspace_id.to_string()), url_override, config_path);
+        if let Some(store) = sup.sessions.clone() {
+            self.session_stores.insert(ws_key, store);
+        }
     }
 
     pub fn stop(&mut self, workspace_id: &str) {
@@ -576,14 +609,14 @@ fn push_capped(logs: &mut Vec<String>, line: String) {
     logs.push(line);
 }
 
-/// Returns an enriched `PATH` suitable for spawning CLI tools (`herdr`, `claude`, `codex`, etc.)
+/// Returns an enriched `PATH` suitable for spawning CLI tools (`claude`, `codex`, etc.)
 /// even when RelayPod is launched as a GUI app bundle (macOS Finder/Spotlight) with a minimal `PATH`.
-pub(crate) fn resolved_subprocess_path() -> Option<&'static str> {
+pub fn resolved_subprocess_path() -> Option<&'static str> {
     static PATH_CACHE: OnceLock<Option<String>> = OnceLock::new();
     PATH_CACHE.get_or_init(compute_subprocess_path).as_deref()
 }
 
-/// Resolves a bare executable name (e.g. `"herdr"`, `"claude"`) against [`resolved_subprocess_path`]
+/// Resolves a bare executable name (e.g. `"claude"`, `"codex"`) against [`resolved_subprocess_path`]
 /// so `Command::new(...)` finds user-installed tools even when the parent process's `PATH` is minimal.
 pub(crate) fn resolve_program(program: &str) -> PathBuf {
     let candidate = PathBuf::from(program);
