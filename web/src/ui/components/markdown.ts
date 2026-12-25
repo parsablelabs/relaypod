@@ -15,7 +15,7 @@ export interface ListItemNode {
 }
 
 export type BlockNode =
-  | { readonly type: "paragraph"; readonly lines: readonly (readonly InlineNode[])[] }
+  | { readonly type: "paragraph"; readonly children: readonly InlineNode[] }
   | {
       readonly type: "heading";
       readonly level: 1 | 2 | 3 | 4 | 5 | 6;
@@ -30,6 +30,7 @@ export type BlockNode =
       readonly items: readonly ListItemNode[];
     }
   | { readonly type: "hr" }
+  | { readonly type: "spacer"; readonly lines: number }
   | {
       readonly type: "table";
       readonly headers: readonly (readonly InlineNode[])[];
@@ -41,6 +42,7 @@ const MAX_BLOCK_DEPTH = 12;
 const MAX_INLINE_DEPTH = 8;
 
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+const SINGLE_LINE_FENCE_RE = /^[ ]{0,3}```([^`]+)```[ \t]*$/;
 const HR_RE = /^[ ]{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/;
 const HEADING_RE = /^[ ]{0,3}(#{1,6})[ \t]+(.+)$/;
 const BLOCKQUOTE_RE = /^[ ]{0,3}>[ ]?(.*)$/;
@@ -204,6 +206,7 @@ function matchListMarker(line: string): ListMarker | null {
 
 function isBlockStart(lines: readonly string[], index: number): boolean {
   const line = lines[index]!;
+  if (SINGLE_LINE_FENCE_RE.test(line)) return true;
   if (isFenceOpen(line)) return true;
   if (HR_RE.test(line)) return true;
   if (HEADING_RE.test(line)) return true;
@@ -237,13 +240,33 @@ function parseBlocks(lines: readonly string[], depth: number): BlockNode[] {
   while (i < lines.length) {
     const line = lines[i]!;
 
-    // Blank line
+    // Blank lines: preserve extra blank lines (2+ consecutive blank lines between blocks)
     if (line.trim() === "") {
+      let blankCount = 0;
+      while (i < lines.length && lines[i]!.trim() === "") {
+        blankCount++;
+        i++;
+      }
+      if (blocks.length > 0 && i < lines.length && blankCount > 1) {
+        blocks.push({ type: "spacer", lines: blankCount - 1 });
+      }
+      continue;
+    }
+
+    // 1a. Standalone same-line triple-backtick code block (preserves existing CodeBlock + Copy UX)
+    const singleLineFence = SINGLE_LINE_FENCE_RE.exec(line);
+    if (singleLineFence) {
+      blocks.push({
+        type: "code",
+        lang: "",
+        code: singleLineFence[1]!,
+        streaming: false,
+      });
       i++;
       continue;
     }
 
-    // 1. Fenced code block (handles unclosed fences gracefully for streaming)
+    // 1b. Fenced code block (handles unclosed fences gracefully for streaming)
     const fence = isFenceOpen(line);
     if (fence) {
       i++;
@@ -258,10 +281,14 @@ function parseBlocks(lines: readonly string[], depth: number): BlockNode[] {
         codeLines.push(lines[i]!);
         i++;
       }
+      const code =
+        closed && codeLines.length > 0
+          ? `${codeLines.join("\n")}\n`
+          : codeLines.join("\n");
       blocks.push({
         type: "code",
         lang: fence.lang,
-        code: codeLines.join("\n"),
+        code,
         streaming: !closed,
       });
       continue;
@@ -317,14 +344,7 @@ function parseBlocks(lines: readonly string[], depth: number): BlockNode[] {
       while (i < lines.length) {
         const rowLine = lines[i]!;
         if (rowLine.trim() === "" || !rowLine.includes("|")) break;
-        if (
-          isFenceOpen(rowLine) ||
-          HR_RE.test(rowLine) ||
-          BLOCKQUOTE_RE.test(rowLine) ||
-          matchListMarker(rowLine)
-        ) {
-          break;
-        }
+        if (isBlockStart(lines, i)) break;
         const rawCells = splitTableRow(rowLine);
         const normalizedCells: (readonly InlineNode[])[] = [];
         for (let c = 0; c < colCount; c++) {
@@ -435,17 +455,17 @@ function parseBlocks(lines: readonly string[], depth: number): BlockNode[] {
       continue;
     }
 
-    // 7. Paragraph (preserves single line breaks)
-    const paraLines: (readonly InlineNode[])[] = [];
+    // 7. Paragraph (parses across single line breaks so multiline inline spans like **a\nb** work)
+    const paraLines: string[] = [];
     while (i < lines.length) {
       const cur = lines[i]!;
       if (cur.trim() === "") break;
       if (paraLines.length > 0 && isBlockStart(lines, i)) break;
-      paraLines.push(parseInline(cur));
+      paraLines.push(cur);
       i++;
     }
     if (paraLines.length > 0) {
-      blocks.push({ type: "paragraph", lines: paraLines });
+      blocks.push({ type: "paragraph", children: parseInline(paraLines.join("\n")) });
     }
   }
 
@@ -528,6 +548,19 @@ interface ParsedLink {
   readonly label: string;
   readonly href: string;
   readonly endIndex: number;
+}
+
+function unescapeMarkdown(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && i + 1 < s.length && ASCII_PUNCT_RE.test(s[i + 1]!)) {
+      out += s[i + 1]!;
+      i++;
+    } else {
+      out += s[i]!;
+    }
+  }
+  return out;
 }
 
 function tryParseLink(text: string, start: number): ParsedLink | null {
@@ -622,7 +655,7 @@ function tryParseLink(text: string, start: number): ParsedLink | null {
 
   return {
     label,
-    href,
+    href: unescapeMarkdown(href),
     endIndex: p + 1,
   };
 }

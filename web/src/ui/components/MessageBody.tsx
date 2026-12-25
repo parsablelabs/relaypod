@@ -7,6 +7,10 @@ import {
   type TableAlign,
 } from "./markdown.js";
 
+export function copyCodeText(code: string): void {
+  void navigator.clipboard?.writeText(code);
+}
+
 interface CodeBlockProps {
   readonly lang: string;
   readonly code: string;
@@ -17,7 +21,7 @@ function CodeBlock({ lang, code }: CodeBlockProps) {
 
   const handleCopy = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
-    void navigator.clipboard?.writeText(code);
+    copyCodeText(code);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -158,13 +162,19 @@ function renderBlocks(blocks: readonly BlockNode[]): React.ReactNode[] {
       case "paragraph":
         return (
           <p key={idx} className="whitespace-pre-wrap">
-            {block.lines.map((lineNodes, lineIdx) => (
-              <React.Fragment key={lineIdx}>
-                {lineIdx > 0 && <br />}
-                {renderInlineNodes(lineNodes)}
-              </React.Fragment>
-            ))}
+            {renderInlineNodes(block.children)}
           </p>
+        );
+      case "spacer":
+        return (
+          <div
+            key={idx}
+            aria-hidden="true"
+            data-blank-lines={block.lines}
+            className="whitespace-pre-wrap select-none"
+          >
+            {"\n".repeat(block.lines)}
+          </div>
         );
       case "heading":
         return renderHeading(idx, block.level, block.children);

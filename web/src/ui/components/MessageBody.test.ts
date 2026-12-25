@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { MessageBody } from "./MessageBody.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { copyCodeText, MessageBody } from "./MessageBody.js";
 import { parseMarkdown, sanitizeHttpUrl } from "./markdown.js";
 
 function render(body: string): string {
@@ -9,10 +9,25 @@ function render(body: string): string {
 }
 
 describe("MessageBody Markdown rendering", () => {
-  it("preserves plain text readability and single line breaks", () => {
-    const html = render("First line\nSecond line\n\nSecond paragraph");
-    expect(html).toContain("<p class=\"whitespace-pre-wrap\">First line<br/>Second line</p>");
-    expect(html).toContain("<p class=\"whitespace-pre-wrap\">Second paragraph</p>");
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("preserves plain text readability, single line breaks, extra blank lines, and multiline bold", () => {
+    const singleGap = render("First line\nSecond line\n\nSecond paragraph");
+    expect(singleGap).toContain("<p class=\"whitespace-pre-wrap\">First line\nSecond line</p>");
+    expect(singleGap).toContain("<p class=\"whitespace-pre-wrap\">Second paragraph</p>");
+    expect(singleGap).not.toContain("data-blank-lines");
+
+    const doubleGap = render("First paragraph\n\n\nSecond paragraph");
+    expect(doubleGap).toContain("data-blank-lines=\"1\"");
+    expect(doubleGap).not.toEqual(singleGap);
+
+    const multilineBold = render("**Line 1\nLine 2**");
+    expect(multilineBold).toContain(
+      "<strong class=\"font-semibold text-zinc-100\">Line 1\nLine 2</strong>",
+    );
+    expect(multilineBold).not.toContain("**");
   });
 
   it("does not misparse #channel, #27, snake_case, or math expressions as Markdown", () => {
@@ -67,12 +82,13 @@ describe("MessageBody Markdown rendering", () => {
     expect(html).toContain("<hr ");
   });
 
-  it("renders GFM tables with alignments and inline formatting", () => {
+  it("renders GFM tables with alignments, inline formatting, and stops before headings with pipes", () => {
     const md = [
       "| Name | Status | Score |",
       "| :--- | :---: | ---: |",
       "| `parser` | **ready** | 100 |",
       "| a\\|b | *wip* | 50 |",
+      "## Summary | details | tail",
     ].join("\n");
 
     const html = render(md);
@@ -85,6 +101,34 @@ describe("MessageBody Markdown rendering", () => {
     expect(html).toContain("a|b");
     expect(html).toContain("<em ");
     expect(html).toContain("wip</em>");
+    expect(html).toContain("<h2 ");
+    expect(html).toContain("Summary | details | tail</h2>");
+  });
+
+  it("preserves fenced-code clipboard payload and same-line triple-backtick Copy action", () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+    const closedBlocks = parseMarkdown("```sh\necho ok\n```");
+    expect(closedBlocks).toEqual([
+      { type: "code", lang: "sh", code: "echo ok\n", streaming: false },
+    ]);
+    if (closedBlocks[0]?.type === "code") {
+      copyCodeText(closedBlocks[0].code);
+    }
+    expect(writeText).toHaveBeenCalledWith("echo ok\n");
+
+    const sameLineBlocks = parseMarkdown("```echo ok```");
+    expect(sameLineBlocks).toEqual([
+      { type: "code", lang: "", code: "echo ok", streaming: false },
+    ]);
+    const sameLineHtml = render("```echo ok```");
+    expect(sameLineHtml).toContain("<span>Copy</span>");
+    expect(sameLineHtml).toContain("<code>echo ok</code>");
+    if (sameLineBlocks[0]?.type === "code") {
+      copyCodeText(sameLineBlocks[0].code);
+    }
+    expect(writeText).toHaveBeenCalledWith("echo ok");
   });
 
   it("renders inline formatting: bold, italic, bold+italic, strikethrough, inline code, escapes", () => {
@@ -141,7 +185,7 @@ describe("MessageBody Markdown rendering", () => {
     expect(sanitizeHttpUrl("file:///etc/passwd")).toBeNull();
 
     const md = [
-      "See [RelayPod **#27**](https://github.com/parsablelabs/relaypod/issues/27) and [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+      "See [RelayPod **#27**](https://github.com/parsablelabs/relaypod/issues/27), [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)), and [RFC](https://example.com/RFC_\\(draft\\)).",
       "Bad: [click](javascript:alert(1)) and [data](data:text/html,hi).",
       "Raw HTML: <script>alert(1)</script> <img src=x onerror=alert(1)> <a href=\"javascript:void(0)\">nope</a>",
     ].join("\n");
@@ -152,6 +196,9 @@ describe("MessageBody Markdown rendering", () => {
     );
     expect(html).toContain(
       "href=\"https://en.wikipedia.org/wiki/Rust_(programming_language)\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(
+      "href=\"https://example.com/RFC_(draft)\" target=\"_blank\" rel=\"noopener noreferrer\"",
     );
     expect(html).not.toContain("href=\"javascript:");
     expect(html).not.toContain("javascript:alert(1)");
