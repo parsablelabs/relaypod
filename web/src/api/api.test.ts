@@ -224,6 +224,7 @@ describe("HostApi Layers (Browser vs Tauri)", () => {
       expect(list.workspaces[0]?.id).toBe("default");
       const harnesses = yield* host.detectInstalledHarnesses();
       expect(harnesses[0]?.installed).toBe(true);
+      yield* host.openLogsFolder();
     });
 
     await Effect.runPromise(
@@ -232,6 +233,7 @@ describe("HostApi Layers (Browser vs Tauri)", () => {
     expect(calls).toEqual([
       "host_list_workspaces",
       "host_detect_installed_harnesses",
+      "host_open_logs_folder",
     ]);
   });
 });

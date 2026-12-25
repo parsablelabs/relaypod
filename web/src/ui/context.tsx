@@ -134,7 +134,7 @@ export interface RelayPodContextValue {
   ) => Promise<void>;
   readonly updateDraft: (key: string, value: string) => void;
   readonly startOrReloadRuntime: (workspaceId: string) => Promise<void>;
-  readonly stopRuntime: (workspaceId: string) => Promise<void>;
+  readonly openLogsFolder: () => Promise<void>;
   readonly stopRuntimeAgent: (
     workspaceId: string,
     tokenName: string,
@@ -882,14 +882,9 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [refreshRuntimeSnapshots, runEffect],
   );
 
-  const stopRuntime = useCallback(
-    async (workspaceId: string) => {
-      await runEffect(
-        Effect.flatMap(HostApi, (h) => h.stopRuntime(workspaceId)),
-      );
-      await refreshRuntimeSnapshots();
-    },
-    [refreshRuntimeSnapshots, runEffect],
+  const openLogsFolder = useCallback(
+    () => runEffect(Effect.flatMap(HostApi, (h) => h.openLogsFolder())),
+    [runEffect],
   );
 
   const stopRuntimeAgent = useCallback(
@@ -1285,7 +1280,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       resolveApproval,
       updateDraft,
       startOrReloadRuntime,
-      stopRuntime,
+      openLogsFolder,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
       refreshWorktrees,
@@ -1350,7 +1345,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       resolveApproval,
       updateDraft,
       startOrReloadRuntime,
-      stopRuntime,
+      openLogsFolder,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
       refreshWorktrees,

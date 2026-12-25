@@ -26,7 +26,6 @@ import {
   MessageContextMenu,
   type MessageContextMenuState,
 } from "./components/MessageContextMenu.js";
-import { RuntimeDrawer } from "./components/RuntimeDrawer.js";
 import { SettingsPage } from "./components/SettingsPage.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { TerminalPanel } from "./components/TerminalPanel.js";
@@ -62,7 +61,6 @@ function RelayPodShell() {
   } = useRelayPod();
 
   const [showUnread, setShowUnread] = useState(false);
-  const [showRuntime, setShowRuntime] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
   const [showAgentModal, setShowAgentModal] = useState(false);
@@ -278,28 +276,6 @@ function RelayPodShell() {
               <h1 className="text-sm font-semibold text-zinc-400">
                 {activeWorkspace ? "Select a channel" : "No workspace connected"}
               </h1>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            {capabilities.agentRuntime && activeWorkspace && (
-              <button
-                type="button"
-                onClick={() => setShowRuntime((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  showRuntime
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
-                    : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
-                }`}
-              >
-                <Terminal className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Runtime</span>
-                <span className="font-mono text-[10px] text-zinc-400">
-                  {activeRuntimeSnap?.running
-                    ? `${activeRuntimeSnap.targets.length}`
-                    : "off"}
-                </span>
-              </button>
             )}
           </div>
         </header>
@@ -734,8 +710,6 @@ function RelayPodShell() {
         </div>
       )}
       </div>
-
-      <RuntimeDrawer open={showRuntime} onClose={() => setShowRuntime(false)} />
 
       <SettingsPage
         open={showSettings}

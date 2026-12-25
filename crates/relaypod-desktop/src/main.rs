@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagnostics;
+
 use relaypod_client::{
     add_remote_workspace, create_local_workspace, ensure_default_local_workspace, expand_tilde,
     remove_runtime_agent_token, remove_workspace, set_active_workspace, set_channel_project,
@@ -17,9 +19,9 @@ use relaypod_server::{serve_embedded, EmbeddedServerHandle};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{Manager, State};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +207,7 @@ impl DesktopHost {
         let (_, cfg, created) = match ensure_default_local_workspace(None, None, None) {
             Ok(res) => res,
             Err(err) => {
+                warn!(target: "relaypod_diagnostics", "Failed to initialize workspace configuration on launch");
                 warn!(error = %err, "failed to initialize default local workspace");
                 return;
             }
@@ -222,6 +225,7 @@ impl DesktopHost {
                 match self.ensure_local_server_running(ws).await {
                     Ok(url) => Some(url),
                     Err(err) => {
+                        warn!(target: "relaypod_diagnostics", workspace = %ws.id, "Failed to start embedded local server on launch");
                         warn!(workspace = %ws.id, error = %err, "failed to start embedded local server");
                         None
                     }
@@ -379,7 +383,9 @@ async fn host_start_or_reload_runtime(
         .get_workspace(&workspace_id)
         .ok_or_else(|| format!("workspace '{workspace_id}' not found"))?;
     let url = if ws.kind == WorkspaceKind::Local {
-        Some(host.ensure_local_server_running(ws).await?)
+        Some(host.ensure_local_server_running(ws).await.inspect_err(|_| {
+            warn!(target: "relaypod_diagnostics", workspace = %workspace_id, "Failed to start embedded local server for runtime");
+        })?)
     } else {
         ws.resolved_url()
     };
@@ -388,19 +394,6 @@ async fn host_start_or_reload_runtime(
         .lock()
         .map_err(|_| "runtime manager lock poisoned".to_string())?;
     mgr.start_or_reload(&workspace_id, url, None);
-    Ok(())
-}
-
-#[tauri::command]
-async fn host_stop_runtime(
-    host: State<'_, Arc<DesktopHost>>,
-    workspace_id: String,
-) -> Result<(), String> {
-    let mut mgr = host
-        .runtime_manager
-        .lock()
-        .map_err(|_| "runtime manager lock poisoned".to_string())?;
-    mgr.stop(&workspace_id);
     Ok(())
 }
 
@@ -591,30 +584,41 @@ async fn host_prune_worktrees(
 
 #[tauri::command]
 async fn host_open_worktree_in(path: String, target: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    let path = path.trim();
+    if path.is_empty() {
         return Err("path cannot be empty".to_string());
     }
+    open_folder_in(Path::new(path), &target)
+}
+
+#[tauri::command]
+fn host_open_logs_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let path = app.path().app_log_dir().map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(&path).map_err(|err| err.to_string())?;
+    open_folder_in(&path, "default")
+}
+
+fn open_folder_in(path: &Path, target: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
-        match target.as_str() {
+        match target {
             "terminal" => {
-                cmd.args(["-a", "Terminal", trimmed]);
+                cmd.args(["-a", "Terminal"]).arg(path);
             }
             "editor" => {
                 // Prefer VS Code / Cursor if installed, otherwise default app
                 if std::process::Command::new("code")
-                    .arg(trimmed)
+                    .arg(path)
                     .spawn()
                     .is_ok()
                 {
                     return Ok(());
                 }
-                cmd.arg(trimmed);
+                cmd.arg(path);
             }
             _ => {
-                cmd.arg(trimmed);
+                cmd.arg(path);
             }
         }
         cmd.spawn().map_err(|e| e.to_string())?;
@@ -624,7 +628,7 @@ async fn host_open_worktree_in(path: String, target: String) -> Result<(), Strin
     {
         let _ = target;
         std::process::Command::new("xdg-open")
-            .arg(trimmed)
+            .arg(path)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -633,7 +637,7 @@ async fn host_open_worktree_in(path: String, target: String) -> Result<(), Strin
     {
         let _ = target;
         std::process::Command::new("explorer")
-            .arg(trimmed)
+            .arg(path)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -710,20 +714,15 @@ async fn host_pick_directory(default_path: Option<String>) -> Result<Option<Stri
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "relaypod_desktop=info,relaypod_server=info,relaypod_runtime=info".into()
-            }),
-        )
-        .init();
-
     let host = Arc::new(DesktopHost::new());
     let host_for_setup = Arc::clone(&host);
 
     tauri::Builder::default()
         .manage(host)
-        .setup(move |_app| {
+        .setup(move |app| {
+            let log_dir = app.path().app_log_dir().map_err(|err| err.to_string());
+            diagnostics::init(log_dir.as_deref().map_err(String::as_str));
+            info!(target: "relaypod_diagnostics", "Starting RelayPod Desktop");
             let h = Arc::clone(&host_for_setup);
             tauri::async_runtime::spawn(async move {
                 h.bootstrap_on_launch().await;
@@ -740,7 +739,7 @@ fn main() {
             host_remove_runtime_agent_token,
             host_get_runtime_snapshots,
             host_start_or_reload_runtime,
-            host_stop_runtime,
+            host_open_logs_folder,
             host_stop_runtime_agent,
             host_detect_installed_harnesses,
             host_get_worktree_settings,
