@@ -58,6 +58,7 @@ export const IdentitySchema = Schema.Struct({
   owner_id: Schema.NullOr(Schema.String),
   created_at: Schema.Number,
   unread_count: Schema.optionalWith(Schema.Number, { default: () => 0 }),
+  pending_unread_count: Schema.optional(Schema.Number),
   online: Schema.optionalWith(Schema.Boolean, { default: () => false }),
   busy: Schema.optionalWith(Schema.Boolean, { default: () => false }),
   is_admin: Schema.optionalWith(Schema.Boolean, { default: () => false }),
@@ -232,6 +233,12 @@ export const WsEventSchema = Schema.Union(
     data: Schema.Struct({
       unread_id: Schema.String,
       identity_id: Schema.String,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("unread.pending_counts"),
+    data: Schema.Struct({
+      counts: Schema.Record({ key: Schema.String, value: Schema.Number }),
     }),
   }),
   Schema.Struct({

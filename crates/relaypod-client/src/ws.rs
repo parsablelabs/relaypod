@@ -45,6 +45,8 @@ pub async fn run_live_ws_loop_with_outgoing<OnStatus, OnEvent>(
     let ping_payload = serde_json::to_string(&WsClientMessage::Ping)
         .unwrap_or_else(|_| r#"{"type":"ping"}"#.into());
 
+    // A watcher may still be running its current turn after a socket reconnects.
+    let mut active_dispatch: Option<String> = None;
     loop {
         let request = match build_ws_request(&ws_url, &token) {
             Ok(req) => req,
@@ -59,8 +61,19 @@ pub async fn run_live_ws_loop_with_outgoing<OnStatus, OnEvent>(
         let heartbeat_timeout = ping_interval * 2;
         match tokio::time::timeout(heartbeat_timeout, connect_async(request)).await {
             Ok(Ok((ws_stream, _))) => {
-                on_status(true);
                 let (mut write, mut read) = ws_stream.split();
+                if let Some(text) = &active_dispatch {
+                    let replay = write.send(TungsteniteMsg::Text(text.clone().into()));
+                    if !matches!(
+                        tokio::time::timeout(heartbeat_timeout, replay).await,
+                        Ok(Ok(()))
+                    ) {
+                        on_status(false);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                }
+                on_status(true);
                 let mut ticker = tokio::time::interval(ping_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let deadline = tokio::time::sleep(heartbeat_timeout);
@@ -83,6 +96,9 @@ pub async fn run_live_ws_loop_with_outgoing<OnStatus, OnEvent>(
                         }
                         Some(msg) = outgoing_rx.recv() => {
                             if let Ok(text) = serde_json::to_string(&msg) {
+                                if let WsClientMessage::DispatchActive { unread_id } = msg {
+                                    active_dispatch = unread_id.map(|_| text.clone());
+                                }
                                 if !matches!(tokio::time::timeout_at(deadline.deadline(), write.send(TungsteniteMsg::Text(text.into()))).await, Ok(Ok(()))) {
                                     break;
                                 }
@@ -135,6 +151,59 @@ fn build_ws_request(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn reconnect_replays_the_watcher_dispatch_until_it_finishes() {
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::{accept_async, WebSocketStream};
+
+        async fn read_dispatch(socket: &mut WebSocketStream<TcpStream>) -> Option<String> {
+            while let Some(frame) = socket.next().await {
+                if let TungsteniteMsg::Text(text) = frame.unwrap() {
+                    if let Ok(WsClientMessage::DispatchActive { unread_id }) =
+                        serde_json::from_str(&text)
+                    {
+                        return unread_id;
+                    }
+                }
+            }
+            panic!("socket closed before reporting the active dispatch");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (outgoing, rx) = mpsc::unbounded_channel();
+        let client = tokio::spawn(run_live_ws_loop_with_outgoing(
+            url,
+            "test".into(),
+            DEFAULT_PING_INTERVAL,
+            rx,
+            |_| {},
+            |_| {},
+        ));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (first, _) = listener.accept().await.unwrap();
+            let mut first = accept_async(first).await.unwrap();
+            outgoing
+                .send(WsClientMessage::DispatchActive {
+                    unread_id: Some("item".into()),
+                })
+                .unwrap();
+            assert_eq!(read_dispatch(&mut first).await.as_deref(), Some("item"));
+            first.close(None).await.unwrap();
+
+            let (second, _) = listener.accept().await.unwrap();
+            let mut second = accept_async(second).await.unwrap();
+            assert_eq!(read_dispatch(&mut second).await.as_deref(), Some("item"));
+            outgoing
+                .send(WsClientMessage::DispatchActive { unread_id: None })
+                .unwrap();
+            assert_eq!(read_dispatch(&mut second).await, None);
+        })
+        .await
+        .unwrap();
+        client.abort();
+    }
 
     #[tokio::test]
     async fn silent_server_times_out_then_reconnects_and_healthy_pongs_keep_it_live() {

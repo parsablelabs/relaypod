@@ -79,6 +79,8 @@ pub struct AppState {
     active_terminals: Mutex<HashMap<String, TerminalSessionSummary>>,
     /// Subscribed human connection IDs per `terminal_id`.
     terminal_subscribers: Mutex<HashMap<String, HashSet<String>>>,
+    // Reference-count active (identity ID, unread ID) pairs across watcher sockets.
+    active_dispatches: Mutex<HashMap<(String, String), usize>>,
     // Keep board events in the same order as their committed writes.
     board_writes: Mutex<()>,
 }
@@ -117,6 +119,7 @@ impl AppState {
             conn_senders: Mutex::new(HashMap::new()),
             active_terminals: Mutex::new(HashMap::new()),
             terminal_subscribers: Mutex::new(HashMap::new()),
+            active_dispatches: Mutex::new(HashMap::new()),
             board_writes: Mutex::new(()),
         })
     }
@@ -268,6 +271,69 @@ impl AppState {
 
     pub fn emit(&self, event: WsEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn pending_unread_counts(&self) -> Result<HashMap<String, i64>, CoreError> {
+        let dispatches = self
+            .active_dispatches
+            .lock()
+            .expect("dispatch lock poisoned");
+        let active = dispatches
+            .keys()
+            .map(|(identity, unread)| (identity.as_str(), unread.as_str()))
+            .collect::<Vec<_>>();
+        self.store.pending_unread_counts(&active)
+    }
+
+    fn pending_unread_event(&self) -> Option<WsEvent> {
+        match self.pending_unread_counts() {
+            Ok(counts) => Some(WsEvent::PendingUnreadCounts { counts }),
+            Err(err) => {
+                warn!("failed to load pending unread counts: {err}");
+                None
+            }
+        }
+    }
+
+    // Call while holding board_writes so snapshots and live updates stay ordered.
+    fn emit_pending_unread_counts(&self) {
+        if let Some(event) = self.pending_unread_event() {
+            self.emit(event);
+        }
+    }
+
+    fn set_active_dispatch(
+        &self,
+        identity_id: &str,
+        current: &mut Option<String>,
+        unread_id: Option<String>,
+    ) {
+        if *current == unread_id {
+            return;
+        }
+        let _write = self.board_writes.lock().expect("board write lock poisoned");
+        {
+            let mut dispatches = self
+                .active_dispatches
+                .lock()
+                .expect("dispatch lock poisoned");
+            if let Some(previous) = current.take() {
+                let key = (identity_id.to_owned(), previous);
+                if let Some(claims) = dispatches.get_mut(&key) {
+                    *claims -= 1;
+                    if *claims == 0 {
+                        dispatches.remove(&key);
+                    }
+                }
+            }
+            if let Some(next) = &unread_id {
+                *dispatches
+                    .entry((identity_id.to_owned(), next.clone()))
+                    .or_default() += 1;
+            }
+        }
+        *current = unread_id;
+        self.emit_pending_unread_counts();
     }
 
     pub fn is_online(&self, identity_id: &str) -> bool {
@@ -1049,9 +1115,15 @@ async fn list_identities(
     State(state): State<Arc<AppState>>,
     AuthIdentity(_): AuthIdentity,
 ) -> Result<Json<Vec<Identity>>, ApiError> {
+    let _write = state
+        .board_writes
+        .lock()
+        .expect("board write lock poisoned");
     let mut items = state.store.list_identities()?;
+    let counts = state.pending_unread_counts()?;
     for item in &mut items {
         state.hydrate_identity(item);
+        item.pending_unread_count = counts.get(&item.id).copied();
     }
     Ok(Json(items))
 }
@@ -1301,10 +1373,14 @@ async fn delete_channel(
         ));
     }
     let deleted = state.store.delete_channel(&channel.id)?;
+    let queue_changed = !deleted.unread_removed.is_empty();
     state.emit(WsEvent::ChannelDeleted {
         channel_id: deleted.channel_id,
         unread_removed: deleted.unread_removed,
     });
+    if queue_changed {
+        state.emit_pending_unread_counts();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1360,6 +1436,7 @@ async fn post_message(
         None,
     );
     state.emit(WsEvent::MessageCreated(res.message.clone()));
+    let queue_changed = !res.created_unread.is_empty() || !res.acked_unread_ids.is_empty();
     for unread in res.created_unread {
         state.emit(WsEvent::UnreadCreated(unread));
     }
@@ -1370,6 +1447,9 @@ async fn post_message(
         });
     }
 
+    if queue_changed {
+        state.emit_pending_unread_counts();
+    }
     Ok((StatusCode::CREATED, Json(res.message)))
 }
 
@@ -1409,6 +1489,7 @@ async fn delete_message(
         ));
     }
     let deleted = state.store.delete_message(&message_id)?;
+    let queue_changed = !deleted.affected_unread.is_empty();
     for (unread_id, identity_id) in deleted.affected_unread {
         state.emit(WsEvent::UnreadAcked {
             unread_id,
@@ -1420,6 +1501,9 @@ async fn delete_message(
         channel_id: deleted.channel_id,
         parent_id: deleted.parent_id,
     });
+    if queue_changed {
+        state.emit_pending_unread_counts();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1497,6 +1581,7 @@ async fn ack_unread(
         unread_id,
         identity_id: identity.id,
     });
+    state.emit_pending_unread_counts();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1512,6 +1597,7 @@ async fn unack_message(
     let (item, changed) = state.store.unack_message(&identity.id, &message_id)?;
     if changed {
         state.emit(WsEvent::UnreadCreated(item.clone()));
+        state.emit_pending_unread_counts();
     }
     Ok(Json(item))
 }
@@ -1580,7 +1666,13 @@ async fn ws_handler(
 
 async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) {
     let (mut sender, mut receiver) = socket.split();
-    let mut rx = state.events.subscribe();
+    let (mut rx, queue_snapshot) = {
+        let _write = state
+            .board_writes
+            .lock()
+            .expect("board write lock poisoned");
+        (state.events.subscribe(), state.pending_unread_event())
+    };
     let mut token_revoked_rx = state.token_revoked.subscribe();
     let conn_id = ulid::Ulid::new().to_string();
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<WsEvent>();
@@ -1595,8 +1687,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
     let my_kind = identity.kind;
     let revoked = Arc::new(Notify::new());
     let revoked_tx = Arc::clone(&revoked);
-    let send_task = tokio::spawn(async move {
-        for event in initial_activity {
+    let mut send_task = tokio::spawn(async move {
+        for event in queue_snapshot.into_iter().chain(initial_activity) {
             if let Ok(text) = serde_json::to_string(&event) {
                 if sender.send(WsMessage::Text(text.into())).await.is_err() {
                     return;
@@ -1625,7 +1717,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                         Ok(ev) => ev,
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             warn!("ws client {my_id} lagged by {skipped} events");
-                            continue;
+                            // Reconnect for a fresh queue snapshot after missed events.
+                            return;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -1664,8 +1757,13 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
         }
     });
 
+    let mut active_dispatch = None;
+    let mut last_frame = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _ = &mut send_task => break,
+            _ = tokio::time::sleep_until(last_frame + PRESENCE_TTL),
+                if active_dispatch.is_some() => break,
             _ = revoked.notified() => break,
             revoked_id = token_revoked_rx.recv() => {
                 match revoked_id {
@@ -1676,11 +1774,25 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
             }
             next = receiver.next() => {
                 let Some(Ok(msg)) = next else { break; };
+                last_frame = tokio::time::Instant::now();
                 match msg {
                     WsMessage::Text(text) => {
                         if let Ok(client_msg) = serde_json::from_str::<WsClientMessage>(&text) {
                             match client_msg {
                                 WsClientMessage::Ping => state.on_ws_ping(&identity.id),
+                                WsClientMessage::DispatchActive { unread_id } => {
+                                    if identity.kind == IdentityKind::Agent
+                                        && unread_id.as_ref().is_none_or(|id| {
+                                            !id.is_empty() && id.len() <= MAX_ACTIVITY_ID_LEN
+                                        })
+                                    {
+                                        state.set_active_dispatch(
+                                            &identity.id,
+                                            &mut active_dispatch,
+                                            unread_id,
+                                        );
+                                    }
+                                }
                                 WsClientMessage::Activity {
                                     channel_id,
                                     thread_id,
@@ -2071,6 +2183,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
     }
 
     send_task.abort();
+    state.set_active_dispatch(&identity.id, &mut active_dispatch, None);
     state.unregister_ws_sender(&identity.id, &conn_id);
     state.on_ws_disconnect(&identity.id);
     info!("ws disconnected: @{}", identity.handle);
@@ -2079,6 +2192,75 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_counts_track_dispatch_acknowledgment_and_release() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let human = store.bootstrap("martek").unwrap().unwrap().identity;
+        let agent = store
+            .create_identity(CreateIdentityRequest {
+                handle: "joel".into(),
+                kind: IdentityKind::Agent,
+                owner_id: Some(human.id.clone()),
+                agent_config: None,
+            })
+            .unwrap()
+            .identity;
+        let channel = store
+            .create_channel(
+                CreateChannelRequest {
+                    name: "other".into(),
+                    description: String::new(),
+                },
+                Some(human.id.clone()),
+            )
+            .unwrap();
+        let first = store
+            .post_message("general", &human, "@joel first", None)
+            .unwrap();
+        let second = store
+            .post_message("general", &human, "@joel second", Some(first.message.id))
+            .unwrap();
+        store
+            .post_message(&channel.id, &human, "@joel third", None)
+            .unwrap();
+
+        let app = AppState::new(Arc::clone(&store));
+        let mut events = app.events.subscribe();
+        let counts = app.pending_unread_counts().unwrap();
+        assert_eq!(counts[&human.id], 0);
+        assert_eq!(counts[&agent.id], 3);
+
+        let mut assert_emitted = |expected| {
+            let WsEvent::PendingUnreadCounts { counts } = events.try_recv().unwrap() else {
+                panic!("expected pending unread counts");
+            };
+            assert_eq!(counts[&agent.id], expected);
+        };
+        let mut dispatch = None;
+        let first_id = &first.created_unread[0].id;
+        let second_id = &second.created_unread[0].id;
+        app.set_active_dispatch(&agent.id, &mut dispatch, Some(first_id.clone()));
+        assert_emitted(2);
+
+        // Acknowledging the active item cannot reduce the number waiting again.
+        store.ack_unread(&agent.id, first_id).unwrap();
+        app.emit_pending_unread_counts();
+        assert_emitted(2);
+        app.set_active_dispatch(&agent.id, &mut dispatch, None);
+        assert_emitted(2);
+
+        app.set_active_dispatch(&agent.id, &mut dispatch, Some(second_id.clone()));
+        assert_emitted(1);
+        // A second socket reporting the same work must not count it twice.
+        let mut second_dispatch = None;
+        app.set_active_dispatch(&agent.id, &mut second_dispatch, Some(second_id.clone()));
+        assert_emitted(1);
+        app.set_active_dispatch(&agent.id, &mut dispatch, None);
+        assert_emitted(1);
+        app.set_active_dispatch(&agent.id, &mut second_dispatch, None);
+        assert_emitted(2);
+    }
 
     #[test]
     fn activity_state_transitions_emit_and_snapshot_correctly() {
