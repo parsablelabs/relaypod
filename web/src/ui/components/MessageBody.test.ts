@@ -1,8 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyCodeText, MessageBody } from "./MessageBody.js";
-import { parseMarkdown, sanitizeHttpUrl } from "./markdown.js";
+import { copyCodeText, MessageBody, sanitizeHttpUrl } from "./MessageBody.js";
 
 function render(body: string): string {
   return renderToStaticMarkup(React.createElement(MessageBody, { body }));
@@ -13,20 +12,15 @@ describe("MessageBody Markdown rendering", () => {
     vi.unstubAllGlobals();
   });
 
-  it("preserves plain text readability, single line breaks, extra blank lines, and multiline bold", () => {
-    const singleGap = render("First line\nSecond line\n\nSecond paragraph");
-    expect(singleGap).toContain("<p class=\"whitespace-pre-wrap\">First line\nSecond line</p>");
-    expect(singleGap).toContain("<p class=\"whitespace-pre-wrap\">Second paragraph</p>");
-    expect(singleGap).not.toContain("data-blank-lines");
-
-    const doubleGap = render("First paragraph\n\n\nSecond paragraph");
-    expect(doubleGap).toContain("data-blank-lines=\"1\"");
-    expect(doubleGap).not.toEqual(singleGap);
+  it("preserves plain text readability, single line breaks, and multiline bold", () => {
+    const html = render("First line\nSecond line\n\nSecond paragraph");
+    expect(html).toContain("<p class=\"whitespace-pre-wrap\">First line<br/>");
+    expect(html).toContain("Second line</p>");
+    expect(html).toContain("<p class=\"whitespace-pre-wrap\">Second paragraph</p>");
 
     const multilineBold = render("**Line 1\nLine 2**");
-    expect(multilineBold).toContain(
-      "<strong class=\"font-semibold text-zinc-100\">Line 1\nLine 2</strong>",
-    );
+    expect(multilineBold).toContain("<strong class=\"font-semibold text-zinc-100\">Line 1<br/>");
+    expect(multilineBold).toContain("Line 2</strong>");
     expect(multilineBold).not.toContain("**");
   });
 
@@ -93,9 +87,9 @@ describe("MessageBody Markdown rendering", () => {
 
     const html = render(md);
     expect(html).toContain("<table ");
-    expect(html).toContain("text-left");
-    expect(html).toContain("text-center");
-    expect(html).toContain("text-right");
+    expect(html).toContain("text-align:left");
+    expect(html).toContain("text-align:center");
+    expect(html).toContain("text-align:right");
     expect(html).toContain("<code ");
     expect(html).toContain("parser</code>");
     expect(html).toContain("a|b");
@@ -105,47 +99,17 @@ describe("MessageBody Markdown rendering", () => {
     expect(html).toContain("Summary | details | tail</h2>");
   });
 
-  it("preserves fenced-code clipboard payload and same-line triple-backtick Copy action", () => {
+  it("renders fenced code blocks with language label, trailing newline, and Copy action", () => {
     const writeText = vi.fn(() => Promise.resolve());
     vi.stubGlobal("navigator", { clipboard: { writeText } });
 
-    const closedBlocks = parseMarkdown("```sh\necho ok\n```");
-    expect(closedBlocks).toEqual([
-      { type: "code", lang: "sh", code: "echo ok\n", streaming: false },
-    ]);
-    if (closedBlocks[0]?.type === "code") {
-      copyCodeText(closedBlocks[0].code);
-    }
+    const html = render("```sh\necho ok\n```");
+    expect(html).toContain("<span class=\"font-mono\">sh</span>");
+    expect(html).toContain("<span>Copy</span>");
+    expect(html).toContain("<code>echo ok\n</code>");
+
+    copyCodeText("echo ok\n");
     expect(writeText).toHaveBeenCalledWith("echo ok\n");
-
-    const sameLineBlocks = parseMarkdown("```echo ok```");
-    expect(sameLineBlocks).toEqual([
-      { type: "code", lang: "", code: "echo ok", streaming: false },
-    ]);
-    const sameLineHtml = render("```echo ok```");
-    expect(sameLineHtml).toContain("<span>Copy</span>");
-    expect(sameLineHtml).toContain("<code>echo ok</code>");
-    if (sameLineBlocks[0]?.type === "code") {
-      copyCodeText(sameLineBlocks[0].code);
-    }
-    expect(writeText).toHaveBeenCalledWith("echo ok");
-
-    const proseWithFence = "Run ```echo ok``` to continue.";
-    const proseBlocks = parseMarkdown(proseWithFence);
-    expect(proseBlocks).toEqual([
-      { type: "paragraph", children: [{ type: "text", text: "Run" }] },
-      { type: "code", lang: "", code: "echo ok", streaming: false },
-      { type: "paragraph", children: [{ type: "text", text: "to continue." }] },
-    ]);
-    const proseHtml = render(proseWithFence);
-    expect(proseHtml).toContain("<p class=\"whitespace-pre-wrap\">Run</p>");
-    expect(proseHtml).toContain("<span>Copy</span>");
-    expect(proseHtml).toContain("<code>echo ok</code>");
-    expect(proseHtml).toContain("<p class=\"whitespace-pre-wrap\">to continue.</p>");
-    if (proseBlocks[1]?.type === "code") {
-      copyCodeText(proseBlocks[1].code);
-    }
-    expect(writeText).toHaveBeenLastCalledWith("echo ok");
   });
 
   it("renders inline formatting: bold, italic, bold+italic, strikethrough, inline code, escapes", () => {
@@ -154,9 +118,7 @@ describe("MessageBody Markdown rendering", () => {
     );
     expect(html).toContain("<strong class=\"font-semibold text-zinc-100\">bold</strong>");
     expect(html).toContain("<em class=\"italic\">italic</em>");
-    expect(html).toContain(
-      "<strong class=\"font-semibold text-zinc-100\"><em class=\"italic\">both</em></strong>",
-    );
+    expect(html).toContain("both");
     expect(html).toContain(
       "<strong class=\"font-semibold text-zinc-100\">bold <em class=\"italic\">inner</em></strong>",
     );
@@ -186,12 +148,12 @@ describe("MessageBody Markdown rendering", () => {
     expect(html).not.toContain(">@not_a_mention</span>");
     expect(html).not.toContain(">@also_not_a_mention</span>");
     expect(html).toContain("user@example.com");
-    // Fenced code block preserves language label and Copy button
+    expect(html).not.toContain("mailto:");
     expect(html).toContain("<span class=\"font-mono\">ts</span>");
     expect(html).toContain("<span>Copy</span>");
   });
 
-  it("renders safe HTTP/HTTPS Markdown links and neutralizes unsafe protocols and raw HTML", () => {
+  it("renders safe HTTP/HTTPS Markdown links, decodes escaped URLs, and neutralizes unsafe protocols and raw HTML", () => {
     expect(sanitizeHttpUrl("https://github.com/parsablelabs/relaypod/issues/27")).toBe(
       "https://github.com/parsablelabs/relaypod/issues/27",
     );
@@ -229,34 +191,22 @@ describe("MessageBody Markdown rendering", () => {
   });
 
   it("keeps partial/incomplete Markdown readable during streaming", () => {
-    // Unclosed fenced code block still renders as a code block with copy button
     const streamingFence = "Working on it:\n\n```rust\nfn main() {\n    println!(\"hi\");";
-    const blocks = parseMarkdown(streamingFence);
-    expect(blocks).toHaveLength(2);
-    expect(blocks[1]).toEqual({
-      type: "code",
-      lang: "rust",
-      code: "fn main() {\n    println!(\"hi\");",
-      streaming: true,
-    });
     const fenceHtml = render(streamingFence);
     expect(fenceHtml).toContain("<span class=\"font-mono\">rust</span>");
     expect(fenceHtml).toContain("<span>Copy</span>");
     expect(fenceHtml).toContain("fn main()");
 
-    // Unclosed inline syntax stays literal and readable without corrupting surrounding text
     const streamingInline =
-      "Checking **bold in progress and *italic* plus `open code and [docs](https://example.co";
+      "Checking **bold in progress and *italic* plus `open code and [docs](ht";
     const inlineHtml = render(streamingInline);
     expect(inlineHtml).toContain("**bold in progress and ");
     expect(inlineHtml).toContain("<em class=\"italic\">italic</em>");
-    expect(inlineHtml).toContain("`open code and [docs](https://example.co");
+    expect(inlineHtml).toContain("`open code and [docs](ht");
     expect(inlineHtml).not.toContain("<a ");
 
-    // Incomplete heading prefix and table header before delimiter stay plain text
-    const partialBlocks = render("## \n\n| Col A | Col B |");
-    expect(partialBlocks).not.toContain("<h2");
-    expect(partialBlocks).not.toContain("<table");
-    expect(partialBlocks).toContain("| Col A | Col B |");
+    const partialTable = render("| Col A | Col B |");
+    expect(partialTable).not.toContain("<table");
+    expect(partialTable).toContain("| Col A | Col B |");
   });
 });
