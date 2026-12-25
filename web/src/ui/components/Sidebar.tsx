@@ -172,8 +172,11 @@ export function Sidebar({
                       />
                     </span>
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-xs font-medium text-zinc-200">
-                        @{agent.handle}
+                      <div className="flex gap-1 text-xs font-medium text-zinc-200">
+                        <span className="truncate">@{agent.handle}</span>
+                        <span className="shrink-0 tabular-nums text-zinc-400">
+                          ({agent.pending_unread_count ?? agent.unread_count})
+                        </span>
                       </div>
                       {meta && (
                         <div className="truncate font-mono text-[10px] text-zinc-500">
@@ -222,7 +225,12 @@ export function Sidebar({
                       }`}
                     />
                   </span>
-                  <span className="truncate">@{human.handle}</span>
+                  <span className="flex min-w-0 gap-1">
+                    <span className="truncate">@{human.handle}</span>
+                    <span className="shrink-0 tabular-nums text-zinc-400">
+                      ({human.pending_unread_count ?? human.unread_count})
+                    </span>
+                  </span>
                   {human.is_admin && (
                     <span className="rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-400">
                       admin

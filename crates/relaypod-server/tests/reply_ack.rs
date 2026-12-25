@@ -225,6 +225,11 @@ async fn unack_message_endpoint_reopens_and_emits_unread_created() {
         WsEvent::UnreadCreated(item) if item.id == reply_unread_id && item.identity_id == human.identity.id
     ));
 
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        WsEvent::PendingUnreadCounts { counts } if counts[&human.identity.id] > 0
+    ));
+
     // Second UnAck while already pending succeeds without emitting a duplicate event.
     let same: UnreadItem = read_body(
         request(&app, &human.token, "POST", &unack_path, json!(null)).await,

@@ -227,9 +227,14 @@ export function applyWsEvent(
     case "identity.created":
     case "identity.updated": {
       const updated = event.data;
+      const existing = state.identities.find((i) => i.id === updated.id);
       return {
         ...state,
-        identities: upsertById(state.identities, updated),
+        identities: upsertById(state.identities, {
+          ...updated,
+          pending_unread_count:
+            existing?.pending_unread_count ?? updated.pending_unread_count,
+        }),
         me: state.me?.id === updated.id ? updated : state.me,
       };
     }
@@ -318,6 +323,17 @@ export function applyWsEvent(
         approvals: state.approvals.filter(
           (a) => a.request_id !== event.data.request_id,
         ),
+      };
+    }
+
+    case "unread.pending_counts": {
+      const { counts } = event.data;
+      return {
+        ...state,
+        identities: state.identities.map((i) => ({
+          ...i,
+          pending_unread_count: counts[i.id] ?? i.pending_unread_count,
+        })),
       };
     }
 

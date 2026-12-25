@@ -226,6 +226,12 @@ async fn humans_manage_channels_and_deletion_cascades() {
         WsEvent::UnreadCreated(_)
     ));
 
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        WsEvent::PendingUnreadCounts { counts }
+            if counts[&agent.identity.id] == 2 && counts[&human.identity.id] == 1
+    ));
+
     // Deleting a channel that has messages archives it instead of hard-deleting,
     // clearing pending unreads while preserving messages in the database.
     assert_eq!(
@@ -237,11 +243,20 @@ async fn humans_manage_channels_and_deletion_cascades() {
     assert!(
         matches!(events.try_recv().unwrap(), WsEvent::ChannelDeleted { channel_id, unread_removed } if channel_id == channel.id && unread_removed[&agent.identity.id] == 1 && unread_removed[&human.identity.id] == 1)
     );
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        WsEvent::PendingUnreadCounts { counts }
+            if counts[&agent.identity.id] == 1 && counts[&human.identity.id] == 0
+    ));
     assert_eq!(store.get_thread(&root_id).unwrap().replies.len(), 2);
     let archived_after_delete = store.get_channel(&channel.id).unwrap().unwrap();
     assert!(archived_after_delete.archived);
     assert!(archived_after_delete.archived_at.is_some());
-    assert!(store.list_channels(false).unwrap().iter().all(|c| c.id != channel.id));
+    assert!(store
+        .list_channels(false)
+        .unwrap()
+        .iter()
+        .all(|c| c.id != channel.id));
     assert!(store.list_unread(&human.identity.id).unwrap().is_empty());
     let remaining = store.list_unread(&agent.identity.id).unwrap();
     assert_eq!(remaining.len(), 1);

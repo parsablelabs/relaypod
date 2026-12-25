@@ -193,6 +193,9 @@ pub struct Identity {
     pub created_at: i64,
     #[serde(default)]
     pub unread_count: i64,
+    /// Waiting messages across channels, excluding any active dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_unread_count: Option<i64>,
     #[serde(default)]
     pub online: bool,
     #[serde(default)]
@@ -542,6 +545,8 @@ pub enum WsEvent {
         unread_id: String,
         identity_id: String,
     },
+    #[serde(rename = "unread.pending_counts")]
+    PendingUnreadCounts { counts: HashMap<String, i64> },
     #[serde(rename = "channel.created")]
     ChannelCreated(Channel),
     #[serde(rename = "channel.updated")]
@@ -649,6 +654,10 @@ pub enum WsEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientMessage {
     Ping,
+    /// The unread item currently being handled by this watcher connection.
+    DispatchActive {
+        unread_id: Option<String>,
+    },
     Activity {
         channel_id: String,
         thread_id: Option<String>,

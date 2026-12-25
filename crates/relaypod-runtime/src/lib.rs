@@ -1290,6 +1290,9 @@ pub(crate) async fn watch_single_target(
                 Completed(DispatchStatus),
             }
 
+            let _ = worker_ws_tx.send(WsClientMessage::DispatchActive {
+                unread_id: Some(item.id.clone()),
+            });
             let race = tokio::select! {
                 _ = wait_for_shutdown(&mut worker_shutdown_rx) => DispatchRace::Shutdown,
                 res = worker_cancel_rx.changed() => {
@@ -1334,6 +1337,7 @@ pub(crate) async fn watch_single_target(
                 }
                 DispatchRace::Completed(status) => status,
             };
+            let _ = worker_ws_tx.send(WsClientMessage::DispatchActive { unread_id: None });
 
             let item_thread_id = item.parent_id.as_deref().unwrap_or(&item.message_id);
             if worker_sessions.is_terminal_mode(&worker_identity_id, item_thread_id) {

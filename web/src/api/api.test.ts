@@ -46,6 +46,45 @@ describe("Effect-TS Schemas & Harness Catalog", () => {
     expect(approval.type).toBe("approval.requested");
   });
 
+  it("applies pending counts per identity and preserves them through identity updates", () => {
+    const alice = {
+      id: "u1",
+      handle: "alice",
+      kind: "human" as const,
+      owner_id: null,
+      created_at: 0,
+      unread_count: 0,
+      online: true,
+      busy: false,
+      is_admin: false,
+    };
+    const agent = {
+      ...alice,
+      id: "a1",
+      kind: "agent" as const,
+      handle: "joel",
+      owner_id: alice.id,
+      unread_count: 3,
+      pending_unread_count: 3,
+    };
+    const initial = { ...emptyWorkspaceStoreState(), identities: [alice, agent] };
+    const snapshot = Schema.decodeUnknownSync(WsEventSchema)({
+      type: "unread.pending_counts",
+      data: { counts: { u1: 0, a1: 2 } },
+    });
+    const hydrated = applyWsEvent(initial, snapshot);
+    const state = applyWsEvent(hydrated, {
+      type: "identity.updated",
+      data: { ...agent, handle: "bot", pending_unread_count: undefined },
+    });
+
+    expect(state.identities.map((i) => [i.handle, i.pending_unread_count])).toEqual([
+      ["alice", 0],
+      ["bot", 2],
+    ]);
+    expect(state.identities.find((i) => i.id === agent.id)?.unread_count).toBe(3);
+  });
+
   it("merges PATH harness detection with curated models & effort levels", () => {
     const merged = mergeHarnessAvailability([
       { id: "claude", binary: "claude", installed: true, path: "/usr/local/bin/claude" },

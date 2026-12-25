@@ -239,6 +239,7 @@ impl Store {
                     owner_id: req.owner_id,
                     created_at,
                     unread_count: 0,
+                    pending_unread_count: None,
                     online: false,
                     busy: false,
                     is_admin: false,
@@ -886,6 +887,37 @@ impl Store {
         Ok(ThreadView { parent, replies })
     }
 
+    /// Counts unacknowledged items for each identity, excluding active
+    /// (identity ID, unread ID) pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the counts cannot be read.
+    pub fn pending_unread_counts(
+        &self,
+        active_dispatches: &[(&str, &str)],
+    ) -> CoreResult<HashMap<String, i64>> {
+        let dispatches = serde_json::json!(active_dispatches).to_string();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare_cached(
+            "WITH active AS (
+                SELECT u.identity_id, COUNT(DISTINCT u.id) AS count
+                FROM json_each(?1) d
+                JOIN unread_items u ON u.id = d.value ->> 1 AND u.identity_id = d.value ->> 0
+                WHERE u.acked_at IS NULL
+                GROUP BY u.identity_id
+             )
+             SELECT i.id, (
+                 SELECT COUNT(*) FROM unread_items u
+                 WHERE u.identity_id = i.id AND u.acked_at IS NULL
+             ) - COALESCE(active.count, 0)
+             FROM identities i LEFT JOIN active ON active.identity_id = i.id
+             WHERE i.deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map([dispatches], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn list_unread(&self, identity_id: &str) -> CoreResult<Vec<UnreadItem>> {
         self.list_unread_matching(identity_id, None)
     }
@@ -1409,6 +1441,7 @@ fn row_to_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Identity> {
         owner_id: row.get(3)?,
         created_at: row.get(4)?,
         unread_count: row.get(5)?,
+        pending_unread_count: None,
         online: false,
         busy: false,
         is_admin: false,
