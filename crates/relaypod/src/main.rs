@@ -12,7 +12,10 @@ use relaypod_core::{
     AgentConfig, CreateChannelRequest, CreateIdentityRequest, IdentityKind, SearchMessagesQuery,
     Store, UpdateChannelRequest, UpdateIdentityRequest, DEFAULT_SEARCH_LIMIT,
 };
-use relaypod_runtime::{run_runtime, RuntimeOptions};
+use relaypod_runtime::{
+    run_runtime, CreateWorktreeInput, PruneWorktreesOptions, RemoveWorktreeOptions,
+    RuntimeOptions, WorktreeManager,
+};
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -95,6 +98,11 @@ enum Commands {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
+    /// Manage per-thread git worktrees for the active workspace
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
     /// Show the currently authenticated identity
     Me,
     /// Manage human and agent identities
@@ -160,6 +168,54 @@ enum Commands {
         /// Acknowledge all pending unread items
         #[arg(long)]
         ack_all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorktreeAction {
+    /// List all RelayPod-managed worktrees and their git status
+    List,
+    /// Create (or attach to) a managed worktree for a thread
+    Create {
+        /// RelayPod thread root message ID
+        thread_id: String,
+        /// Path inside the target git repository (defaults to current directory)
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Optional explicit branch name
+        #[arg(long)]
+        branch: Option<String>,
+        /// Optional base git ref (e.g. origin/main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Optional short slug for branch/directory naming
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Show status for a thread's managed worktree
+    Status {
+        /// RelayPod thread root message ID
+        thread_id: String,
+    },
+    /// Remove a managed worktree by worktree ID or thread ID
+    Remove {
+        /// Worktree ID (wt_...) or thread ID
+        id_or_thread: String,
+        /// Force removal even if uncommitted/untracked changes exist
+        #[arg(long)]
+        force: bool,
+        /// Also delete the local git branch
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    /// Prune orphaned and merged clean worktrees
+    Prune {
+        /// Prune clean worktrees even if not yet merged into base
+        #[arg(long)]
+        all_clean: bool,
+        /// Only prune worktrees idle for at least N days
+        #[arg(long, default_value_t = 0)]
+        older_than_days: u32,
     },
 }
 
@@ -1276,6 +1332,138 @@ async fn main() -> Result<()> {
             let client = require_client(&cli)?;
             client.delete_message(message_id).await?;
             println!("Deleted message {message_id}");
+        }
+        Commands::Worktree { action } => {
+            let (_, cfg, _) = ensure_default_local_workspace(None, None, None)?;
+            let ws = cli
+                .workspace
+                .as_deref()
+                .and_then(|id| cfg.get_workspace(id))
+                .or_else(|| cfg.active())
+                .ok_or_else(|| anyhow!("no RelayPod workspace configured"))?;
+            let mgr = WorktreeManager::for_workspace(ws)?;
+            match action {
+                WorktreeAction::List => {
+                    let items = mgr.list_statuses();
+                    if items.is_empty() {
+                        println!(
+                            "No managed worktrees (root: {}).",
+                            mgr.worktrees_root().display()
+                        );
+                    } else {
+                        for st in items {
+                            let state = if !st.exists_on_disk {
+                                "missing".to_string()
+                            } else if st.dirty_files > 0 || st.untracked_files > 0 {
+                                format!(
+                                    "{} dirty, {} untracked",
+                                    st.dirty_files, st.untracked_files
+                                )
+                            } else if st.merged {
+                                "clean (merged)".to_string()
+                            } else {
+                                "clean".to_string()
+                            };
+                            println!(
+                                "{}  thread:{}  branch:{}  [{} | +{} -{}]  {}",
+                                st.worktree.id,
+                                st.worktree.thread_id,
+                                st.worktree.branch,
+                                state,
+                                st.ahead,
+                                st.behind,
+                                st.worktree.worktree_path.display()
+                            );
+                        }
+                    }
+                }
+                WorktreeAction::Create {
+                    thread_id,
+                    repo,
+                    branch,
+                    base,
+                    slug,
+                } => {
+                    let repo_path = match repo {
+                        Some(p) => PathBuf::from(expand_tilde(&p.to_string_lossy())),
+                        None => std::env::current_dir()?,
+                    };
+                    let wt = mgr.create(CreateWorktreeInput {
+                        thread_id: thread_id.clone(),
+                        repo_path,
+                        created_by_handle: ws
+                            .admin_handle
+                            .clone()
+                            .unwrap_or_else(|| "cli".to_string()),
+                        branch: branch.clone(),
+                        base_ref: base.clone(),
+                        slug: slug.clone(),
+                    })?;
+                    println!(
+                        "Worktree {} ready\n  thread: {}\n  branch: {}\n  path:   {}",
+                        wt.id,
+                        wt.thread_id,
+                        wt.branch,
+                        wt.worktree_path.display()
+                    );
+                }
+                WorktreeAction::Status { thread_id } => {
+                    match mgr.status_for_thread(thread_id) {
+                        Some(st) => {
+                            println!(
+                                "id:        {}\nthread:    {}\nrepo:      {}\nbranch:    {}\nbase:      {}\npath:      {}\nexists:    {}\ndirty:     {} modified, {} untracked\ndiverged:  +{} ahead, -{} behind\nmerged:    {}",
+                                st.worktree.id,
+                                st.worktree.thread_id,
+                                st.worktree.repo_root.display(),
+                                st.worktree.branch,
+                                st.worktree.base_ref,
+                                st.worktree.worktree_path.display(),
+                                st.exists_on_disk,
+                                st.dirty_files,
+                                st.untracked_files,
+                                st.ahead,
+                                st.behind,
+                                st.merged
+                            );
+                        }
+                        None => println!("No managed worktree bound to thread '{thread_id}'."),
+                    }
+                }
+                WorktreeAction::Remove {
+                    id_or_thread,
+                    force,
+                    delete_branch,
+                } => {
+                    let removed = mgr.remove(
+                        id_or_thread,
+                        RemoveWorktreeOptions {
+                            force: *force,
+                            delete_branch: *delete_branch,
+                        },
+                    )?;
+                    println!(
+                        "Removed worktree {} (branch {}, path {})",
+                        removed.id,
+                        removed.branch,
+                        removed.worktree_path.display()
+                    );
+                }
+                WorktreeAction::Prune {
+                    all_clean,
+                    older_than_days,
+                } => {
+                    let res = mgr.prune(PruneWorktreesOptions {
+                        merged_only: !*all_clean,
+                        older_than_days: *older_than_days,
+                    })?;
+                    println!(
+                        "Pruned {} worktree(s), {} orphan(s), skipped {} dirty worktree(s).",
+                        res.removed_ids.len(),
+                        res.pruned_orphans,
+                        res.skipped_dirty_ids.len()
+                    );
+                }
+            }
         }
         Commands::Unread { ack, ack_all } => {
             let client = require_client(&cli)?;

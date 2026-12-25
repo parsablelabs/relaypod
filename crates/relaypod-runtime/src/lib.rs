@@ -4,6 +4,7 @@ pub mod rpc_client;
 pub mod supervisor;
 pub mod terminal_fork;
 pub mod terminal_manager;
+pub mod worktree;
 
 use anyhow::{anyhow, Context, Result};
 use relaypod_client::{
@@ -12,8 +13,8 @@ use relaypod_client::{
     WorkspaceEntry, DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS, DEFAULT_PING_INTERVAL,
 };
 use relaypod_core::{
-    ActivityState, AgentConfig, Channel, EffortLevel, PermissionLevel, UnreadItem, WsClientMessage,
-    WsEvent,
+    ActivityState, AgentConfig, Channel, EffortLevel, PermissionLevel, UnreadItem,
+    WsClientMessage, WsEvent,
 };
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::future::Future;
@@ -36,6 +37,11 @@ pub use self::supervisor::{
 pub use self::terminal_fork::{
     build_terminal_fork_command, discover_newest_codex_session_id, fork_terminal_session_to_chat,
     strip_mentions, supports_terminal_fork, ForkBackResult, TerminalForkSpec,
+};
+pub use self::worktree::{
+    detect_git_repo_root, inspect_directory_git, CreateWorktreeInput, DirectoryGitInfo,
+    ManagedWorktree, ManagedWorktreeStatus, PruneWorktreesOptions, PruneWorktreesResult,
+    RemoveWorktreeOptions, WorktreeDiff, WorktreeManager,
 };
 
 pub fn default_config_candidates() -> Vec<PathBuf> {
@@ -463,8 +469,13 @@ pub async fn run_runtime(opts: RuntimeOptions) -> Result<()> {
     let mut join_handles = Vec::with_capacity(total_targets);
     for plan in plans {
         let sessions = SessionStore::load_in(&plan.data_dir);
+        let worktrees = plan.worktrees.clone();
+        worktrees.reconcile();
+        let channel_projects = plan.channel_projects.clone();
         for target in plan.targets {
             let sessions_clone = sessions.clone();
+            let worktrees_clone = worktrees.clone();
+            let channel_projects_clone = channel_projects.clone();
             let rx_clone = shutdown_rx.clone();
             let cancel_rx_clone = cancel_turn_rx.clone();
             let default_workspace = plan.default_workspace.clone();
@@ -472,6 +483,8 @@ pub async fn run_runtime(opts: RuntimeOptions) -> Result<()> {
                 if let Err(err) = watch_single_target(
                     target.clone(),
                     sessions_clone,
+                    worktrees_clone,
+                    channel_projects_clone,
                     default_workspace,
                     None,
                     rx_clone,
@@ -505,6 +518,8 @@ pub(crate) struct ResolvedRuntimePlan {
     pub targets: Vec<ResolvedTarget>,
     pub data_dir: PathBuf,
     pub default_workspace: PathBuf,
+    pub worktrees: WorktreeManager,
+    pub channel_projects: BTreeMap<String, PathBuf>,
 }
 
 pub(crate) fn resolve_plan_for_workspace(
@@ -574,11 +589,35 @@ pub(crate) fn resolve_plan_for_workspace(
         });
     }
 
+    let worktrees = WorktreeManager::for_workspace(ws).unwrap_or_else(|_| {
+        WorktreeManager::new(
+            data_dir.join("worktrees.json"),
+            data_dir.join("worktrees"),
+            ws.runtime.worktrees.resolved_branch_prefix(),
+        )
+    });
+
+    let channel_projects = ws
+        .runtime
+        .channel_projects
+        .iter()
+        .filter_map(|(ch_id, raw_path)| {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((ch_id.clone(), PathBuf::from(expand_tilde(trimmed))))
+            }
+        })
+        .collect();
+
     Ok(ResolvedRuntimePlan {
         workspace_id: ws.id.clone(),
         targets,
         data_dir,
         default_workspace,
+        worktrees,
+        channel_projects,
     })
 }
 
@@ -629,8 +668,14 @@ pub(crate) fn resolve_runtime_plans(opts: &RuntimeOptions) -> Result<Vec<Resolve
                     cooldown_secs: 0,
                     env: BTreeMap::new(),
                 }],
-                data_dir,
+                data_dir: data_dir.clone(),
                 default_workspace,
+                worktrees: WorktreeManager::new(
+                    data_dir.join("worktrees.json"),
+                    data_dir.join("worktrees"),
+                    relaypod_client::DEFAULT_WORKTREE_BRANCH_PREFIX,
+                ),
+                channel_projects: BTreeMap::new(),
             }]);
         }
     }
@@ -1011,9 +1056,37 @@ where
     false
 }
 
+/// Resolves the working directory for a thread in priority order:
+/// 1. Existing managed worktree bound to `thread_id`
+/// 2. Channel's configured project directory
+/// 3. Workspace's configured worktrees directory (created if missing)
+fn resolve_thread_cwd(
+    worktrees: &WorktreeManager,
+    channel_projects: &BTreeMap<String, PathBuf>,
+    channel_id: &str,
+    thread_id: &str,
+) -> (Option<ManagedWorktree>, PathBuf) {
+    let base_cwd = channel_projects
+        .get(channel_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            let root = worktrees.worktrees_root().to_path_buf();
+            let _ = std::fs::create_dir_all(&root);
+            root
+        });
+    if let Some(wt) = worktrees.attach_for_thread(thread_id, &base_cwd) {
+        let path = wt.worktree_path.clone();
+        (Some(wt), path)
+    } else {
+        (None, base_cwd)
+    }
+}
+
 pub(crate) async fn watch_single_target(
     target: ResolvedTarget,
     sessions: SessionStore,
+    worktrees: WorktreeManager,
+    channel_projects: BTreeMap<String, PathBuf>,
     default_workspace: PathBuf,
     reporter: Option<WatcherReporter>,
     mut shutdown_rx: tokio_watch::Receiver<bool>,
@@ -1086,6 +1159,8 @@ pub(crate) async fn watch_single_target(
     let worker_identity_id = me.id.clone();
     let worker_handle = Arc::clone(&live_handle);
     let worker_sessions = sessions.clone();
+    let worker_worktrees = worktrees.clone();
+    let worker_channel_projects = channel_projects.clone();
     let worker_ws_tx = ws_out_tx.clone();
     let worker_approvals = approvals.clone();
     let worker_reporter = reporter.clone();
@@ -1173,10 +1248,32 @@ pub(crate) async fn watch_single_target(
                 }
             };
 
+            let mut dispatch_target = current_target.clone();
+            let (resolved_wt, effective_cwd) = resolve_thread_cwd(
+                &worker_worktrees,
+                &worker_channel_projects,
+                &item.channel_id,
+                item_thread_id,
+            );
+            dispatch_target.cwd = Some(effective_cwd.to_string_lossy().into_owned());
+            let _worktree_turn_lock = if let Some(ref wt) = resolved_wt {
+                if let Some(ref rep) = worker_reporter {
+                    rep.push_log(format!(
+                        "[@{}] using worktree {} ({})",
+                        current_handle,
+                        wt.branch,
+                        wt.worktree_path.display()
+                    ));
+                }
+                Some(worker_worktrees.acquire_turn_lock(&wt.id).await)
+            } else {
+                None
+            };
+
             let dispatch_env = DispatchEnv {
                 adapter,
                 client: &worker_client,
-                target: &current_target,
+                target: &dispatch_target,
                 identity_id: &worker_identity_id,
                 sessions: &worker_sessions,
                 ws_out_tx: &worker_ws_tx,
@@ -1297,7 +1394,8 @@ pub(crate) async fn watch_single_target(
     let status_terminals = Arc::clone(&terminal_manager);
     let status_sessions = sessions.clone();
     let status_me_id = me.id.clone();
-    let status_default_workspace = default_workspace.clone();
+    let status_worktrees = worktrees.clone();
+    let status_channel_projects = channel_projects.clone();
     let status_ws_out_tx = ws_out_tx.clone();
 
     let event_handle = Arc::clone(&live_handle);
@@ -1313,7 +1411,8 @@ pub(crate) async fn watch_single_target(
     let event_sessions = sessions.clone();
     let event_ws_out_tx = ws_out_tx.clone();
     let event_client = client.clone();
-    let event_default_workspace = default_workspace.clone();
+    let event_worktrees = worktrees.clone();
+    let event_channel_projects = channel_projects.clone();
 
     tokio::select! {
         _ = wait_for_shutdown(&mut shutdown_rx) => {}
@@ -1362,21 +1461,14 @@ pub(crate) async fn watch_single_target(
                             .lock()
                             .expect("live_target lock poisoned")
                             .clone();
-                        let restore_default_workspace = status_default_workspace.clone();
+                        let restore_worktrees = status_worktrees.clone();
+                        let restore_channel_projects = status_channel_projects.clone();
                         tokio::spawn(async move {
                             let harness = restore_target
                                 .agent_type
                                 .as_ref()
                                 .map(|at| at.as_str().to_string())
                                 .unwrap_or_default();
-                            let cwd = restore_target
-                                .cwd
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    let _ = std::fs::create_dir_all(&restore_default_workspace);
-                                    restore_default_workspace.to_string_lossy().into_owned()
-                                });
                             for (thread_id, existing_sid, maybe_channel_id) in persisted_terminals {
                                 let terminal_id = format!("{restore_me_id}:{thread_id}");
                                 if restore_terminals.has_session(&terminal_id) {
@@ -1406,6 +1498,13 @@ pub(crate) async fn watch_single_target(
                                         }
                                     },
                                 };
+                                let (_, resolved_cwd) = resolve_thread_cwd(
+                                    &restore_worktrees,
+                                    &restore_channel_projects,
+                                    &channel_id,
+                                    &thread_id,
+                                );
+                                let cwd = resolved_cwd.to_string_lossy().into_owned();
                                 match restore_terminals.open_or_attach(
                                     terminal_id.clone(),
                                     restore_me_id.clone(),
@@ -1582,14 +1681,13 @@ pub(crate) async fn watch_single_target(
                         .as_ref()
                         .map(|at| at.as_str().to_string())
                         .unwrap_or_default();
-                    let cwd = current_target
-                        .cwd
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            let _ = std::fs::create_dir_all(&event_default_workspace);
-                            event_default_workspace.to_string_lossy().into_owned()
-                        });
+                    let (_, resolved_cwd) = resolve_thread_cwd(
+                        &event_worktrees,
+                        &event_channel_projects,
+                        &channel_id,
+                        &thread_id,
+                    );
+                    let cwd = resolved_cwd.to_string_lossy().into_owned();
                     let existing_sid = event_sessions
                         .get(&event_me_id, &thread_id)
                         .filter(|s| !s.trim().is_empty());

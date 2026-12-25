@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use relaypod_client::{
-    add_remote_workspace, create_local_workspace, ensure_default_local_workspace,
-    remove_runtime_agent_token, remove_workspace, set_active_workspace, upsert_runtime_agent_token,
-    RelayPodConfig, RuntimeEndpointInfo, WorkspaceEntry, WorkspaceKind,
+    add_remote_workspace, create_local_workspace, ensure_default_local_workspace, expand_tilde,
+    remove_runtime_agent_token, remove_workspace, set_active_workspace, set_channel_project,
+    update_workspace_worktree_settings, upsert_runtime_agent_token, RelayPodConfig,
+    RuntimeEndpointInfo, WorkspaceEntry, WorkspaceKind, WorktreeSettings,
 };
 use relaypod_core::Store;
 use relaypod_runtime::{
-    detect_installed_harnesses, HarnessStatus, MultiWorkspaceRuntimeManager, RuntimeSnapshot,
+    detect_installed_harnesses, inspect_directory_git, CreateWorktreeInput, DirectoryGitInfo,
+    HarnessStatus, ManagedWorktree, ManagedWorktreeStatus, MultiWorkspaceRuntimeManager,
+    PruneWorktreesOptions, PruneWorktreesResult, RemoveWorktreeOptions, RuntimeSnapshot,
+    WorktreeDiff, WorktreeManager,
 };
 use relaypod_server::{serve_embedded, EmbeddedServerHandle};
 use serde::{Deserialize, Serialize};
@@ -132,6 +136,25 @@ impl DesktopHost {
             },
         );
         Ok(url)
+    }
+
+    async fn reload_runtime_if_running(&self, ws: &WorkspaceEntry) {
+        let should_reload = self
+            .runtime_manager
+            .lock()
+            .ok()
+            .and_then(|mgr| mgr.snapshots().get(&ws.id).map(|s| s.running))
+            .unwrap_or(false);
+        if should_reload {
+            let url = if ws.kind == WorkspaceKind::Local {
+                self.ensure_local_server_running(ws).await.ok()
+            } else {
+                ws.resolved_url()
+            };
+            if let Ok(mut mgr) = self.runtime_manager.lock() {
+                mgr.start_or_reload(&ws.id, url, None);
+            }
+        }
     }
 
     async fn stop_local_server(&self, workspace_id: &str) {
@@ -394,9 +417,296 @@ async fn host_stop_runtime_agent(
     Ok(mgr.stop_target(&workspace_id, &token_name))
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct WorktreeSettingsDto {
+    worktrees_dir: Option<String>,
+    default_worktrees_dir: String,
+    resolved_worktrees_dir: String,
+    branch_prefix: String,
+    auto_prune_merged: bool,
+    auto_prune_after_days: u32,
+}
+
+impl WorktreeSettingsDto {
+    fn from_workspace(ws: &WorkspaceEntry) -> Result<Self, String> {
+        let default_dir = ws
+            .default_worktrees_dir()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        let resolved_dir = ws
+            .resolved_worktrees_dir()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            worktrees_dir: ws.runtime.worktrees.worktrees_dir.clone(),
+            default_worktrees_dir: default_dir,
+            resolved_worktrees_dir: resolved_dir,
+            branch_prefix: ws.runtime.worktrees.resolved_branch_prefix(),
+            auto_prune_merged: ws.runtime.worktrees.resolved_auto_prune_merged(),
+            auto_prune_after_days: ws.runtime.worktrees.resolved_auto_prune_after_days(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateWorktreeSettingsInput {
+    worktrees_dir: Option<String>,
+    branch_prefix: Option<String>,
+    auto_prune_merged: Option<bool>,
+    auto_prune_after_days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWorktreeDtoInput {
+    thread_id: String,
+    repo_path: Option<String>,
+    branch: Option<String>,
+    base_ref: Option<String>,
+    slug: Option<String>,
+    carry_changes: Option<bool>,
+}
+
+fn load_workspace_entry(workspace_id: &str) -> Result<WorkspaceEntry, String> {
+    let (_, cfg, _) =
+        ensure_default_local_workspace(None, None, None).map_err(|e| e.to_string())?;
+    cfg.get_workspace(workspace_id)
+        .cloned()
+        .ok_or_else(|| format!("workspace '{workspace_id}' not found"))
+}
+
 #[tauri::command]
 async fn host_detect_installed_harnesses() -> Result<Vec<HarnessStatus>, String> {
     Ok(detect_installed_harnesses())
+}
+
+#[tauri::command]
+async fn host_get_worktree_settings(workspace_id: String) -> Result<WorktreeSettingsDto, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    WorktreeSettingsDto::from_workspace(&ws)
+}
+
+#[tauri::command]
+async fn host_update_worktree_settings(
+    host: State<'_, Arc<DesktopHost>>,
+    workspace_id: String,
+    input: UpdateWorktreeSettingsInput,
+) -> Result<WorktreeSettingsDto, String> {
+    let settings = WorktreeSettings {
+        worktrees_dir: input.worktrees_dir,
+        branch_prefix: input.branch_prefix,
+        auto_prune_merged: input.auto_prune_merged,
+        auto_prune_after_days: input.auto_prune_after_days,
+    };
+    let updated = update_workspace_worktree_settings(None, Some(&workspace_id), settings)
+        .map_err(|e| e.to_string())?;
+    host.reload_runtime_if_running(&updated).await;
+    WorktreeSettingsDto::from_workspace(&updated)
+}
+
+#[tauri::command]
+async fn host_list_worktrees(workspace_id: String) -> Result<Vec<ManagedWorktreeStatus>, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
+    Ok(mgr.list_statuses())
+}
+
+#[tauri::command]
+async fn host_create_worktree(
+    workspace_id: String,
+    input: CreateWorktreeDtoInput,
+) -> Result<ManagedWorktree, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
+    let repo_path = match input.repo_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => PathBuf::from(expand_tilde(raw)),
+        None => ws
+            .default_agent_workspace_dir()
+            .map_err(|e| e.to_string())?,
+    };
+    let req = CreateWorktreeInput {
+        thread_id: input.thread_id,
+        repo_path,
+        created_by_handle: ws
+            .admin_handle
+            .clone()
+            .unwrap_or_else(|| "human".to_string()),
+        branch: input.branch,
+        base_ref: input.base_ref,
+        slug: input.slug,
+    };
+    if input.carry_changes.unwrap_or(false) {
+        mgr.handoff(req, true).map_err(|e| e.to_string())
+    } else {
+        mgr.create(req).map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn host_get_worktree_diff(
+    workspace_id: String,
+    id_or_thread: String,
+) -> Result<WorktreeDiff, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
+    mgr.diff(&id_or_thread).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn host_remove_worktree(
+    workspace_id: String,
+    id_or_thread: String,
+    force: bool,
+    delete_branch: bool,
+) -> Result<ManagedWorktree, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
+    mgr.remove(
+        &id_or_thread,
+        RemoveWorktreeOptions {
+            force,
+            delete_branch,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn host_prune_worktrees(
+    workspace_id: String,
+    merged_only: bool,
+    older_than_days: u32,
+) -> Result<PruneWorktreesResult, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
+    mgr.prune(PruneWorktreesOptions {
+        merged_only,
+        older_than_days,
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn host_open_worktree_in(path: String, target: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        match target.as_str() {
+            "terminal" => {
+                cmd.args(["-a", "Terminal", trimmed]);
+            }
+            "editor" => {
+                // Prefer VS Code / Cursor if installed, otherwise default app
+                if std::process::Command::new("code")
+                    .arg(trimmed)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                cmd.arg(trimmed);
+            }
+            _ => {
+                cmd.arg(trimmed);
+            }
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = target;
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        std::process::Command::new("explorer")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn host_get_channel_projects(
+    workspace_id: String,
+) -> Result<BTreeMap<String, String>, String> {
+    let ws = load_workspace_entry(&workspace_id)?;
+    Ok(ws.runtime.channel_projects)
+}
+
+#[tauri::command]
+async fn host_set_channel_project(
+    host: State<'_, Arc<DesktopHost>>,
+    workspace_id: String,
+    channel_id: String,
+    project_path: Option<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let updated = set_channel_project(None, Some(&workspace_id), &channel_id, project_path.as_deref())
+        .map_err(|e| e.to_string())?;
+    host.reload_runtime_if_running(&updated).await;
+    Ok(updated.runtime.channel_projects)
+}
+
+#[tauri::command]
+async fn host_inspect_directory_git(path: String) -> Result<DirectoryGitInfo, String> {
+    let expanded = PathBuf::from(expand_tilde(path.trim()));
+    Ok(inspect_directory_git(&expanded))
+}
+
+#[tauri::command]
+async fn host_pick_directory(default_path: Option<String>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = match default_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => {
+                let expanded = expand_tilde(p).replace('"', "\\\"");
+                format!(
+                    "try\nPOSIX path of (choose folder with prompt \"Choose RelayPod Worktrees Directory\" default location (POSIX file \"{expanded}\"))\non error\nPOSIX path of (choose folder with prompt \"Choose RelayPod Worktrees Directory\")\nend try"
+                )
+            }
+            None => "POSIX path of (choose folder with prompt \"Choose RelayPod Worktrees Directory\")".to_string(),
+        };
+        let output = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            // User cancelled dialog
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(chosen))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = default_path;
+        Ok(None)
+    }
 }
 
 fn main() {
@@ -433,6 +743,18 @@ fn main() {
             host_stop_runtime,
             host_stop_runtime_agent,
             host_detect_installed_harnesses,
+            host_get_worktree_settings,
+            host_update_worktree_settings,
+            host_list_worktrees,
+            host_create_worktree,
+            host_get_worktree_diff,
+            host_remove_worktree,
+            host_prune_worktrees,
+            host_open_worktree_in,
+            host_get_channel_projects,
+            host_set_channel_project,
+            host_inspect_directory_git,
+            host_pick_directory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RelayPod desktop application");

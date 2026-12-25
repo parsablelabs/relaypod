@@ -1,11 +1,17 @@
-import { Globe, Laptop, Plus } from "lucide-react";
+import { Globe, Laptop, Plus, Settings } from "lucide-react";
 import { useRelayPod } from "../context.js";
 
 interface WorkspaceRailProps {
   readonly onOpenAddWorkspace: () => void;
+  readonly settingsOpen: boolean;
+  readonly onToggleSettings: () => void;
 }
 
-export function WorkspaceRail({ onOpenAddWorkspace }: WorkspaceRailProps) {
+export function WorkspaceRail({
+  onOpenAddWorkspace,
+  settingsOpen,
+  onToggleSettings,
+}: WorkspaceRailProps) {
   const { workspaces, activeWorkspace, selectWorkspace } = useRelayPod();
 
   return (
@@ -50,6 +56,19 @@ export function WorkspaceRail({ onOpenAddWorkspace }: WorkspaceRailProps) {
         className="mt-1 flex h-10 w-10 items-center justify-center rounded-xl border border-dashed border-zinc-700 text-zinc-400 transition-colors hover:border-zinc-500 hover:bg-zinc-900 hover:text-zinc-100"
       >
         <Plus className="h-4 w-4" />
+      </button>
+
+      <button
+        type="button"
+        title="Settings"
+        onClick={onToggleSettings}
+        className={`mt-auto flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
+          settingsOpen
+            ? "border-blue-500/80 bg-blue-500/15 text-blue-200"
+            : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
+        }`}
+      >
+        <Settings className="h-4 w-4" />
       </button>
     </aside>
   );

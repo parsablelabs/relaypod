@@ -473,6 +473,9 @@ impl RuntimeSupervisor {
             .clone()
             .unwrap_or_else(|| SessionStore::load_in(&plan.data_dir));
         self.sessions = Some(sessions.clone());
+        let worktrees = plan.worktrees.clone();
+        worktrees.reconcile();
+        let channel_projects = plan.channel_projects.clone();
 
         info!(
             workspace = %plan.workspace_id,
@@ -485,6 +488,8 @@ impl RuntimeSupervisor {
             let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
             let (cancel_turn_tx, cancel_turn_rx) = tokio_watch::channel(0u64);
             let sessions_clone = sessions.clone();
+            let worktrees_clone = worktrees.clone();
+            let channel_projects_clone = channel_projects.clone();
             let default_workspace = plan.default_workspace.clone();
             let rep_clone = reporter.clone();
             let label = target.label.clone();
@@ -493,6 +498,8 @@ impl RuntimeSupervisor {
                 if let Err(err) = watch_single_target(
                     target,
                     sessions_clone,
+                    worktrees_clone,
+                    channel_projects_clone,
                     default_workspace,
                     Some(rep_clone.clone()),
                     shutdown_rx,

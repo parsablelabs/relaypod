@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  Archive,
   Check,
   Hash,
   MessageSquare,
@@ -18,6 +19,7 @@ import {
   AgentStreamCard,
   AgentStreamPreview,
 } from "./components/AgentStreamCard.js";
+import { ChannelSettingsModal } from "./components/ChannelSettingsModal.js";
 import { Composer } from "./components/Composer.js";
 import { MessageBody } from "./components/MessageBody.js";
 import {
@@ -25,6 +27,7 @@ import {
   type MessageContextMenuState,
 } from "./components/MessageContextMenu.js";
 import { RuntimeDrawer } from "./components/RuntimeDrawer.js";
+import { SettingsPage } from "./components/SettingsPage.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { TerminalPanel } from "./components/TerminalPanel.js";
 import { ThreadDrawer } from "./components/ThreadDrawer.js";
@@ -60,10 +63,13 @@ function RelayPodShell() {
 
   const [showUnread, setShowUnread] = useState(false);
   const [showRuntime, setShowRuntime] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
   const [showAgentModal, setShowAgentModal] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Identity | null>(null);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
+  const [editingChannelSettings, setEditingChannelSettings] =
+    useState<Channel | null>(null);
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelDesc, setNewChannelDesc] = useState("");
   const [deletingChannel, setDeletingChannel] = useState<Channel | null>(null);
@@ -218,11 +224,15 @@ function RelayPodShell() {
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
-      <WorkspaceRail onOpenAddWorkspace={() => setShowWorkspaceModal(true)} />
+      <WorkspaceRail
+        onOpenAddWorkspace={() => setShowWorkspaceModal(true)}
+        settingsOpen={showSettings}
+        onToggleSettings={() => setShowSettings((v) => !v)}
+      />
 
       <Sidebar
         onOpenCreateChannel={() => setShowCreateChannel(true)}
-        onDeleteChannel={(ch) => setDeletingChannel(ch)}
+        onOpenChannelSettings={(ch) => setEditingChannelSettings(ch)}
         onOpenCreateAgent={() => {
           setEditingAgent(null);
           setShowAgentModal(true);
@@ -727,6 +737,17 @@ function RelayPodShell() {
 
       <RuntimeDrawer open={showRuntime} onClose={() => setShowRuntime(false)} />
 
+      <SettingsPage
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
+      />
+
+      <ChannelSettingsModal
+        channel={editingChannelSettings}
+        onArchiveChannel={(ch) => setDeletingChannel(ch)}
+        onClose={() => setEditingChannelSettings(null)}
+      />
+
       <MessageContextMenu
         menu={contextMenu}
         onClose={() => setContextMenu(null)}
@@ -761,12 +782,12 @@ function RelayPodShell() {
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2">
-                <Trash2 className="h-4 w-4 shrink-0 text-red-400" />
+                <Archive className="h-4 w-4 shrink-0 text-red-400" />
                 <h2
                   id="delete-channel-title"
                   className="text-sm font-semibold text-zinc-100"
                 >
-                  Delete #{deletingChannel.name}?
+                  Archive #{deletingChannel.name}?
                 </h2>
               </div>
               <button
@@ -779,9 +800,9 @@ function RelayPodShell() {
               </button>
             </div>
             <p className="text-xs leading-relaxed text-zinc-400">
-              If this channel has no messages, it will be permanently removed
-              from the database. If it contains messages, it will be archived
-              and hidden from the UI while preserving its history.
+              If this channel contains messages, it will be archived and hidden
+              from the sidebar while preserving its history. If it has no
+              messages, it will be removed.
             </p>
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
@@ -798,7 +819,7 @@ function RelayPodShell() {
                 onClick={() => void handleConfirmDeleteChannel()}
                 className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
               >
-                {isDeletingChannel ? "Deleting…" : "Delete channel"}
+                {isDeletingChannel ? "Archiving…" : "Archive channel"}
               </button>
             </div>
           </div>

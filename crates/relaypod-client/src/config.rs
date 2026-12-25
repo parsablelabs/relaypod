@@ -81,6 +81,59 @@ pub enum WorkspaceKind {
     Remote,
 }
 
+pub const DEFAULT_WORKTREE_BRANCH_PREFIX: &str = "rp/";
+pub const DEFAULT_WORKTREE_AUTO_PRUNE_DAYS: u32 = 7;
+
+/// Per-workspace Git worktree settings persisted under `runtime.worktrees` in `config.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSettings {
+    /// Custom root directory for managed worktrees (supports `~` expansion).
+    /// When omitted or empty, defaults to `<workspace_data_dir>/worktrees`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktrees_dir: Option<String>,
+    /// Branch prefix for managed worktree branches (defaults to `rp/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<String>,
+    /// Whether to automatically prune clean, merged worktrees after `auto_prune_after_days`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_prune_merged: Option<bool>,
+    /// Idle age threshold (in days) before merged worktrees are eligible for auto-pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_prune_after_days: Option<u32>,
+}
+
+impl WorktreeSettings {
+    pub fn is_empty(&self) -> bool {
+        self.worktrees_dir.is_none()
+            && self.branch_prefix.is_none()
+            && self.auto_prune_merged.is_none()
+            && self.auto_prune_after_days.is_none()
+    }
+
+    pub fn resolved_branch_prefix(&self) -> String {
+        let raw = self
+            .branch_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_WORKTREE_BRANCH_PREFIX);
+        if raw.ends_with('/') {
+            raw.to_string()
+        } else {
+            format!("{raw}/")
+        }
+    }
+
+    pub fn resolved_auto_prune_merged(&self) -> bool {
+        self.auto_prune_merged.unwrap_or(false)
+    }
+
+    pub fn resolved_auto_prune_after_days(&self) -> u32 {
+        self.auto_prune_after_days
+            .unwrap_or(DEFAULT_WORKTREE_AUTO_PRUNE_DAYS)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRuntimeConfig {
     #[serde(default = "default_true")]
@@ -94,6 +147,11 @@ pub struct WorkspaceRuntimeConfig {
     pub max_consecutive_agent_turns: Option<usize>,
     #[serde(default)]
     pub agent_tokens: BTreeMap<String, String>,
+    /// Per-channel local project / working directory mapping (`channel_id -> path`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_projects: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "WorktreeSettings::is_empty")]
+    pub worktrees: WorktreeSettings,
 }
 
 fn default_true() -> bool {
@@ -111,6 +169,8 @@ impl Default for WorkspaceRuntimeConfig {
             global_max_sessions: Some(10),
             max_consecutive_agent_turns: Some(DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS),
             agent_tokens: BTreeMap::new(),
+            channel_projects: BTreeMap::new(),
+            worktrees: WorktreeSettings::default(),
         }
     }
 }
@@ -122,6 +182,8 @@ impl WorkspaceRuntimeConfig {
             global_max_sessions: Some(10),
             max_consecutive_agent_turns: Some(DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS),
             agent_tokens: BTreeMap::new(),
+            channel_projects: BTreeMap::new(),
+            worktrees: WorktreeSettings::default(),
         }
     }
 
@@ -187,6 +249,24 @@ impl WorkspaceEntry {
 
     pub fn default_agent_workspace_dir(&self) -> Result<PathBuf> {
         Ok(self.resolved_data_dir()?.join("workspace"))
+    }
+
+    pub fn default_worktrees_dir(&self) -> Result<PathBuf> {
+        Ok(self.resolved_data_dir()?.join("worktrees"))
+    }
+
+    pub fn resolved_worktrees_dir(&self) -> Result<PathBuf> {
+        if let Some(ref custom) = self.runtime.worktrees.worktrees_dir {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(expand_tilde(trimmed)));
+            }
+        }
+        self.default_worktrees_dir()
+    }
+
+    pub fn worktrees_registry_path(&self) -> Result<PathBuf> {
+        Ok(self.resolved_data_dir()?.join("worktrees.json"))
     }
 
     pub fn runtime_info_path(&self) -> Result<PathBuf> {
@@ -865,6 +945,75 @@ pub fn upsert_runtime_agent_token(
         .insert(token_name.to_string(), token.to_string());
     save_config_file(&cfg_path, &cfg)?;
     Ok(cfg_path)
+}
+
+/// Updates `runtime.worktrees` settings for `workspace_id` and persists `config.yaml`.
+pub fn update_workspace_worktree_settings(
+    config_path: Option<&Path>,
+    workspace_id: Option<&str>,
+    settings: WorktreeSettings,
+) -> Result<WorkspaceEntry> {
+    let (cfg_path, mut cfg, _) = ensure_default_local_workspace(config_path, None, None)?;
+    let target_id = workspace_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cfg.active_workspace.clone());
+    let ws = cfg.get_workspace_mut(&target_id).ok_or_else(|| {
+        anyhow!(
+            "workspace '{target_id}' not found in {}",
+            cfg_path.display()
+        )
+    })?;
+    // Normalize empty strings to None so defaults take over cleanly.
+    let normalized = WorktreeSettings {
+        worktrees_dir: settings
+            .worktrees_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        branch_prefix: settings
+            .branch_prefix
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        auto_prune_merged: settings.auto_prune_merged,
+        auto_prune_after_days: settings.auto_prune_after_days,
+    };
+    ws.runtime.worktrees = normalized;
+    let updated = ws.clone();
+    save_config_file(&cfg_path, &cfg)?;
+    Ok(updated)
+}
+
+/// Sets or clears the local project working directory mapped to `channel_id` for `workspace_id`.
+pub fn set_channel_project(
+    config_path: Option<&Path>,
+    workspace_id: Option<&str>,
+    channel_id: &str,
+    project_path: Option<&str>,
+) -> Result<WorkspaceEntry> {
+    let (cfg_path, mut cfg, _) = ensure_default_local_workspace(config_path, None, None)?;
+    let target_id = workspace_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cfg.active_workspace.clone());
+    let ws = cfg.get_workspace_mut(&target_id).ok_or_else(|| {
+        anyhow!(
+            "workspace '{target_id}' not found in {}",
+            cfg_path.display()
+        )
+    })?;
+
+    match project_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => {
+            ws.runtime
+                .channel_projects
+                .insert(channel_id.to_string(), path.to_string());
+        }
+        None => {
+            ws.runtime.channel_projects.remove(channel_id);
+        }
+    }
+
+    let updated = ws.clone();
+    save_config_file(&cfg_path, &cfg)?;
+    Ok(updated)
 }
 
 /// Removes a local agent token from `runtime.agent_tokens` for `workspace_id`.

@@ -61,7 +61,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
   const [runLocally, setRunLocally] = useState(true);
   const [allowRemoteTerminal, setAllowRemoteTerminal] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [cwd, setCwd] = useState("");
   const [args, setArgs] = useState("");
   const [prompt, setPrompt] = useState("");
   const [saving, setSaving] = useState(false);
@@ -84,7 +83,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
       setEffort(cfg?.effort ?? "medium");
       setPermissionLevel(cfg?.permission_level ?? "auto_edit");
       setAllowRemoteTerminal(Boolean(cfg?.allow_remote_terminal));
-      setCwd(cfg?.cwd ?? "");
       setArgs(cfg?.args ?? "");
       setPrompt(cfg?.prompt ?? "");
       setRunLocally(false);
@@ -100,7 +98,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
       setEffort(entry?.models[0]?.defaultEffort ?? "medium");
       setPermissionLevel("auto_edit");
       setAllowRemoteTerminal(false);
-      setCwd("");
       setArgs("");
       setPrompt("");
       setRunLocally(activeWorkspace?.kind === "local");
@@ -148,7 +145,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
         effort: supportedEfforts.length > 0 ? effort : null,
         permission_level: permissionLevel,
         description: description.trim() || null,
-        cwd: cwd.trim() || null,
         args: args.trim() || null,
         prompt: prompt.trim() || null,
         allow_remote_terminal: allowRemoteTerminal,
@@ -424,18 +420,6 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
                   disabled={isReadOnly}
                   className="mt-3 space-y-3 disabled:opacity-75"
                 >
-                  <div>
-                    <label className="mb-1 block text-xs text-zinc-400">
-                      Working directory (cwd)
-                    </label>
-                    <input
-                      type="text"
-                      value={cwd}
-                      onChange={(e) => setCwd(e.target.value)}
-                      placeholder="Defaults to workspace/"
-                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
-                    />
-                  </div>
                   <div>
                     <label className="mb-1 block text-xs text-zinc-400">
                       Extra CLI args

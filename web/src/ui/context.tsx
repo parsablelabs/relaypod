@@ -17,25 +17,33 @@ import {
   type CreateChannelInput,
   type CreateIdentityInput,
   type CreateLocalWorkspaceInput,
+  type CreateWorktreeInput,
+  type DirectoryGitInfo,
   emptyWorkspaceStoreState,
   type HarnessWithAvailability,
   HostApi,
   type HostCapabilities,
   makeBrowserHostLayer,
   makeTauriHostLayer,
+  type ManagedWorktree,
+  type ManagedWorktreeStatus,
   type Message,
   mergeHarnessAvailability,
+  type PruneWorktreesResult,
   type RuntimeSnapshot,
   setDraft,
   type TerminalSessionSummary,
   threadDraftKey,
   type UpdateIdentityInput,
+  type UpdateWorktreeSettingsInput,
   WorkspaceApi,
   WorkspaceApiLive,
   type WorkspaceEndpoint,
   type WorkspaceList,
   type WorkspaceStoreState,
   type WorkspaceSummary,
+  type WorktreeDiff,
+  type WorktreeSettingsDto,
 } from "../api/index.js";
 
 function isTauriRuntime(): boolean {
@@ -74,6 +82,9 @@ export interface RelayPodContextValue {
   readonly focusedMessage: FocusedMessageTarget | null;
   readonly runtimeSnapshots: Readonly<Record<string, RuntimeSnapshot>>;
   readonly harnesses: ReadonlyArray<HarnessWithAvailability>;
+  readonly worktrees: ReadonlyArray<ManagedWorktreeStatus>;
+  readonly worktreeSettings: WorktreeSettingsDto | null;
+  readonly channelProjects: Readonly<Record<string, string>>;
   readonly terminalSessions: ReadonlyArray<TerminalSessionSummary>;
   readonly activeTerminalId: string | null;
   readonly terminalPanelOpen: boolean;
@@ -129,6 +140,33 @@ export interface RelayPodContextValue {
     tokenName: string,
   ) => Promise<void>;
   readonly refreshRuntimeSnapshots: () => Promise<void>;
+  readonly refreshWorktrees: () => Promise<void>;
+  readonly refreshWorktreeSettings: () => Promise<void>;
+  readonly updateWorktreeSettings: (
+    input: UpdateWorktreeSettingsInput,
+  ) => Promise<WorktreeSettingsDto>;
+  readonly createWorktree: (
+    input: CreateWorktreeInput,
+  ) => Promise<ManagedWorktree>;
+  readonly getWorktreeDiff: (idOrThread: string) => Promise<WorktreeDiff>;
+  readonly removeWorktree: (
+    idOrThread: string,
+    opts?: { force?: boolean; deleteBranch?: boolean },
+  ) => Promise<ManagedWorktree>;
+  readonly pruneWorktrees: (opts?: {
+    mergedOnly?: boolean;
+    olderThanDays?: number;
+  }) => Promise<PruneWorktreesResult>;
+  readonly openWorktreeIn: (
+    path: string,
+    target: "terminal" | "editor" | "finder",
+  ) => Promise<void>;
+  readonly setChannelProject: (
+    channelId: string,
+    projectPath: string | null,
+  ) => Promise<void>;
+  readonly inspectDirectoryGit: (path: string) => Promise<DirectoryGitInfo>;
+  readonly pickDirectory: (defaultPath?: string) => Promise<string | null>;
   readonly forkSessionToTerminal: (input: {
     readonly channelId: string;
     readonly threadId: string;
@@ -170,6 +208,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     localWorkspaces: isTauriRuntime(),
     agentRuntime: isTauriRuntime(),
     harnessDetection: isTauriRuntime(),
+    worktrees: isTauriRuntime(),
   });
   const [workspaces, setWorkspaces] = useState<WorkspaceList>({
     active_workspace: "",
@@ -192,6 +231,14 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   const [harnesses, setHarnesses] = useState<
     ReadonlyArray<HarnessWithAvailability>
   >(() => mergeHarnessAvailability([]));
+  const [worktrees, setWorktrees] = useState<
+    ReadonlyArray<ManagedWorktreeStatus>
+  >([]);
+  const [worktreeSettings, setWorktreeSettings] =
+    useState<WorktreeSettingsDto | null>(null);
+  const [channelProjects, setChannelProjects] = useState<
+    Readonly<Record<string, string>>
+  >({});
   const [terminalSessions, setTerminalSessions] = useState<
     ReadonlyArray<TerminalSessionSummary>
   >([]);
@@ -1002,6 +1049,200 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const refreshWorktrees = useCallback(async () => {
+    const wsId = activeWorkspace?.id;
+    if (!wsId || !capabilities.worktrees) {
+      setWorktrees([]);
+      return;
+    }
+    try {
+      const list = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.listWorktrees(wsId)),
+      );
+      setWorktrees(list);
+    } catch {
+      // ignore transient host errors
+    }
+  }, [activeWorkspace?.id, capabilities.worktrees, runtime]);
+
+  const refreshWorktreeSettings = useCallback(async () => {
+    const wsId = activeWorkspace?.id;
+    if (!wsId || !capabilities.worktrees) {
+      setWorktreeSettings(null);
+      return;
+    }
+    try {
+      const cfg = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.getWorktreeSettings(wsId)),
+      );
+      setWorktreeSettings(cfg);
+    } catch {
+      // ignore
+    }
+  }, [activeWorkspace?.id, capabilities.worktrees, runtime]);
+
+  const refreshChannelProjects = useCallback(async () => {
+    const wsId = activeWorkspace?.id;
+    if (!wsId || !capabilities.worktrees) {
+      setChannelProjects({});
+      return;
+    }
+    try {
+      const map = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.getChannelProjects(wsId)),
+      );
+      setChannelProjects(map);
+    } catch {
+      // ignore
+    }
+  }, [activeWorkspace?.id, capabilities.worktrees, runtime]);
+
+  useEffect(() => {
+    void refreshWorktrees();
+    void refreshWorktreeSettings();
+    void refreshChannelProjects();
+  }, [
+    activeWorkspace?.id,
+    refreshWorktrees,
+    refreshWorktreeSettings,
+    refreshChannelProjects,
+  ]);
+
+  const updateWorktreeSettings = useCallback(
+    async (input: UpdateWorktreeSettingsInput): Promise<WorktreeSettingsDto> => {
+      const wsId = activeWorkspace?.id;
+      if (!wsId) {
+        throw new Error("No active workspace");
+      }
+      const updated = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) =>
+          host.updateWorktreeSettings(wsId, input),
+        ),
+      );
+      setWorktreeSettings(updated);
+      return updated;
+    },
+    [activeWorkspace?.id, runtime],
+  );
+
+  const createWorktree = useCallback(
+    async (input: CreateWorktreeInput): Promise<ManagedWorktree> => {
+      const wsId = activeWorkspace?.id;
+      if (!wsId) {
+        throw new Error("No active workspace");
+      }
+      const created = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.createWorktree(wsId, input)),
+      );
+      await refreshWorktrees();
+      return created;
+    },
+    [activeWorkspace?.id, refreshWorktrees, runtime],
+  );
+
+  const getWorktreeDiff = useCallback(
+    async (idOrThread: string): Promise<WorktreeDiff> => {
+      const wsId = activeWorkspace?.id;
+      if (!wsId) {
+        throw new Error("No active workspace");
+      }
+      return runtime.runPromise(
+        Effect.flatMap(HostApi, (host) =>
+          host.getWorktreeDiff(wsId, idOrThread),
+        ),
+      );
+    },
+    [activeWorkspace?.id, runtime],
+  );
+
+  const removeWorktree = useCallback(
+    async (
+      idOrThread: string,
+      opts?: { force?: boolean; deleteBranch?: boolean },
+    ): Promise<ManagedWorktree> => {
+      const wsId = activeWorkspace?.id;
+      if (!wsId) {
+        throw new Error("No active workspace");
+      }
+      const removed = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) =>
+          host.removeWorktree(wsId, idOrThread, opts),
+        ),
+      );
+      await refreshWorktrees();
+      return removed;
+    },
+    [activeWorkspace?.id, refreshWorktrees, runtime],
+  );
+
+  const pruneWorktrees = useCallback(
+    async (opts?: {
+      mergedOnly?: boolean;
+      olderThanDays?: number;
+    }): Promise<PruneWorktreesResult> => {
+      const wsId = activeWorkspace?.id;
+      if (!wsId) {
+        throw new Error("No active workspace");
+      }
+      const res = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.pruneWorktrees(wsId, opts)),
+      );
+      await refreshWorktrees();
+      return res;
+    },
+    [activeWorkspace?.id, refreshWorktrees, runtime],
+  );
+
+  const openWorktreeIn = useCallback(
+    async (
+      path: string,
+      target: "terminal" | "editor" | "finder",
+    ): Promise<void> => {
+      await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.openWorktreeIn(path, target)),
+      );
+    },
+    [runtime],
+  );
+
+  const setChannelProject = useCallback(
+    async (channelId: string, projectPath: string | null): Promise<void> => {
+      const wsId = activeWorkspace?.id;
+      if (!wsId) {
+        throw new Error("No active workspace");
+      }
+      const next = await runtime.runPromise(
+        Effect.flatMap(HostApi, (host) =>
+          host.setChannelProject(wsId, channelId, projectPath),
+        ),
+      );
+      setChannelProjects(next);
+    },
+    [activeWorkspace?.id, runtime],
+  );
+
+  const inspectDirectoryGit = useCallback(
+    async (path: string): Promise<DirectoryGitInfo> => {
+      return runtime.runPromise(
+        Effect.flatMap(HostApi, (host) => host.inspectDirectoryGit(path)),
+      );
+    },
+    [runtime],
+  );
+
+  const pickDirectory = useCallback(
+    async (defaultPath?: string): Promise<string | null> => {
+      try {
+        return await runtime.runPromise(
+          Effect.flatMap(HostApi, (host) => host.pickDirectory(defaultPath)),
+        );
+      } catch {
+        return null;
+      }
+    },
+    [runtime],
+  );
+
   const value = useMemo<RelayPodContextValue>(
     () => ({
       capabilities,
@@ -1014,6 +1255,9 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       focusedMessage,
       runtimeSnapshots,
       harnesses,
+      worktrees,
+      worktreeSettings,
+      channelProjects,
       terminalSessions,
       activeTerminalId,
       terminalPanelOpen,
@@ -1044,6 +1288,17 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       stopRuntime,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
+      refreshWorktrees,
+      refreshWorktreeSettings,
+      updateWorktreeSettings,
+      createWorktree,
+      getWorktreeDiff,
+      removeWorktree,
+      pruneWorktrees,
+      openWorktreeIn,
+      setChannelProject,
+      inspectDirectoryGit,
+      pickDirectory,
       forkSessionToTerminal,
       switchTerminalToChat,
       openTerminalTab,
@@ -1066,6 +1321,9 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       focusedMessage,
       runtimeSnapshots,
       harnesses,
+      worktrees,
+      worktreeSettings,
+      channelProjects,
       terminalSessions,
       activeTerminalId,
       terminalPanelOpen,
@@ -1095,6 +1353,17 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       stopRuntime,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
+      refreshWorktrees,
+      refreshWorktreeSettings,
+      updateWorktreeSettings,
+      createWorktree,
+      getWorktreeDiff,
+      removeWorktree,
+      pruneWorktrees,
+      openWorktreeIn,
+      setChannelProject,
+      inspectDirectoryGit,
+      pickDirectory,
       forkSessionToTerminal,
       switchTerminalToChat,
       openTerminalTab,

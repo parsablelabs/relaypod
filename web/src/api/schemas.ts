@@ -410,5 +410,65 @@ export const HostCapabilitiesSchema = Schema.Struct({
   localWorkspaces: Schema.Boolean,
   agentRuntime: Schema.Boolean,
   harnessDetection: Schema.Boolean,
+  worktrees: Schema.optionalWith(Schema.Boolean, { default: () => false }),
 });
 export type HostCapabilities = typeof HostCapabilitiesSchema.Type;
+
+export const WorktreeSettingsDtoSchema = Schema.Struct({
+  worktrees_dir: Schema.NullOr(Schema.String),
+  default_worktrees_dir: Schema.String,
+  resolved_worktrees_dir: Schema.String,
+  branch_prefix: Schema.String,
+  auto_prune_merged: Schema.Boolean,
+  auto_prune_after_days: Schema.Number,
+});
+export type WorktreeSettingsDto = typeof WorktreeSettingsDtoSchema.Type;
+
+export const ManagedWorktreeSchema = Schema.Struct({
+  id: Schema.String,
+  thread_id: Schema.String,
+  repo_root: Schema.String,
+  repo_name: Schema.String,
+  worktree_path: Schema.String,
+  branch: Schema.String,
+  base_ref: Schema.String,
+  created_by_handle: Schema.String,
+  created_at: Schema.Number,
+  last_used_at: Schema.Number,
+});
+export type ManagedWorktree = typeof ManagedWorktreeSchema.Type;
+
+export const ManagedWorktreeStatusSchema = Schema.Struct({
+  worktree: ManagedWorktreeSchema,
+  exists_on_disk: Schema.Boolean,
+  dirty_files: Schema.Number,
+  untracked_files: Schema.Number,
+  ahead: Schema.Number,
+  behind: Schema.Number,
+  merged: Schema.Boolean,
+});
+export type ManagedWorktreeStatus = typeof ManagedWorktreeStatusSchema.Type;
+
+export const WorktreeDiffSchema = Schema.Struct({
+  worktree_id: Schema.String,
+  branch: Schema.String,
+  stat: Schema.String,
+  diff: Schema.String,
+  dirty_files: Schema.Number,
+});
+export type WorktreeDiff = typeof WorktreeDiffSchema.Type;
+
+export const PruneWorktreesResultSchema = Schema.Struct({
+  removed_ids: Schema.Array(Schema.String),
+  skipped_dirty_ids: Schema.Array(Schema.String),
+  pruned_orphans: Schema.Number,
+});
+export type PruneWorktreesResult = typeof PruneWorktreesResultSchema.Type;
+
+export const DirectoryGitInfoSchema = Schema.Struct({
+  is_git_repo: Schema.Boolean,
+  repo_name: Schema.NullOr(Schema.String),
+  branch: Schema.NullOr(Schema.String),
+  dirty_files: Schema.Number,
+});
+export type DirectoryGitInfo = typeof DirectoryGitInfoSchema.Type;

@@ -1,10 +1,10 @@
-import { Bot, Hash, Inbox, Plus, Trash2, User } from "lucide-react";
+import { Bot, FolderGit2, Hash, Inbox, Plus, Settings, User } from "lucide-react";
 import type { Channel, Identity } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
 
 interface SidebarProps {
   readonly onOpenCreateChannel: () => void;
-  readonly onDeleteChannel: (channel: Channel) => void;
+  readonly onOpenChannelSettings: (channel: Channel) => void;
   readonly onOpenCreateAgent: () => void;
   readonly onEditAgent: (identity: Identity) => void;
   readonly onSelectChannel: (channelId: string) => void;
@@ -14,14 +14,15 @@ interface SidebarProps {
 
 export function Sidebar({
   onOpenCreateChannel,
-  onDeleteChannel,
+  onOpenChannelSettings,
   onOpenCreateAgent,
   onEditAgent,
   onSelectChannel,
   onToggleUnread,
   showUnread,
 }: SidebarProps) {
-  const { activeWorkspace, state, activeChannelId } = useRelayPod();
+  const { activeWorkspace, state, activeChannelId, channelProjects } =
+    useRelayPod();
 
   const humans = state.identities.filter((i) => i.kind === "human");
   const agents = state.identities.filter((i) => i.kind === "agent");
@@ -93,12 +94,11 @@ export function Sidebar({
           <div className="space-y-0.5">
             {state.channels.map((ch) => {
               const active = !showUnread && ch.id === activeChannelId;
-              const canDelete =
-                state.me?.kind === "human" &&
-                (state.me.is_admin || ch.created_by === state.me.id);
+              const projectPath = channelProjects[ch.id];
               return (
                 <div
                   key={ch.id}
+                  title={projectPath ? `#${ch.name} · ${projectPath}` : `#${ch.name}`}
                   className={`group flex items-center rounded-lg transition-colors ${
                     active
                       ? "bg-zinc-800 font-medium text-zinc-100"
@@ -112,21 +112,22 @@ export function Sidebar({
                   >
                     <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                     <span className="truncate">{ch.name}</span>
+                    {projectPath && (
+                      <FolderGit2 className="ml-auto h-3 w-3 shrink-0 text-blue-400/75" />
+                    )}
                   </button>
-                  {canDelete && (
-                    <button
-                      type="button"
-                      title={`Delete #${ch.name}`}
-                      aria-label={`Delete #${ch.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteChannel(ch);
-                      }}
-                      className="mr-1 rounded p-1 text-zinc-500 opacity-0 transition-opacity hover:bg-zinc-700/70 hover:text-red-400 focus-visible:opacity-100 group-hover:opacity-100"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    title={`#${ch.name} settings`}
+                    aria-label={`#${ch.name} settings`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenChannelSettings(ch);
+                    }}
+                    className="mr-1 rounded p-1 text-zinc-500 opacity-0 transition-opacity hover:bg-zinc-700/70 hover:text-zinc-100 focus-visible:opacity-100 group-hover:opacity-100"
+                  >
+                    <Settings className="h-3 w-3" />
+                  </button>
                 </div>
               );
             })}
@@ -136,7 +137,7 @@ export function Sidebar({
         {/* Agents */}
         <div>
           <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
-            <span>Agents</span>
+            <span>AI Agents</span>
             <button
               type="button"
               title="Create agent handle"

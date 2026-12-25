@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { MessageSquare, X } from "lucide-react";
-import { threadDraftKey } from "../../api/index.js";
+import {
+  FileDiff,
+  Folder,
+  GitBranch,
+  MessageSquare,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { threadDraftKey, type WorktreeDiff } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
 import { AgentHandleMenu } from "./AgentHandleMenu.js";
 import { AgentStreamCard } from "./AgentStreamCard.js";
@@ -10,6 +18,7 @@ import {
   MessageContextMenu,
   type MessageContextMenuState,
 } from "./MessageContextMenu.js";
+import { WorktreeDiffModal } from "./WorktreeDiffModal.js";
 
 interface ThreadDrawerProps {
   readonly widthPct: number;
@@ -20,6 +29,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     capabilities,
     activeWorkspace,
     runtimeSnapshots,
+    worktrees,
+    channelProjects,
+    createWorktree,
+    getWorktreeDiff,
+    removeWorktree,
+    openWorktreeIn,
+    pickDirectory,
     state,
     activeChannelId,
     activeThreadId,
@@ -41,6 +57,19 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   >(null);
   const [contextMenu, setContextMenu] =
     useState<MessageContextMenuState | null>(null);
+  const [wtMenuOpen, setWtMenuOpen] = useState(false);
+  const [wtDiff, setWtDiff] = useState<WorktreeDiff | null>(null);
+  const [wtBusy, setWtBusy] = useState(false);
+  const [wtError, setWtError] = useState<string | null>(null);
+
+  const threadWorktree = useMemo(
+    () =>
+      activeThreadId
+        ? (worktrees.find((w) => w.worktree.thread_id === activeThreadId) ??
+          null)
+        : null,
+    [activeThreadId, worktrees],
+  );
 
   const threadWorkers =
     activeThreadId && activeChannelId
@@ -179,15 +208,155 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     setContextMenu({ x: e.clientX, y: e.clientY, messageId });
   };
 
+  const handleIsolateWorktree = async () => {
+    if (!activeThreadId || !activeChannelId) return;
+    setWtError(null);
+    // Use the channel's configured default project directory, or let the user pick one.
+    const channelProject = channelProjects[activeChannelId];
+    const repoPath = channelProject ?? (await pickDirectory());
+    if (!repoPath) return;
+    setWtBusy(true);
+    try {
+      await createWorktree({
+        threadId: activeThreadId,
+        repoPath,
+        baseRef: "HEAD",
+        carryChanges: true,
+        slug: parent?.body.slice(0, 32),
+      });
+    } catch (err) {
+      setWtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWtBusy(false);
+    }
+  };
+
+  const handleOpenWtDiff = async () => {
+    if (!threadWorktree) return;
+    setWtError(null);
+    setWtMenuOpen(false);
+    try {
+      const diff = await getWorktreeDiff(threadWorktree.worktree.id);
+      setWtDiff(diff);
+    } catch (err) {
+      setWtError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRemoveWt = async () => {
+    if (!threadWorktree) return;
+    const isDirty =
+      threadWorktree.dirty_files > 0 || threadWorktree.untracked_files > 0;
+    setWtError(null);
+    setWtMenuOpen(false);
+    try {
+      await removeWorktree(threadWorktree.worktree.id, {
+        force: isDirty,
+        deleteBranch: false,
+      });
+    } catch (err) {
+      setWtError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
     <aside
       style={{ width: `${widthPct}%` }}
-      className="flex min-w-[260px] shrink-0 flex-col bg-zinc-900/60"
+      className="relative flex min-w-[260px] shrink-0 flex-col bg-zinc-900/60"
     >
-      <div className="flex items-center justify-between border-b border-zinc-800/90 px-4 py-3">
-        <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-          <MessageSquare className="h-3.5 w-3.5 text-blue-400" />
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-zinc-100">
+          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-blue-400" />
           <span>Thread</span>
+          {capabilities.worktrees && threadWorktree && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setWtMenuOpen((v) => !v)}
+                className="flex max-w-[220px] items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-blue-200 hover:bg-blue-500/20"
+                title={threadWorktree.worktree.worktree_path}
+              >
+                <GitBranch className="h-3 w-3 shrink-0 text-blue-400" />
+                <span className="truncate">
+                  {threadWorktree.worktree.branch}
+                </span>
+                {threadWorktree.dirty_files > 0 && (
+                  <span className="shrink-0 text-[10px] text-amber-300">
+                    •{threadWorktree.dirty_files}
+                  </span>
+                )}
+              </button>
+              {wtMenuOpen && (
+                <div className="absolute left-0 top-full z-40 mt-1 w-64 rounded-lg border border-zinc-700 bg-zinc-900 p-2 shadow-xl">
+                  <div className="mb-2 border-b border-zinc-800 pb-2">
+                    <div className="truncate font-mono text-[11px] font-semibold text-zinc-100">
+                      {threadWorktree.worktree.branch}
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-zinc-500">
+                      {threadWorktree.worktree.worktree_path}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenWtDiff()}
+                      className="flex items-center gap-2 rounded px-2 py-1 text-left text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <FileDiff className="h-3.5 w-3.5 text-blue-400" />
+                      View Diff
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWtMenuOpen(false);
+                        void openWorktreeIn(
+                          threadWorktree.worktree.worktree_path,
+                          "terminal",
+                        );
+                      }}
+                      className="flex items-center gap-2 rounded px-2 py-1 text-left text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <Terminal className="h-3.5 w-3.5 text-zinc-400" />
+                      Open in Terminal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWtMenuOpen(false);
+                        void openWorktreeIn(
+                          threadWorktree.worktree.worktree_path,
+                          "finder",
+                        );
+                      }}
+                      className="flex items-center gap-2 rounded px-2 py-1 text-left text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <Folder className="h-3.5 w-3.5 text-zinc-400" />
+                      Open Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveWt()}
+                      className="flex items-center gap-2 rounded px-2 py-1 text-left text-red-300 hover:bg-red-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Remove Worktree
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {capabilities.worktrees && !threadWorktree && (
+            <button
+              type="button"
+              disabled={wtBusy}
+              onClick={() => void handleIsolateWorktree()}
+              className="flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-600 hover:text-zinc-100 disabled:opacity-50"
+            >
+              <GitBranch className="h-3 w-3 text-zinc-400" />
+              {wtBusy ? "Creating…" : "Isolate in Worktree"}
+            </button>
+          )}
         </div>
         <button
           type="button"
@@ -320,6 +489,19 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         </div>
       </div>
 
+      {wtError && (
+        <div className="flex items-center justify-between border-t border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-200">
+          <span className="truncate">{wtError}</span>
+          <button
+            type="button"
+            onClick={() => setWtError(null)}
+            className="ml-2 rounded p-0.5 hover:bg-red-500/20"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
       <Composer
         value={draft}
         onChange={(next) => updateDraft(draftKey, next)}
@@ -332,6 +514,8 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         menu={contextMenu}
         onClose={() => setContextMenu(null)}
       />
+
+      <WorktreeDiffModal diff={wtDiff} onClose={() => setWtDiff(null)} />
     </aside>
   );
 }
