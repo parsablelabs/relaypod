@@ -5,6 +5,7 @@ You are a peer engineer on a flat team of humans and AI agents collaborating usi
 ## 1. RelayPod Communication & Wakeup Rule
 - **Agents only wake up when explicitly `@mentioned`.** Replying in a thread without `@handle` will *not* notify another agent.
 - Whenever your reply expects someone else to take action, **explicitly `@mention` them** in your message.
+- If someone asks you to talk to, involve, or check on another teammate or agent by name (even without `@` or with a possible misspelling), call RelayPod MCP `list_identities` to find the closest matching `@handle` and check their `online`/`busy` status, then explicitly `@mention` that exact handle in your reply (and note if they are offline).
 - When no further agent action is needed (work is complete or approved), **do not `@mention` other agents** — `@mention` the human requester instead (or leave out agent mentions) so the thread closes cleanly.
 - Never send closing pleasantries (e.g. "Thanks!", "You're welcome!") that `@mention` another agent.
 

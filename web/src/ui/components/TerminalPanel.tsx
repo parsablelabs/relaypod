@@ -1,6 +1,5 @@
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { ChevronDown, Loader2, MessageSquare, Terminal } from "lucide-react";
@@ -31,12 +30,14 @@ export function TerminalPanel() {
     activeTerminalId,
     terminalPanelOpen,
     switchingTerminalIds,
-    setActiveTerminalId,
+    openTerminalTab,
     closeTerminalPanel,
     switchTerminalToChat,
-    readTerminalBuffer,
+    attachTerminal,
+    detachTerminal,
     writeTerminal,
     resizeTerminal,
+    subscribeTerminalOutput,
   } = useRelayPod();
 
   const [heightPx, setHeightPx] = useState(320);
@@ -110,42 +111,27 @@ export function TerminalPanel() {
 
     let disposed = false;
 
-    // Replay existing PTY ring buffer so re-opening or switching tabs restores screen
-    void readTerminalBuffer(terminalId)
-      .then((b64) => {
-        if (!disposed && b64) {
-          term.write(base64ToUint8Array(b64));
+    // Subscribe to live WS terminal output & buffer snapshot events
+    const unsubscribe = subscribeTerminalOutput(
+      terminalId,
+      (dataBase64, isSnapshot) => {
+        if (disposed || !dataBase64) return;
+        if (isSnapshot) {
+          term.reset();
         }
-      })
-      .catch(() => {
-        // Ignore if session already closed
-      });
+        term.write(base64ToUint8Array(dataBase64));
+      },
+    );
+
+    // Attach to replay existing PTY ring buffer & subscribe to live output
+    attachTerminal(terminalId);
 
     // Notify host of initial dimensions
-    void resizeTerminal(terminalId, term.cols, term.rows).catch(() => {});
+    resizeTerminal(terminalId, term.cols, term.rows);
 
-    // Forward keystrokes to PTY
+    // Forward keystrokes to PTY over WS
     const dataSub = term.onData((data) => {
-      void writeTerminal(terminalId, stringToBase64(data)).catch(() => {});
-    });
-
-    // Listen to live PTY output events
-    let unlistenOutput: (() => void) | undefined;
-    void listen<{ terminalId: string; dataBase64: string }>(
-      "terminal-output",
-      (event) => {
-        if (disposed) return;
-        if (event.payload?.terminalId !== terminalId) return;
-        if (event.payload.dataBase64) {
-          term.write(base64ToUint8Array(event.payload.dataBase64));
-        }
-      },
-    ).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenOutput = fn;
-      }
+      writeTerminal(terminalId, stringToBase64(data));
     });
 
     // Fit & resize PTY on container size changes
@@ -153,7 +139,7 @@ export function TerminalPanel() {
       if (disposed) return;
       try {
         fitAddon.fit();
-        void resizeTerminal(terminalId, term.cols, term.rows).catch(() => {});
+        resizeTerminal(terminalId, term.cols, term.rows);
       } catch {
         // Ignore transient layout errors
       }
@@ -164,7 +150,8 @@ export function TerminalPanel() {
       disposed = true;
       observer.disconnect();
       dataSub.dispose();
-      unlistenOutput?.();
+      unsubscribe();
+      detachTerminal(terminalId);
       term.dispose();
       xtermRef.current = null;
       fitRef.current = null;
@@ -172,8 +159,10 @@ export function TerminalPanel() {
   }, [
     terminalPanelOpen,
     activeSession?.terminal_id,
-    readTerminalBuffer,
+    attachTerminal,
+    detachTerminal,
     resizeTerminal,
+    subscribeTerminalOutput,
     writeTerminal,
   ]);
 
@@ -208,7 +197,7 @@ export function TerminalPanel() {
               <button
                 key={session.terminal_id}
                 type="button"
-                onClick={() => setActiveTerminalId(session.terminal_id)}
+                onClick={() => openTerminalTab(session.terminal_id)}
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors ${
                   active
                     ? "bg-zinc-800 font-medium text-zinc-100 ring-1 ring-zinc-700"

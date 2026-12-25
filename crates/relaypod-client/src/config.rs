@@ -41,7 +41,7 @@ impl RunnerKind {
 pub enum AgentType {
     Codex,
     Claude,
-    /// Additional agent harness kinds (e.g. `gemini`, `opencode`, `pi`, `cursor`, `agy`).
+    /// Additional agent harness kinds (e.g. `gemini`, `pi`, `agy`).
     Other(String),
 }
 

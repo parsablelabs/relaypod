@@ -36,10 +36,19 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
   const {
     capabilities,
     activeWorkspace,
+    state,
     harnesses,
     createAgent,
     updateAgent,
   } = useRelayPod();
+
+  const isReadOnly = Boolean(
+    editing &&
+      (!state.me || !editing.owner_id || editing.owner_id !== state.me.id),
+  );
+  const ownerHandle = editing?.owner_id
+    ? state.identities.find((i) => i.id === editing.owner_id)?.handle
+    : null;
 
   const [handle, setHandle] = useState("");
   const [description, setDescription] = useState("");
@@ -50,6 +59,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
   const [permissionLevel, setPermissionLevel] =
     useState<PermissionLevel>("auto_edit");
   const [runLocally, setRunLocally] = useState(true);
+  const [allowRemoteTerminal, setAllowRemoteTerminal] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [cwd, setCwd] = useState("");
   const [args, setArgs] = useState("");
@@ -73,6 +83,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
       setCustomModel(isCatalogModel ? "" : existingModel);
       setEffort(cfg?.effort ?? "medium");
       setPermissionLevel(cfg?.permission_level ?? "auto_edit");
+      setAllowRemoteTerminal(Boolean(cfg?.allow_remote_terminal));
       setCwd(cfg?.cwd ?? "");
       setArgs(cfg?.args ?? "");
       setPrompt(cfg?.prompt ?? "");
@@ -88,6 +99,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
       setCustomModel("");
       setEffort(entry?.models[0]?.defaultEffort ?? "medium");
       setPermissionLevel("auto_edit");
+      setAllowRemoteTerminal(false);
       setCwd("");
       setArgs("");
       setPrompt("");
@@ -120,6 +132,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
     const cleanedHandle = handle.trim().replace(/^@+/, "");
     if (!cleanedHandle) {
       setError("Agent handle is required.");
@@ -138,6 +151,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
         cwd: cwd.trim() || null,
         args: args.trim() || null,
         prompt: prompt.trim() || null,
+        allow_remote_terminal: allowRemoteTerminal,
       };
       if (editing) {
         await updateAgent(editing.id, {
@@ -171,8 +185,17 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
             <div className="flex items-center gap-2">
               <Bot className="h-4 w-4 text-violet-400" />
               <Dialog.Title className="text-sm font-semibold text-zinc-100">
-                {editing ? `Edit @${editing.handle}` : "Create Agent Handle"}
+                {editing
+                  ? isReadOnly
+                    ? `@${editing.handle}`
+                    : `Edit @${editing.handle}`
+                  : "Create Agent Handle"}
               </Dialog.Title>
+              {isReadOnly && (
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                  Read-only
+                </span>
+              )}
             </div>
             <Dialog.Close className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">
               <X className="h-4 w-4" />
@@ -180,12 +203,23 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            {isReadOnly && (
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-400">
+                {ownerHandle
+                  ? `Owned by @${ownerHandle} — only the owner can edit this agent.`
+                  : "Only the owner of this agent can edit its settings."}
+              </div>
+            )}
             {error && (
               <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
                 {error}
               </div>
             )}
 
+            <fieldset
+              disabled={isReadOnly}
+              className="space-y-4 disabled:opacity-75"
+            >
             {/* Handle + Role */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
@@ -334,6 +368,25 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
               </div>
             </div>
 
+            {/* Allow remote terminal mode toggle */}
+            <label className="flex items-start gap-2.5 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2.5 text-xs text-zinc-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allowRemoteTerminal}
+                onChange={(e) => setAllowRemoteTerminal(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-emerald-500"
+              />
+              <div>
+                <div className="font-medium text-zinc-200">
+                  Allow remote terminal mode
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Lets anyone in this workspace switch this agent into live
+                  terminal mode (local/owner access is always allowed).
+                </div>
+              </div>
+            </label>
+
             {/* Run locally toggle (new agents only) */}
             {!editing && capabilities.agentRuntime && (
               <label className="flex items-center gap-2.5 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2.5 text-xs text-zinc-200 cursor-pointer">
@@ -349,6 +402,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
                 </span>
               </label>
             )}
+            </fieldset>
 
             {/* Collapsible Advanced Section */}
             <div className="border-t border-zinc-800 pt-3">
@@ -366,7 +420,10 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
               </button>
 
               {showAdvanced && (
-                <div className="mt-3 space-y-3">
+                <fieldset
+                  disabled={isReadOnly}
+                  className="mt-3 space-y-3 disabled:opacity-75"
+                >
                   <div>
                     <label className="mb-1 block text-xs text-zinc-400">
                       Working directory (cwd)
@@ -403,7 +460,7 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
                       className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
                     />
                   </div>
-                </div>
+                </fieldset>
               )}
             </div>
 
@@ -413,19 +470,21 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
                 onClick={onClose}
                 className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
               >
-                Cancel
+                {isReadOnly ? "Close" : "Cancel"}
               </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-              >
-                {saving
-                  ? "Saving…"
-                  : editing
-                    ? "Save Changes"
-                    : "Create Agent"}
-              </button>
+              {!isReadOnly && (
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                >
+                  {saving
+                    ? "Saving…"
+                    : editing
+                      ? "Save Changes"
+                      : "Create Agent"}
+                </button>
+              )}
             </div>
           </form>
         </Dialog.Popup>

@@ -1,5 +1,6 @@
 import { Effect, SubscriptionRef } from "effect";
 import type {
+  ActivityProgress,
   ActivityState,
   ApprovalRequest,
   Channel,
@@ -17,6 +18,8 @@ export interface ActiveWorker {
   readonly state: ActivityState;
   readonly pane_id: string | null;
   readonly detail: string | null;
+  readonly progress: ActivityProgress | null;
+  readonly started_at: number;
 }
 
 export type ConnectionStatus =
@@ -186,9 +189,19 @@ export function applyWsEvent(
 
     case "channel.created":
     case "channel.updated": {
+      const ch = event.data;
+      if (ch.archived) {
+        const nextMsgs = { ...state.messagesByChannel };
+        delete nextMsgs[ch.id];
+        return {
+          ...state,
+          channels: state.channels.filter((c) => c.id !== ch.id),
+          messagesByChannel: nextMsgs,
+        };
+      }
       return {
         ...state,
-        channels: upsertById(state.channels, event.data),
+        channels: upsertById(state.channels, ch),
       };
     }
 
@@ -196,11 +209,18 @@ export function applyWsEvent(
       const { channel_id } = event.data;
       const nextMsgs = { ...state.messagesByChannel };
       delete nextMsgs[channel_id];
+      const nextDrafts = { ...state.drafts };
+      delete nextDrafts[channelDraftKey(channel_id)];
       return {
         ...state,
         channels: state.channels.filter((c) => c.id !== channel_id),
         messagesByChannel: nextMsgs,
         unread: state.unread.filter((u) => u.channel_id !== channel_id),
+        activeWorkers: state.activeWorkers.filter(
+          (w) => w.channel_id !== channel_id,
+        ),
+        approvals: state.approvals.filter((a) => a.channel_id !== channel_id),
+        drafts: nextDrafts,
       };
     }
 
@@ -241,6 +261,12 @@ export function applyWsEvent(
 
     case "activity.changed": {
       const d = event.data;
+      const existing = state.activeWorkers.find(
+        (w) =>
+          w.identity_id === d.identity_id &&
+          w.channel_id === d.channel_id &&
+          w.thread_id === d.thread_id,
+      );
       const filtered = state.activeWorkers.filter(
         (w) =>
           !(
@@ -260,6 +286,8 @@ export function applyWsEvent(
               state: d.state,
               pane_id: d.pane_id ?? null,
               detail: d.detail ?? null,
+              progress: d.progress ?? null,
+              started_at: existing?.started_at ?? Date.now(),
             },
           ]
         : filtered;
@@ -320,6 +348,9 @@ export function applyWsEvent(
         ),
       };
     }
+
+    default:
+      return state;
   }
 }
 

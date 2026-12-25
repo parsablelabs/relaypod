@@ -1,9 +1,10 @@
-import { Bot, Hash, Inbox, Plus, User } from "lucide-react";
-import type { Identity } from "../../api/index.js";
+import { Bot, Hash, Inbox, Plus, Trash2, User } from "lucide-react";
+import type { Channel, Identity } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
 
 interface SidebarProps {
   readonly onOpenCreateChannel: () => void;
+  readonly onDeleteChannel: (channel: Channel) => void;
   readonly onOpenCreateAgent: () => void;
   readonly onEditAgent: (identity: Identity) => void;
   readonly onSelectChannel: (channelId: string) => void;
@@ -13,6 +14,7 @@ interface SidebarProps {
 
 export function Sidebar({
   onOpenCreateChannel,
+  onDeleteChannel,
   onOpenCreateAgent,
   onEditAgent,
   onSelectChannel,
@@ -91,20 +93,41 @@ export function Sidebar({
           <div className="space-y-0.5">
             {state.channels.map((ch) => {
               const active = !showUnread && ch.id === activeChannelId;
+              const canDelete =
+                state.me?.kind === "human" &&
+                (state.me.is_admin || ch.created_by === state.me.id);
               return (
-                <button
+                <div
                   key={ch.id}
-                  type="button"
-                  onClick={() => onSelectChannel(ch.id)}
-                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                  className={`group flex items-center rounded-lg transition-colors ${
                     active
                       ? "bg-zinc-800 font-medium text-zinc-100"
                       : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
                   }`}
                 >
-                  <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                  <span className="truncate">{ch.name}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectChannel(ch.id)}
+                    className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left text-xs"
+                  >
+                    <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                    <span className="truncate">{ch.name}</span>
+                  </button>
+                  {canDelete && (
+                    <button
+                      type="button"
+                      title={`Delete #${ch.name}`}
+                      aria-label={`Delete #${ch.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteChannel(ch);
+                      }}
+                      className="mr-1 rounded p-1 text-zinc-500 opacity-0 transition-opacity hover:bg-zinc-700/70 hover:text-red-400 focus-visible:opacity-100 group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>

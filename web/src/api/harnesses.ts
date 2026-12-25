@@ -100,33 +100,6 @@ export const HARNESS_CATALOG: ReadonlyArray<HarnessCatalogEntry> = [
     ],
   },
   {
-    id: "opencode",
-    label: "OpenCode",
-    binary: "opencode",
-    defaultModel: "anthropic/claude-sonnet-4-6",
-    supportsEffort: true,
-    models: [
-      {
-        id: "anthropic/claude-opus-4-6",
-        label: "Claude Opus 4.6",
-        supportedEfforts: ALL_EFFORTS,
-        defaultEffort: "high",
-      },
-      {
-        id: "anthropic/claude-sonnet-4-6",
-        label: "Claude Sonnet 4.6",
-        supportedEfforts: ALL_EFFORTS,
-        defaultEffort: "medium",
-      },
-      {
-        id: "openai/gpt-5.3-codex",
-        label: "GPT-5.3 Codex",
-        supportedEfforts: ALL_EFFORTS,
-        defaultEffort: "high",
-      },
-    ],
-  },
-  {
     id: "agy",
     label: "Antigravity (agy)",
     binary: "agy",
@@ -138,20 +111,6 @@ export const HARNESS_CATALOG: ReadonlyArray<HarnessCatalogEntry> = [
         label: "Gemini 4 Neon",
         supportedEfforts: ALL_EFFORTS,
         defaultEffort: "medium",
-      },
-    ],
-  },
-  {
-    id: "cursor",
-    label: "Cursor Agent",
-    binary: "cursor-agent",
-    defaultModel: "auto",
-    supportsEffort: false,
-    models: [
-      {
-        id: "auto",
-        label: "Auto",
-        supportedEfforts: [],
       },
     ],
   },

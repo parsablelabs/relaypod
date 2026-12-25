@@ -8,7 +8,6 @@ import React, {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
 import {
   type AddRemoteWorkspaceInput,
@@ -19,17 +18,16 @@ import {
   type CreateIdentityInput,
   type CreateLocalWorkspaceInput,
   emptyWorkspaceStoreState,
-  type ForkToTerminalInput,
   type HarnessWithAvailability,
   HostApi,
   type HostCapabilities,
   makeBrowserHostLayer,
   makeTauriHostLayer,
+  type Message,
   mergeHarnessAvailability,
   type RuntimeSnapshot,
   setDraft,
-  type SwitchToChatResult,
-  type TerminalSessionInfo,
+  type TerminalSessionSummary,
   threadDraftKey,
   type UpdateIdentityInput,
   WorkspaceApi,
@@ -58,6 +56,13 @@ function buildAppLayer(): AppLayer {
   return Layer.merge(WorkspaceApiLive, hostLayer);
 }
 
+export interface FocusedMessageTarget {
+  readonly channelId: string;
+  readonly threadId: string;
+  readonly messageId: string;
+  readonly seq: number;
+}
+
 export interface RelayPodContextValue {
   readonly capabilities: HostCapabilities;
   readonly workspaces: WorkspaceList;
@@ -65,9 +70,11 @@ export interface RelayPodContextValue {
   readonly state: WorkspaceStoreState;
   readonly activeChannelId: string | null;
   readonly activeThreadId: string | null;
+  readonly threadParents: Readonly<Record<string, Message>>;
+  readonly focusedMessage: FocusedMessageTarget | null;
   readonly runtimeSnapshots: Readonly<Record<string, RuntimeSnapshot>>;
   readonly harnesses: ReadonlyArray<HarnessWithAvailability>;
-  readonly terminalSessions: ReadonlyArray<TerminalSessionInfo>;
+  readonly terminalSessions: ReadonlyArray<TerminalSessionSummary>;
   readonly activeTerminalId: string | null;
   readonly terminalPanelOpen: boolean;
   readonly switchingTerminalIds: ReadonlySet<string>;
@@ -84,8 +91,15 @@ export interface RelayPodContextValue {
   ) => Promise<void>;
   readonly selectChannel: (channelId: string) => Promise<void>;
   readonly openThread: (messageId: string) => Promise<void>;
+  readonly jumpToMessage: (
+    channelId: string,
+    messageId: string,
+    parentId?: string | null,
+  ) => Promise<void>;
+  readonly clearFocusedMessage: () => void;
   readonly closeThread: () => void;
   readonly createChannel: (input: CreateChannelInput) => Promise<void>;
+  readonly deleteChannel: (channelId: string) => Promise<void>;
   readonly createAgent: (
     input: CreateIdentityInput,
     runLocally: boolean,
@@ -102,6 +116,7 @@ export interface RelayPodContextValue {
   ) => Promise<void>;
   readonly deleteMessage: (messageId: string) => Promise<void>;
   readonly ackUnread: (unreadId: string) => Promise<void>;
+  readonly unackMessage: (messageId: string) => Promise<void>;
   readonly resolveApproval: (
     requestId: string,
     decision: ApprovalDecision,
@@ -114,26 +129,29 @@ export interface RelayPodContextValue {
     tokenName: string,
   ) => Promise<void>;
   readonly refreshRuntimeSnapshots: () => Promise<void>;
-  readonly refreshTerminals: () => Promise<void>;
-  readonly forkSessionToTerminal: (
-    input: Omit<ForkToTerminalInput, "workspaceId">,
-  ) => Promise<TerminalSessionInfo | null>;
-  readonly switchTerminalToChat: (
-    terminalId: string,
-  ) => Promise<SwitchToChatResult | null>;
+  readonly forkSessionToTerminal: (input: {
+    readonly channelId: string;
+    readonly threadId: string;
+    readonly identityId: string;
+    readonly cols?: number;
+    readonly rows?: number;
+  }) => void;
+  readonly switchTerminalToChat: (terminalId: string) => void;
   readonly openTerminalTab: (terminalId: string) => void;
   readonly setActiveTerminalId: (terminalId: string | null) => void;
   readonly closeTerminalPanel: () => void;
-  readonly readTerminalBuffer: (terminalId: string) => Promise<string>;
-  readonly writeTerminal: (
-    terminalId: string,
-    dataBase64: string,
-  ) => Promise<void>;
+  readonly attachTerminal: (terminalId: string) => void;
+  readonly detachTerminal: (terminalId: string) => void;
+  readonly writeTerminal: (terminalId: string, dataBase64: string) => void;
   readonly resizeTerminal: (
     terminalId: string,
     cols: number,
     rows: number,
-  ) => Promise<void>;
+  ) => void;
+  readonly subscribeTerminalOutput: (
+    terminalId: string,
+    listener: (dataBase64: string, isSnapshot: boolean) => void,
+  ) => () => void;
 }
 
 const RelayPodContext = createContext<RelayPodContextValue | null>(null);
@@ -162,6 +180,12 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [threadParents, setThreadParents] = useState<
+    Readonly<Record<string, Message>>
+  >({});
+  const [focusedMessage, setFocusedMessage] =
+    useState<FocusedMessageTarget | null>(null);
+  const focusSeqRef = useRef(0);
   const [runtimeSnapshots, setRuntimeSnapshots] = useState<
     Readonly<Record<string, RuntimeSnapshot>>
   >({});
@@ -169,7 +193,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     ReadonlyArray<HarnessWithAvailability>
   >(() => mergeHarnessAvailability([]));
   const [terminalSessions, setTerminalSessions] = useState<
-    ReadonlyArray<TerminalSessionInfo>
+    ReadonlyArray<TerminalSessionSummary>
   >([]);
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
   const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
@@ -177,6 +201,12 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     () => new Set(),
   );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const wsSenderRef = useRef<
+    ((payload: Record<string, unknown>) => boolean) | null
+  >(null);
+  const terminalOutputListenersRef = useRef<
+    Map<string, Set<(dataBase64: string, isSnapshot: boolean) => void>>
+  >(new Map());
 
   const activeWorkspace = useMemo(
     () =>
@@ -262,6 +292,13 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     setState(emptyWorkspaceStoreState());
     setActiveChannelId(null);
     setActiveThreadId(null);
+    setThreadParents({});
+    setFocusedMessage(null);
+    setTerminalSessions([]);
+    setActiveTerminalId(null);
+    setTerminalPanelOpen(false);
+    setSwitchingTerminalIds(new Set());
+    wsSenderRef.current = null;
 
     if (!activeEndpoint) return;
 
@@ -322,11 +359,90 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
                   setState((prev) => ({ ...prev, connection: status }));
                 }
               },
+              onSender: (send) => {
+                wsSenderRef.current = send;
+              },
             });
             yield* Stream.runForEach(stream, (event) =>
               Effect.sync(() => {
-                if (!cancelled) {
-                  setState((prev) => applyWsEvent(prev, event));
+                if (cancelled) return;
+                switch (event.type) {
+                  case "terminal.sessions_snapshot": {
+                    setTerminalSessions(event.data);
+                    setActiveTerminalId((prev) =>
+                      prev && event.data.some((t) => t.terminal_id === prev)
+                        ? prev
+                        : (event.data[0]?.terminal_id ?? null),
+                    );
+                    break;
+                  }
+                  case "terminal.state_changed": {
+                    const { session, active } = event.data;
+                    if (active) {
+                      setTerminalSessions((prev) => {
+                        const exists = prev.some(
+                          (t) => t.terminal_id === session.terminal_id,
+                        );
+                        return exists
+                          ? prev.map((t) =>
+                              t.terminal_id === session.terminal_id
+                                ? session
+                                : t,
+                            )
+                          : [...prev, session];
+                      });
+                    } else {
+                      setTerminalSessions((prev) => {
+                        const remaining = prev.filter(
+                          (t) => t.terminal_id !== session.terminal_id,
+                        );
+                        setActiveTerminalId((cur) =>
+                          cur === session.terminal_id
+                            ? (remaining[0]?.terminal_id ?? null)
+                            : cur,
+                        );
+                        if (remaining.length === 0) {
+                          setTerminalPanelOpen(false);
+                        }
+                        return remaining;
+                      });
+                      setSwitchingTerminalIds((prev) => {
+                        if (!prev.has(session.terminal_id)) return prev;
+                        const next = new Set(prev);
+                        next.delete(session.terminal_id);
+                        return next;
+                      });
+                    }
+                    break;
+                  }
+                  case "terminal.output": {
+                    const listeners = terminalOutputListenersRef.current.get(
+                      event.data.terminal_id,
+                    );
+                    listeners?.forEach((cb) => cb(event.data.data_base64, false));
+                    break;
+                  }
+                  case "terminal.buffer_snapshot": {
+                    const listeners = terminalOutputListenersRef.current.get(
+                      event.data.terminal_id,
+                    );
+                    listeners?.forEach((cb) => cb(event.data.data_base64, true));
+                    break;
+                  }
+                  case "terminal.error": {
+                    setErrorBanner(event.data.message);
+                    setSwitchingTerminalIds((prev) => {
+                      if (!prev.has(event.data.terminal_id)) return prev;
+                      const next = new Set(prev);
+                      next.delete(event.data.terminal_id);
+                      return next;
+                    });
+                    break;
+                  }
+                  default: {
+                    setState((prev) => applyWsEvent(prev, event));
+                    break;
+                  }
                 }
               }),
             );
@@ -402,6 +518,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     async (channelId: string) => {
       setActiveChannelId(channelId);
       setActiveThreadId(null);
+      setFocusedMessage(null);
       if (!activeEndpoint) return;
       try {
         const msgs = await runEffect(
@@ -423,6 +540,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   const openThread = useCallback(
     async (messageId: string) => {
       setActiveThreadId(messageId);
+      setFocusedMessage(null);
       if (!activeEndpoint) return;
       try {
         const view = await runEffect(
@@ -430,6 +548,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
             api.getThread(activeEndpoint, messageId),
           ),
         );
+        setThreadParents((prev) => ({ ...prev, [view.parent.id]: view.parent }));
         setState((prev) => ({
           ...prev,
           repliesByParent: {
@@ -444,7 +563,57 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [activeEndpoint, runEffect],
   );
 
-  const closeThread = useCallback(() => setActiveThreadId(null), []);
+  const jumpToMessage = useCallback(
+    async (
+      channelId: string,
+      messageId: string,
+      parentId?: string | null,
+    ) => {
+      const threadId = parentId ?? messageId;
+      focusSeqRef.current += 1;
+      setActiveChannelId(channelId);
+      setActiveThreadId(threadId);
+      setFocusedMessage({
+        channelId,
+        threadId,
+        messageId,
+        seq: focusSeqRef.current,
+      });
+      if (!activeEndpoint) return;
+      try {
+        const [msgs, view] = await runEffect(
+          Effect.flatMap(WorkspaceApi, (api) =>
+            Effect.all(
+              [
+                api.listChannelMessages(activeEndpoint, channelId, 50),
+                api.getThread(activeEndpoint, threadId),
+              ],
+              { concurrency: "unbounded" },
+            ),
+          ),
+        );
+        setThreadParents((prev) => ({ ...prev, [view.parent.id]: view.parent }));
+        setState((prev) => ({
+          ...prev,
+          messagesByChannel: { ...prev.messagesByChannel, [channelId]: msgs },
+          repliesByParent: {
+            ...prev.repliesByParent,
+            [view.parent.id]: view.replies,
+          },
+        }));
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activeEndpoint, runEffect],
+  );
+
+  const clearFocusedMessage = useCallback(() => setFocusedMessage(null), []);
+
+  const closeThread = useCallback(() => {
+    setActiveThreadId(null);
+    setFocusedMessage(null);
+  }, []);
 
   const createChannel = useCallback(
     async (input: CreateChannelInput) => {
@@ -459,6 +628,45 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     },
     [activeEndpoint, runEffect],
   );
+
+  const deleteChannel = useCallback(
+    async (channelId: string) => {
+      if (!activeEndpoint) return;
+      try {
+        await runEffect(
+          Effect.flatMap(WorkspaceApi, (api) =>
+            api.deleteChannel(activeEndpoint, channelId),
+          ),
+        );
+        setState((prev) =>
+          applyWsEvent(prev, {
+            type: "channel.deleted",
+            data: { channel_id: channelId, unread_removed: {} },
+          }),
+        );
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : "Failed to delete channel",
+        );
+        throw err;
+      }
+    },
+    [activeEndpoint, runEffect],
+  );
+
+  // If the active channel disappears (deleted or archived), switch to the next available channel.
+  useEffect(() => {
+    if (!activeChannelId) return;
+    if (state.channels.some((c) => c.id === activeChannelId)) return;
+    const nextChannel = state.channels[0] ?? null;
+    setActiveThreadId(null);
+    setFocusedMessage(null);
+    if (nextChannel) {
+      void selectChannel(nextChannel.id);
+    } else {
+      setActiveChannelId(null);
+    }
+  }, [activeChannelId, state.channels, selectChannel]);
 
   const createAgent = useCallback(
     async (input: CreateIdentityInput, runLocally: boolean) => {
@@ -566,11 +774,37 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   const ackUnread = useCallback(
     async (unreadId: string) => {
       if (!activeEndpoint) return;
-      await runEffect(
-        Effect.flatMap(WorkspaceApi, (api) =>
-          api.ackUnread(activeEndpoint, unreadId),
-        ),
-      );
+      try {
+        await runEffect(
+          Effect.flatMap(WorkspaceApi, (api) =>
+            api.ackUnread(activeEndpoint, unreadId),
+          ),
+        );
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : "Failed to acknowledge message",
+        );
+      }
+    },
+    [activeEndpoint, runEffect],
+  );
+
+  const unackMessage = useCallback(
+    async (messageId: string) => {
+      if (!activeEndpoint) return;
+      try {
+        await runEffect(
+          Effect.flatMap(WorkspaceApi, (api) =>
+            api.unackMessage(activeEndpoint, messageId),
+          ),
+        );
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : "Failed to mark message as un-acked",
+        );
+      }
     },
     [activeEndpoint, runEffect],
   );
@@ -623,114 +857,54 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [refreshRuntimeSnapshots, runEffect],
   );
 
-  const refreshTerminals = useCallback(async () => {
-    if (!activeWorkspace || !capabilities.agentRuntime) {
-      setTerminalSessions([]);
-      return;
+  const sendWs = useCallback((payload: Record<string, unknown>) => {
+    const sender = wsSenderRef.current;
+    if (!sender || !sender(payload)) {
+      setErrorBanner("Not connected to workspace WebSocket");
+      return false;
     }
-    try {
-      const list = await runEffect(
-        Effect.flatMap(HostApi, (h) => h.listTerminals(activeWorkspace.id)),
-      );
-      setTerminalSessions(list);
-      setActiveTerminalId((prev) =>
-        prev && list.some((t) => t.terminal_id === prev)
-          ? prev
-          : (list[0]?.terminal_id ?? null),
-      );
-    } catch {
-      // Ignore in browser mode
-    }
-  }, [activeWorkspace, capabilities.agentRuntime, runEffect]);
-
-  useEffect(() => {
-    void refreshTerminals();
-  }, [refreshTerminals]);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    void listen<{ terminalId: string }>("terminal-exit", (event) => {
-      const tid = event.payload?.terminalId;
-      if (!tid) return;
-      setTerminalSessions((prev) =>
-        prev.map((s) => (s.terminal_id === tid ? { ...s, alive: false } : s)),
-      );
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+    return true;
   }, []);
 
   const forkSessionToTerminal = useCallback(
-    async (
-      input: Omit<ForkToTerminalInput, "workspaceId">,
-    ): Promise<TerminalSessionInfo | null> => {
-      if (!activeWorkspace) return null;
-      try {
-        const info = await runEffect(
-          Effect.flatMap(HostApi, (h) =>
-            h.forkSessionToTerminal({
-              ...input,
-              workspaceId: activeWorkspace.id,
-            }),
-          ),
-        );
-        setTerminalSessions((prev) => {
-          const exists = prev.some((t) => t.terminal_id === info.terminal_id);
-          return exists
-            ? prev.map((t) => (t.terminal_id === info.terminal_id ? info : t))
-            : [...prev, info];
-        });
-        setActiveTerminalId(info.terminal_id);
+    (input: {
+      readonly channelId: string;
+      readonly threadId: string;
+      readonly identityId: string;
+      readonly cols?: number;
+      readonly rows?: number;
+    }) => {
+      const terminalId = `${input.identityId}:${input.threadId}`;
+      const ok = sendWs({
+        type: "terminal_open",
+        terminal_id: terminalId,
+        identity_id: input.identityId,
+        channel_id: input.channelId,
+        thread_id: input.threadId,
+        cols: input.cols ?? 100,
+        rows: input.rows ?? 28,
+      });
+      if (ok) {
+        setActiveTerminalId(terminalId);
         setTerminalPanelOpen(true);
-        return info;
-      } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
-        return null;
       }
     },
-    [activeWorkspace, runEffect],
+    [sendWs],
   );
 
   const switchTerminalToChat = useCallback(
-    async (terminalId: string): Promise<SwitchToChatResult | null> => {
-      const existing = terminalSessions.find(
-        (t) => t.terminal_id === terminalId,
-      );
+    (terminalId: string) => {
       setSwitchingTerminalIds((prev) => {
         const next = new Set(prev);
         next.add(terminalId);
         return next;
       });
-      try {
-        const result = await runEffect(
-          Effect.flatMap(HostApi, (h) => h.switchTerminalToChat(terminalId)),
-        );
-        if (!result.posted && existing) {
-          await sendMessage(
-            existing.channel_id,
-            `*[Terminal → Chat summary]*\n\n${result.summary}`,
-            existing.thread_id,
-          );
-        }
-        setTerminalSessions((prev) => {
-          const remaining = prev.filter((t) => t.terminal_id !== terminalId);
-          setActiveTerminalId((cur) =>
-            cur === terminalId ? (remaining[0]?.terminal_id ?? null) : cur,
-          );
-          if (remaining.length === 0) {
-            setTerminalPanelOpen(false);
-          }
-          return remaining;
-        });
-        return result;
-      } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
-        return null;
-      } finally {
+      if (
+        !sendWs({
+          type: "terminal_switch_to_chat",
+          terminal_id: terminalId,
+        })
+      ) {
         setSwitchingTerminalIds((prev) => {
           const next = new Set(prev);
           next.delete(terminalId);
@@ -738,42 +912,94 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    [runEffect, sendMessage, terminalSessions],
+    [sendWs],
   );
 
-  const openTerminalTab = useCallback((terminalId: string) => {
-    setActiveTerminalId(terminalId);
-    setTerminalPanelOpen(true);
-  }, []);
+  const openTerminalTab = useCallback(
+    (terminalId: string) => {
+      const existing = terminalSessions.find(
+        (t) => t.terminal_id === terminalId,
+      );
+      if (existing && !existing.alive) {
+        forkSessionToTerminal({
+          channelId: existing.channel_id,
+          threadId: existing.thread_id,
+          identityId: existing.identity_id,
+        });
+        return;
+      }
+      setActiveTerminalId(terminalId);
+      setTerminalPanelOpen(true);
+    },
+    [terminalSessions, forkSessionToTerminal],
+  );
 
   const closeTerminalPanel = useCallback(() => {
     setTerminalPanelOpen(false);
   }, []);
 
-  const readTerminalBuffer = useCallback(
-    async (terminalId: string) =>
-      runEffect(
-        Effect.flatMap(HostApi, (h) => h.readTerminalBuffer(terminalId)),
-      ),
-    [runEffect],
+  const attachTerminal = useCallback(
+    (terminalId: string) => {
+      wsSenderRef.current?.({
+        type: "terminal_attach",
+        terminal_id: terminalId,
+      });
+    },
+    [],
   );
 
+  const detachTerminal = useCallback((terminalId: string) => {
+    wsSenderRef.current?.({
+      type: "terminal_detach",
+      terminal_id: terminalId,
+    });
+  }, []);
+
   const writeTerminal = useCallback(
-    async (terminalId: string, dataBase64: string) => {
-      await runEffect(
-        Effect.flatMap(HostApi, (h) => h.writeTerminal(terminalId, dataBase64)),
-      );
+    (terminalId: string, dataBase64: string) => {
+      wsSenderRef.current?.({
+        type: "terminal_input",
+        terminal_id: terminalId,
+        data_base64: dataBase64,
+      });
     },
-    [runEffect],
+    [],
   );
 
   const resizeTerminal = useCallback(
-    async (terminalId: string, cols: number, rows: number) => {
-      await runEffect(
-        Effect.flatMap(HostApi, (h) => h.resizeTerminal(terminalId, cols, rows)),
-      );
+    (terminalId: string, cols: number, rows: number) => {
+      wsSenderRef.current?.({
+        type: "terminal_resize",
+        terminal_id: terminalId,
+        cols,
+        rows,
+      });
     },
-    [runEffect],
+    [],
+  );
+
+  const subscribeTerminalOutput = useCallback(
+    (
+      terminalId: string,
+      listener: (dataBase64: string, isSnapshot: boolean) => void,
+    ) => {
+      let set = terminalOutputListenersRef.current.get(terminalId);
+      if (!set) {
+        set = new Set();
+        terminalOutputListenersRef.current.set(terminalId, set);
+      }
+      set.add(listener);
+      return () => {
+        const cur = terminalOutputListenersRef.current.get(terminalId);
+        if (cur) {
+          cur.delete(listener);
+          if (cur.size === 0) {
+            terminalOutputListenersRef.current.delete(terminalId);
+          }
+        }
+      };
+    },
+    [],
   );
 
   const value = useMemo<RelayPodContextValue>(
@@ -784,6 +1010,8 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       state,
       activeChannelId,
       activeThreadId,
+      threadParents,
+      focusedMessage,
       runtimeSnapshots,
       harnesses,
       terminalSessions,
@@ -798,29 +1026,34 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       removeWorkspace,
       selectChannel,
       openThread,
+      jumpToMessage,
+      clearFocusedMessage,
       closeThread,
       createChannel,
+      deleteChannel,
       createAgent,
       updateAgent,
       deleteIdentity,
       sendMessage,
       deleteMessage,
       ackUnread,
+      unackMessage,
       resolveApproval,
       updateDraft,
       startOrReloadRuntime,
       stopRuntime,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
-      refreshTerminals,
       forkSessionToTerminal,
       switchTerminalToChat,
       openTerminalTab,
       setActiveTerminalId,
       closeTerminalPanel,
-      readTerminalBuffer,
+      attachTerminal,
+      detachTerminal,
       writeTerminal,
       resizeTerminal,
+      subscribeTerminalOutput,
     }),
     [
       capabilities,
@@ -829,6 +1062,8 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       state,
       activeChannelId,
       activeThreadId,
+      threadParents,
+      focusedMessage,
       runtimeSnapshots,
       harnesses,
       terminalSessions,
@@ -842,28 +1077,33 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       removeWorkspace,
       selectChannel,
       openThread,
+      jumpToMessage,
+      clearFocusedMessage,
       closeThread,
       createChannel,
+      deleteChannel,
       createAgent,
       updateAgent,
       deleteIdentity,
       sendMessage,
       deleteMessage,
       ackUnread,
+      unackMessage,
       resolveApproval,
       updateDraft,
       startOrReloadRuntime,
       stopRuntime,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
-      refreshTerminals,
       forkSessionToTerminal,
       switchTerminalToChat,
       openTerminalTab,
       closeTerminalPanel,
-      readTerminalBuffer,
+      attachTerminal,
+      detachTerminal,
       writeTerminal,
       resizeTerminal,
+      subscribeTerminalOutput,
     ],
   );
 

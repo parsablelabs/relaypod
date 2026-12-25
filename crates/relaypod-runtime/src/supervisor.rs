@@ -236,6 +236,7 @@ impl WatcherReporter {
 
 struct RunningTarget {
     shutdown_tx: tokio_watch::Sender<bool>,
+    cancel_turn_tx: tokio_watch::Sender<u64>,
     task: JoinHandle<()>,
 }
 
@@ -300,7 +301,9 @@ impl RuntimeSupervisor {
         (self.on_update)(snap);
     }
 
-    /// Stops a single agent target by `token_name` (or matching handle/identity_id) without stopping other agents.
+    /// Cancels the currently active turn for a single agent target by `token_name`
+    /// (or matching handle/identity_id) while keeping the agent connected and online
+    /// for future mentions.
     pub fn stop_target(&mut self, token_name_or_handle: &str) -> bool {
         let resolved_key = if self.targets.contains_key(token_name_or_handle) {
             Some(token_name_or_handle.to_string())
@@ -321,19 +324,15 @@ impl RuntimeSupervisor {
         let Some(key) = resolved_key else {
             return false;
         };
-        let Some(running) = self.targets.remove(&key) else {
+        let Some(running) = self.targets.get(&key) else {
             return false;
         };
-        let _ = running.shutdown_tx.send(true);
-        running.task.abort();
+        running
+            .cancel_turn_tx
+            .send_modify(|gen| *gen = gen.wrapping_add(1));
 
         if let Some(ref reporter) = self.reporter {
-            reporter.set_target_phase(&key, TargetPhase::Stopped);
-            if self.targets.is_empty() {
-                let mut guard = reporter.state.lock().expect("runtime state lock poisoned");
-                guard.snapshot.running = false;
-            }
-            reporter.push_log(format!("[{key}] stopped by user"));
+            reporter.push_log(format!("[{key}] stop requested by user"));
             self.last_snapshot = reporter.snapshot();
         }
         true
@@ -484,6 +483,7 @@ impl RuntimeSupervisor {
         let mut running_targets = BTreeMap::new();
         for target in plan.targets {
             let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
+            let (cancel_turn_tx, cancel_turn_rx) = tokio_watch::channel(0u64);
             let sessions_clone = sessions.clone();
             let default_workspace = plan.default_workspace.clone();
             let rep_clone = reporter.clone();
@@ -496,6 +496,7 @@ impl RuntimeSupervisor {
                     default_workspace,
                     Some(rep_clone.clone()),
                     shutdown_rx,
+                    cancel_turn_rx,
                 )
                 .await
                 {
@@ -505,7 +506,14 @@ impl RuntimeSupervisor {
                     rep_clone.push_log(format!("[{label}] error: {msg}"));
                 }
             });
-            running_targets.insert(key, RunningTarget { shutdown_tx, task });
+            running_targets.insert(
+                key,
+                RunningTarget {
+                    shutdown_tx,
+                    cancel_turn_tx,
+                    task,
+                },
+            );
         }
 
         self.targets = running_targets;

@@ -157,6 +157,9 @@ export interface WorkspaceApiService {
     endpoint: WorkspaceEndpoint,
     options?: {
       readonly onStatus?: (status: "connected" | "reconnecting") => void;
+      readonly onSender?: (
+        send: ((payload: Record<string, unknown>) => boolean) | null,
+      ) => void;
     },
   ) => Stream.Stream<WsEvent, WorkspaceApiError>;
 }
@@ -344,6 +347,9 @@ export function makeWorkspaceApi(
   const singleWsConnection = (
     endpoint: WorkspaceEndpoint,
     onStatus?: (status: "connected" | "reconnecting") => void,
+    onSender?: (
+      send: ((payload: Record<string, unknown>) => boolean) | null,
+    ) => void,
   ): Stream.Stream<WsEvent, WorkspaceApiError> =>
     Stream.async<WsEvent, WorkspaceApiError>((emit) => {
       // Browser/WebView WebSocket cannot set custom Authorization headers; RelayPod accepts
@@ -362,8 +368,15 @@ export function makeWorkspaceApi(
         }
       };
 
+      const sendJson = (payload: Record<string, unknown>): boolean => {
+        if (ws.readyState !== WebSocket.OPEN) return false;
+        ws.send(JSON.stringify(payload));
+        return true;
+      };
+
       ws.addEventListener("open", () => {
         onStatus?.("connected");
+        onSender?.(sendJson);
         pingTimer = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: "ping" }));
@@ -384,6 +397,7 @@ export function makeWorkspaceApi(
 
       ws.addEventListener("error", () => {
         clearPing();
+        onSender?.(null);
         onStatus?.("reconnecting");
         void emit.fail(
           new NetworkError({
@@ -395,6 +409,7 @@ export function makeWorkspaceApi(
 
       ws.addEventListener("close", (ev) => {
         clearPing();
+        onSender?.(null);
         onStatus?.("reconnecting");
         if (ev.code === 4001 || ev.code === 4003) {
           void emit.fail(
@@ -415,6 +430,7 @@ export function makeWorkspaceApi(
 
       return Effect.sync(() => {
         clearPing();
+        onSender?.(null);
         if (
           ws.readyState === WebSocket.OPEN ||
           ws.readyState === WebSocket.CONNECTING
@@ -519,7 +535,7 @@ export function makeWorkspaceApi(
         decision,
       }),
     streamEvents: (ep, options) =>
-      singleWsConnection(ep, options?.onStatus).pipe(
+      singleWsConnection(ep, options?.onStatus, options?.onSender).pipe(
         Stream.retry(
           Schedule.exponential("1 second").pipe(
             Schedule.union(Schedule.spaced("5 seconds")),

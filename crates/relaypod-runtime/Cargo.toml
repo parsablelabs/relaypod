@@ -8,7 +8,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 futures-util.workspace = true
+portable-pty = "0.8"
 relaypod-client = { path = "../relaypod-client" }
 relaypod-core = { path = "../relaypod-core" }
 serde.workspace = true

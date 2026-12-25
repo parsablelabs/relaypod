@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -10,12 +10,20 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { channelDraftKey, type Identity } from "../api/index.js";
+import { channelDraftKey, type Channel, type Identity } from "../api/index.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
 import { AgentHandleMenu } from "./components/AgentHandleMenu.js";
 import { AgentModal } from "./components/AgentModal.js";
+import {
+  AgentStreamCard,
+  AgentStreamPreview,
+} from "./components/AgentStreamCard.js";
 import { Composer } from "./components/Composer.js";
 import { MessageBody } from "./components/MessageBody.js";
+import {
+  MessageContextMenu,
+  type MessageContextMenuState,
+} from "./components/MessageContextMenu.js";
 import { RuntimeDrawer } from "./components/RuntimeDrawer.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { TerminalPanel } from "./components/TerminalPanel.js";
@@ -30,6 +38,7 @@ function RelayPodShell() {
     state,
     activeChannelId,
     activeThreadId,
+    focusedMessage,
     runtimeSnapshots,
     terminalSessions,
     terminalPanelOpen,
@@ -38,7 +47,9 @@ function RelayPodShell() {
     clearError,
     selectChannel,
     openThread,
+    jumpToMessage,
     createChannel,
+    deleteChannel,
     sendMessage,
     deleteMessage,
     ackUnread,
@@ -55,9 +66,16 @@ function RelayPodShell() {
   const [showCreateChannel, setShowCreateChannel] = useState(false);
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelDesc, setNewChannelDesc] = useState("");
+  const [deletingChannel, setDeletingChannel] = useState<Channel | null>(null);
+  const [isDeletingChannel, setIsDeletingChannel] = useState(false);
   const [threadWidthPct, setThreadWidthPct] = useState(50);
   const [isResizingThread, setIsResizingThread] = useState(false);
+  const [contextMenu, setContextMenu] =
+    useState<MessageContextMenuState | null>(null);
   const contentSplitRef = useRef<HTMLDivElement | null>(null);
+  const feedScrollRef = useRef<HTMLDivElement | null>(null);
+  const feedStickToBottomRef = useRef(true);
+  const handledFeedFocusSeqRef = useRef<number | null>(null);
   const prevThreadOpenRef = useRef(false);
 
   // Always start thread panel at 50% when opened
@@ -97,6 +115,10 @@ function RelayPodShell() {
   const messages = activeChannelId
     ? (state.messagesByChannel[activeChannelId] ?? [])
     : [];
+  const unreadMessageIds = useMemo(
+    () => new Set(state.unread.map((u) => u.message_id)),
+    [state.unread],
+  );
   const draftKey = activeChannelId ? channelDraftKey(activeChannelId) : "";
   const draft = draftKey ? (state.drafts[draftKey] ?? "") : "";
 
@@ -104,8 +126,67 @@ function RelayPodShell() {
     ? runtimeSnapshots[activeWorkspace.id]
     : undefined;
 
+  const channelWorkers = activeChannelId
+    ? state.activeWorkers.filter((w) => w.channel_id === activeChannelId)
+    : [];
+  const channelLevelWorkers = channelWorkers.filter((w) => w.thread_id === null);
+
+  const channelStreamSignature = channelWorkers
+    .map(
+      (w) =>
+        `${w.identity_id}:${w.thread_id ?? ""}:${w.state}:${w.progress?.step ?? ""}:${w.progress?.thinking?.length ?? 0}:${w.progress?.text?.length ?? 0}`,
+    )
+    .join("|");
+
+  useEffect(() => {
+    const el = feedScrollRef.current;
+    if (
+      el &&
+      feedStickToBottomRef.current &&
+      !showUnread &&
+      !(focusedMessage && focusedMessage.channelId === activeChannelId)
+    ) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    activeChannelId,
+    messages.length,
+    channelStreamSignature,
+    showUnread,
+    focusedMessage,
+  ]);
+
+  // Scroll the main channel feed to the thread root when jumping from Unread Queue
+  useEffect(() => {
+    if (
+      showUnread ||
+      !focusedMessage ||
+      focusedMessage.channelId !== activeChannelId
+    ) {
+      return;
+    }
+    if (handledFeedFocusSeqRef.current === focusedMessage.seq) return;
+    const container = feedScrollRef.current;
+    if (!container) return;
+    const targetEl = container.querySelector<HTMLElement>(
+      `[data-message-id="${CSS.escape(focusedMessage.threadId)}"]`,
+    );
+    if (!targetEl) return;
+    feedStickToBottomRef.current = false;
+    handledFeedFocusSeqRef.current = focusedMessage.seq;
+    targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [focusedMessage, activeChannelId, messages.length, showUnread]);
+
+  const handleFeedScroll = () => {
+    const el = feedScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    feedStickToBottomRef.current = distanceFromBottom < 120;
+  };
+
   const handleSend = async () => {
     if (!activeChannelId || !draft.trim()) return;
+    feedStickToBottomRef.current = true;
     await sendMessage(activeChannelId, draft, null);
   };
 
@@ -122,12 +203,26 @@ function RelayPodShell() {
     setShowUnread(false);
   };
 
+  const handleConfirmDeleteChannel = async () => {
+    if (!deletingChannel || isDeletingChannel) return;
+    setIsDeletingChannel(true);
+    try {
+      await deleteChannel(deletingChannel.id);
+      setDeletingChannel(null);
+    } catch {
+      // Error banner is shown by context
+    } finally {
+      setIsDeletingChannel(false);
+    }
+  };
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
       <WorkspaceRail onOpenAddWorkspace={() => setShowWorkspaceModal(true)} />
 
       <Sidebar
         onOpenCreateChannel={() => setShowCreateChannel(true)}
+        onDeleteChannel={(ch) => setDeletingChannel(ch)}
         onOpenCreateAgent={() => {
           setEditingAgent(null);
           setShowAgentModal(true);
@@ -301,7 +396,11 @@ function RelayPodShell() {
         )}
 
         {/* Feed or Unread Queue */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+        <div
+          ref={feedScrollRef}
+          onScroll={handleFeedScroll}
+          className="flex-1 overflow-y-auto px-5 py-4 space-y-4"
+        >
           {!activeWorkspace ? (
             <div className="flex h-full flex-col items-center justify-center text-center space-y-3">
               <p className="text-sm text-zinc-400">
@@ -325,7 +424,28 @@ function RelayPodShell() {
               state.unread.map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setShowUnread(false);
+                    void jumpToMessage(
+                      item.channel_id,
+                      item.message_id,
+                      item.parent_id,
+                    );
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setShowUnread(false);
+                      void jumpToMessage(
+                        item.channel_id,
+                        item.message_id,
+                        item.parent_id,
+                      );
+                    }
+                  }}
+                  className="cursor-pointer rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2 transition-colors hover:border-zinc-700 hover:bg-zinc-900"
                 >
                   <div className="flex items-center justify-between text-xs">
                     <div className="flex items-center gap-2">
@@ -341,7 +461,10 @@ function RelayPodShell() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => void ackUnread(item.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void ackUnread(item.id);
+                      }}
                       className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
                     >
                       <Check className="h-3 w-3 text-emerald-400" />
@@ -353,10 +476,23 @@ function RelayPodShell() {
               ))
             )
           ) : (
-            messages.map((msg) => (
+            messages.map((msg) => {
+              const isUnread = unreadMessageIds.has(msg.id);
+              return (
               <article
                 key={msg.id}
-                className="group rounded-xl px-3 py-2 transition-colors hover:bg-zinc-900/60"
+                data-message-id={msg.id}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setContextMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    messageId: msg.id,
+                  });
+                }}
+                className={`group rounded-xl px-3 py-2 transition-colors hover:bg-zinc-900/60 ${
+                  isUnread ? "bg-blue-500/5 ring-1 ring-blue-500/20" : ""
+                }`}
               >
                 <div className="mb-1 flex items-center justify-between">
                   <div className="flex items-center gap-2 text-xs">
@@ -378,6 +514,11 @@ function RelayPodShell() {
                         minute: "2-digit",
                       })}
                     </span>
+                    {isUnread && (
+                      <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
+                        Un-acked
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
                     <button
@@ -426,9 +567,48 @@ function RelayPodShell() {
                       </button>
                     ))}
                 </div>
+                {channelWorkers
+                  .filter((w) => w.thread_id === msg.id)
+                  .map((w) => (
+                    <AgentStreamPreview
+                      key={`${w.identity_id}:${w.thread_id ?? ""}`}
+                      worker={w}
+                      onClick={() => void openThread(msg.id)}
+                    />
+                  ))}
               </article>
-            ))
+              );
+            })
           )}
+          {!showUnread &&
+            activeWorkspace &&
+            channelLevelWorkers.map((worker) => {
+              const localTarget =
+                worker.state === "working"
+                  ? activeRuntimeSnap?.targets.find(
+                      (t) =>
+                        (t.identity_id === worker.identity_id ||
+                          t.handle === worker.handle ||
+                          t.token_name === worker.handle) &&
+                        t.phase.kind === "working",
+                    )
+                  : undefined;
+              return (
+                <AgentStreamCard
+                  key={`${worker.identity_id}:channel`}
+                  worker={worker}
+                  onStop={
+                    capabilities.agentRuntime && localTarget
+                      ? () =>
+                          void stopRuntimeAgent(
+                            activeWorkspace.id,
+                            localTarget.token_name,
+                          )
+                      : undefined
+                  }
+                />
+              );
+            })}
         </div>
 
         {/* Active Workers Strip */}
@@ -458,7 +638,9 @@ function RelayPodShell() {
                     }`}
                   />
                   <span className="text-zinc-200">@{w.handle}</span>
-                  <span>{w.state}</span>
+                  <span className="max-w-[200px] truncate">
+                    {w.progress?.step ?? w.state}
+                  </span>
                   {capabilities.agentRuntime && activeWorkspace && localTarget && (
                     <button
                       type="button"
@@ -522,14 +704,15 @@ function RelayPodShell() {
               <button
                 key={t.terminal_id}
                 type="button"
+                title={
+                  t.alive
+                    ? `Open @${t.handle} terminal`
+                    : `Re-open @${t.handle} terminal session`
+                }
                 onClick={() => openTerminalTab(t.terminal_id)}
                 className="inline-flex items-center gap-1.5 rounded bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-zinc-800"
               >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    t.alive ? "bg-emerald-400" : "bg-zinc-500"
-                  }`}
-                />
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <Terminal className="h-3 w-3" />
                 <span>@{t.handle}</span>
               </button>
@@ -544,6 +727,11 @@ function RelayPodShell() {
 
       <RuntimeDrawer open={showRuntime} onClose={() => setShowRuntime(false)} />
 
+      <MessageContextMenu
+        menu={contextMenu}
+        onClose={() => setContextMenu(null)}
+      />
+
       <WorkspaceModal
         open={showWorkspaceModal}
         onClose={() => setShowWorkspaceModal(false)}
@@ -556,6 +744,66 @@ function RelayPodShell() {
           setEditingAgent(null);
         }}
       />
+
+      {deletingChannel && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!isDeletingChannel) setDeletingChannel(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-channel-title"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Trash2 className="h-4 w-4 shrink-0 text-red-400" />
+                <h2
+                  id="delete-channel-title"
+                  className="text-sm font-semibold text-zinc-100"
+                >
+                  Delete #{deletingChannel.name}?
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingChannel}
+                onClick={() => setDeletingChannel(null)}
+                className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-zinc-400">
+              If this channel has no messages, it will be permanently removed
+              from the database. If it contains messages, it will be archived
+              and hidden from the UI while preserving its history.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingChannel}
+                onClick={() => setDeletingChannel(null)}
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingChannel}
+                onClick={() => void handleConfirmDeleteChannel()}
+                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {isDeletingChannel ? "Deleting…" : "Delete channel"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

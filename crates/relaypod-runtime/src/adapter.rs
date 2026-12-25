@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::RelayPodClient;
-use relaypod_core::{ActivityState, ApprovalDecision, UnreadItem, WsClientMessage};
+use relaypod_core::{
+    ActivityProgress, ActivityState, ApprovalDecision, UnreadItem, WsClientMessage,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{ResolvedTarget, SessionStore};
@@ -106,6 +108,7 @@ pub struct ActivityUpdate {
     pub state: ActivityState,
     pub pane_id: Option<String>,
     pub detail: Option<String>,
+    pub progress: Option<ActivityProgress>,
 }
 
 impl ActivityUpdate {
@@ -114,6 +117,7 @@ impl ActivityUpdate {
             state: ActivityState::Working,
             pane_id: None,
             detail: None,
+            progress: None,
         }
     }
 
@@ -122,6 +126,19 @@ impl ActivityUpdate {
             state: ActivityState::Working,
             pane_id: None,
             detail: Some(detail.into()),
+            progress: None,
+        }
+    }
+
+    pub fn working_with_progress(
+        detail: Option<String>,
+        progress: ActivityProgress,
+    ) -> Self {
+        Self {
+            state: ActivityState::Working,
+            pane_id: None,
+            detail,
+            progress: (!progress.is_empty()).then_some(progress),
         }
     }
 
@@ -130,6 +147,7 @@ impl ActivityUpdate {
             state: ActivityState::Blocked,
             pane_id,
             detail,
+            progress: None,
         }
     }
 }

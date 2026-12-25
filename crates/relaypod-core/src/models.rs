@@ -147,6 +147,8 @@ pub struct AgentConfig {
     pub cooldown_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_remote_terminal: Option<bool>,
 }
 
 impl AgentConfig {
@@ -166,6 +168,7 @@ impl AgentConfig {
             && self.drain_on_start.is_none()
             && self.cooldown_secs.is_none()
             && self.description.is_none()
+            && self.allow_remote_terminal.is_none()
     }
 
     /// Returns default CLI flags for a new agent registered without explicit `args`.
@@ -382,6 +385,8 @@ pub struct UpdateChannelRequest {
 pub struct DeletedChannel {
     pub channel_id: String,
     pub unread_removed: HashMap<String, i64>,
+    /// True when the channel had messages and was archived instead of hard-deleted.
+    pub archived: bool,
 }
 
 /// Identifies a deleted identity.
@@ -418,8 +423,8 @@ pub struct ServerInstructions {
 pub struct PostMessageResult {
     pub message: Message,
     pub created_unread: Vec<UnreadItem>,
-    /// Unread item newly acknowledged by this post.
-    pub acked_unread_id: Option<String>,
+    /// Unread items newly acknowledged by this post.
+    pub acked_unread_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,6 +441,48 @@ pub enum ActivityState {
     #[default]
     Working,
     Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityToolStatus {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityToolStep {
+    pub title: String,
+    #[serde(default)]
+    pub status: ActivityToolStatus,
+}
+
+/// Structured live streaming progress reported by an agent while working on a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityProgress {
+    /// Short human-readable label for the current phase/step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Live streaming reasoning/thinking text (tail-windowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Live streaming assistant response text (tail-windowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Recent tool/action steps executed during the current turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ActivityToolStep>,
+}
+
+impl ActivityProgress {
+    pub fn is_empty(&self) -> bool {
+        self.step.is_none()
+            && self.thinking.is_none()
+            && self.text.is_none()
+            && self.tools.is_empty()
+    }
 }
 
 /// Human decision for a pending agent tool/permission approval request.
@@ -464,6 +511,17 @@ pub struct ApprovalRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveApprovalRequest {
     pub decision: ApprovalDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSessionSummary {
+    pub terminal_id: String,
+    pub identity_id: String,
+    pub handle: String,
+    pub channel_id: String,
+    pub thread_id: String,
+    pub harness: String,
+    pub alive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,6 +572,8 @@ pub enum WsEvent {
         pane_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<ActivityProgress>,
     },
     #[serde(rename = "approval.requested")]
     ApprovalRequested(ApprovalRequest),
@@ -523,6 +583,65 @@ pub enum WsEvent {
         identity_id: String,
         decision: ApprovalDecision,
         resolved_by: String,
+    },
+    /// Sent on WS connect so clients immediately know which sessions are in terminal mode.
+    #[serde(rename = "terminal.sessions_snapshot")]
+    TerminalSessionsSnapshot(Vec<TerminalSessionSummary>),
+    /// Broadcast when an agent session enters, updates, or leaves terminal mode.
+    #[serde(rename = "terminal.state_changed")]
+    TerminalStateChanged {
+        session: TerminalSessionSummary,
+        active: bool,
+    },
+    /// Directed to an agent's runtime connection to open/fork a PTY terminal session.
+    #[serde(rename = "terminal.open_requested")]
+    TerminalOpenRequested {
+        terminal_id: String,
+        channel_id: String,
+        thread_id: String,
+        subscriber_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Directed to an agent's runtime connection to replay buffered PTY output to a subscriber.
+    #[serde(rename = "terminal.attach_requested")]
+    TerminalAttachRequested {
+        terminal_id: String,
+        subscriber_id: String,
+    },
+    /// Directed to an agent's runtime connection with keystrokes for a live PTY.
+    #[serde(rename = "terminal.input")]
+    TerminalInput {
+        terminal_id: String,
+        data_base64: String,
+    },
+    /// Directed to an agent's runtime connection to resize a live PTY.
+    #[serde(rename = "terminal.resize")]
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Directed to an agent's runtime connection to close PTY, fork back to chat, and summarize.
+    #[serde(rename = "terminal.switch_to_chat_requested")]
+    TerminalSwitchToChatRequested { terminal_id: String },
+    /// Directed to attached human UI subscriber(s) with live PTY output bytes.
+    #[serde(rename = "terminal.output")]
+    TerminalOutput {
+        terminal_id: String,
+        data_base64: String,
+    },
+    /// Directed to a specific human UI subscriber with buffered PTY output on attach.
+    #[serde(rename = "terminal.buffer_snapshot")]
+    TerminalBufferSnapshot {
+        terminal_id: String,
+        data_base64: String,
+    },
+    /// Directed to a human UI subscriber when a terminal action fails or is unauthorized.
+    #[serde(rename = "terminal.error")]
+    TerminalError {
+        terminal_id: String,
+        message: String,
     },
 }
 
@@ -540,6 +659,8 @@ pub enum WsClientMessage {
         pane_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<ActivityProgress>,
     },
     ApprovalRequested {
         request_id: String,
@@ -548,6 +669,53 @@ pub enum WsClientMessage {
         summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    // Human -> Server terminal relay requests
+    TerminalOpen {
+        terminal_id: String,
+        identity_id: String,
+        channel_id: String,
+        thread_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalAttach {
+        terminal_id: String,
+    },
+    TerminalDetach {
+        terminal_id: String,
+    },
+    TerminalInput {
+        terminal_id: String,
+        data_base64: String,
+    },
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalSwitchToChat {
+        terminal_id: String,
+    },
+    // Agent Runtime -> Server terminal relay responses/streams
+    TerminalState {
+        session: TerminalSessionSummary,
+        active: bool,
+    },
+    TerminalOutput {
+        terminal_id: String,
+        data_base64: String,
+    },
+    TerminalBufferSnapshot {
+        terminal_id: String,
+        subscriber_id: String,
+        data_base64: String,
+    },
+    TerminalError {
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscriber_id: Option<String>,
+        message: String,
     },
 }
 

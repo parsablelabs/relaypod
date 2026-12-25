@@ -2,14 +2,18 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use relaypod_core::{ApprovalDecision, EffortLevel, PermissionLevel};
+use relaypod_core::{
+    ActivityProgress, ActivityToolStatus, ActivityToolStep, ApprovalDecision, EffortLevel,
+    PermissionLevel,
+};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tracing::{debug, error, info, warn};
 
 use super::adapter::{ActivityUpdate, DispatchContext, DispatchOutcome, WatcherAdapter};
@@ -68,15 +72,180 @@ enum RpcAttemptError {
 }
 
 type RpcPool = Arc<AsyncMutex<HashMap<WorkerKey, Arc<WarmRpcWorker>>>>;
+type ClaudePool = Arc<AsyncMutex<HashMap<ClaudeWorkerKey, Arc<WarmClaudeWorker>>>>;
+
+const MAX_WARM_CLAUDE_PER_IDENTITY: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClaudeWorkerKey {
+    identity_id: String,
+    thread_id: String,
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<EffortLevel>,
+    permission_level: Option<PermissionLevel>,
+    args: Option<String>,
+}
+
+/// Bidirectional NDJSON stdio client for Claude Code (`--input-format stream-json --output-format stream-json`).
+struct ClaudeStreamClient {
+    out_tx: mpsc::UnboundedSender<String>,
+    incoming_rx: AsyncMutex<mpsc::UnboundedReceiver<Value>>,
+    alive: Arc<AtomicBool>,
+    child: AsyncMutex<Option<Child>>,
+}
+
+impl ClaudeStreamClient {
+    fn spawn(mut cmd: Command) -> Result<Self, String> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn claude stream-json process: {err}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to capture claude stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to capture claude stdout".to_string())?;
+
+        Ok(Self::from_io(stdin, stdout, Some(child)))
+    }
+
+    fn from_io<W, R>(writer: W, reader: R, child: Option<Child>) -> Self
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Value>();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let writer_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            let mut writer = writer;
+            while let Some(line) = out_rx.recv().await {
+                if writer.write_all(line.as_bytes()).await.is_err()
+                    || writer.write_all(b"\n").await.is_err()
+                    || writer.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            writer_alive.store(false, Ordering::Release);
+        });
+
+        let reader_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(val) => {
+                        if incoming_tx.send(val).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        debug!(line = %trimmed, "ignoring non-JSON line from claude stream-json");
+                    }
+                }
+            }
+            reader_alive.store(false, Ordering::Release);
+        });
+
+        Self {
+            out_tx,
+            incoming_rx: AsyncMutex::new(incoming_rx),
+            alive,
+            child: AsyncMutex::new(child),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn send(&self, payload: &Value) -> Result<(), String> {
+        let serialized = serde_json::to_string(payload)
+            .map_err(|err| format!("failed to serialize claude message: {err}"))?;
+        self.out_tx
+            .send(serialized)
+            .map_err(|_| "claude stream-json stdin closed".to_string())
+    }
+
+    async fn recv(&self) -> Option<Value> {
+        self.incoming_rx.lock().await.recv().await
+    }
+
+    async fn drain_stale(&self) {
+        let mut rx = self.incoming_rx.lock().await;
+        while rx.try_recv().is_ok() {}
+    }
+
+    async fn shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+struct WarmClaudeWorker {
+    stream: ClaudeStreamClient,
+    has_completed_turn: AsyncMutex<bool>,
+    approved_tools_for_session: AsyncMutex<HashSet<String>>,
+    last_used: AsyncMutex<Instant>,
+}
+
+impl WarmClaudeWorker {
+    fn new(stream: ClaudeStreamClient) -> Self {
+        Self {
+            stream,
+            has_completed_turn: AsyncMutex::new(false),
+            approved_tools_for_session: AsyncMutex::new(HashSet::new()),
+            last_used: AsyncMutex::new(Instant::now()),
+        }
+    }
+
+    async fn touch(&self) {
+        *self.last_used.lock().await = Instant::now();
+    }
+
+    async fn is_tool_approved_for_session(&self, tool_name: &str) -> bool {
+        self.approved_tools_for_session
+            .lock()
+            .await
+            .contains(&tool_name.to_ascii_lowercase())
+    }
+
+    async fn mark_tool_approved_for_session(&self, tool_name: &str) {
+        self.approved_tools_for_session
+            .lock()
+            .await
+            .insert(tool_name.to_ascii_lowercase());
+    }
+}
 
 /// Adapter that executes headless CLI commands directly:
-/// - Bidirectional JSON-RPC streaming for `codex` (`codex app-server`) and `agy` (`agy acp --stdio`)
+/// - Bidirectional streaming for `codex` (`codex app-server`), `agy` (`agy acp --stdio`), and
+///   `claude` (`claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`)
 ///   with warm process reuse, session persistence, and interactive approval callbacks
-/// - One-shot headless `claude -p` (with JSON session ID capture & resume) and `gemini -p` / `pi -p`
+/// - One-shot headless `gemini -p` / `pi -p` (and fallback for RPC harnesses)
 /// - Custom shell `exec:` commands when `agent_type` is not set
 #[derive(Clone, Default)]
 pub struct ExecAdapter {
     pool: RpcPool,
+    claude_pool: ClaudePool,
 }
 
 impl ExecAdapter {
@@ -84,7 +253,7 @@ impl ExecAdapter {
         Self::default()
     }
 
-    /// Cleanly terminates all warm RPC child processes owned by this adapter.
+    /// Cleanly terminates all warm RPC/stream child processes owned by this adapter.
     pub async fn shutdown(&self) {
         let workers: Vec<Arc<WarmRpcWorker>> = {
             let mut guard = self.pool.lock().await;
@@ -92,6 +261,14 @@ impl ExecAdapter {
         };
         for worker in workers {
             worker.rpc.shutdown().await;
+        }
+
+        let claude_workers: Vec<Arc<WarmClaudeWorker>> = {
+            let mut guard = self.claude_pool.lock().await;
+            guard.drain().map(|(_, w)| w).collect()
+        };
+        for worker in claude_workers {
+            worker.stream.shutdown().await;
         }
     }
 }
@@ -103,8 +280,8 @@ impl WatcherAdapter for ExecAdapter {
 
     fn progress_aware(&self, target: &super::ResolvedTarget) -> bool {
         match &target.agent_type {
-            Some(AgentType::Codex) => true,
-            Some(AgentType::Other(other)) if other == "agy" => true,
+            Some(AgentType::Codex | AgentType::Claude) => true,
+            Some(AgentType::Other(other)) if matches!(other.as_str(), "agy" | "gemini") => true,
             _ => false,
         }
     }
@@ -151,6 +328,31 @@ impl WatcherAdapter for ExecAdapter {
                             );
                             run_managed_agent_oneshot(
                                 &AgentType::Other(other.clone()),
+                                &ctx,
+                                existing_session.as_deref(),
+                            )
+                            .await
+                        }
+                        Err(RpcAttemptError::Runtime(err)) => Err(err),
+                    }
+                }
+                Some(AgentType::Claude) => {
+                    match run_claude_stream_turn(
+                        &self.claude_pool,
+                        &ctx,
+                        existing_session.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(RpcAttemptError::Startup(err)) => {
+                            warn!(
+                                handle = %ctx.handle,
+                                error = %err,
+                                "claude stream-json unavailable; falling back to one-shot `claude -p`"
+                            );
+                            run_managed_agent_oneshot(
+                                &AgentType::Claude,
                                 &ctx,
                                 existing_session.as_deref(),
                             )
@@ -440,13 +642,28 @@ async fn run_codex_rpc_turn(
     result.map_err(RpcAttemptError::Runtime)
 }
 
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
-const PROGRESS_MAX_TAIL_BYTES: usize = 1400;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+const PROGRESS_MAX_THINKING_BYTES: usize = 2400;
+const PROGRESS_MAX_TEXT_BYTES: usize = 4096;
+const PROGRESS_MAX_TOOLS: usize = 12;
 
-/// Throttled live-progress accumulator for progress-aware RPC adapters.
+fn append_tail_bounded(buf: &mut String, chunk: &str, max_bytes: usize) {
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+/// Throttled live-progress accumulator for streaming adapters.
 struct ProgressEmitter {
     step: Option<String>,
+    thinking_tail: String,
     text_tail: String,
+    tools: Vec<ActivityToolStep>,
     last_emit: Option<Instant>,
 }
 
@@ -454,7 +671,9 @@ impl ProgressEmitter {
     fn new() -> Self {
         Self {
             step: None,
+            thinking_tail: String::new(),
             text_tail: String::new(),
+            tools: Vec::new(),
             last_emit: None,
         }
     }
@@ -468,19 +687,84 @@ impl ProgressEmitter {
         self.emit(ctx, true);
     }
 
+    fn push_thinking(&mut self, ctx: &DispatchContext<'_>, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.step.is_none() {
+            self.step = Some("Thinking...".to_string());
+        }
+        append_tail_bounded(&mut self.thinking_tail, chunk, PROGRESS_MAX_THINKING_BYTES);
+        self.emit(ctx, false);
+    }
+
     fn push_text(&mut self, ctx: &DispatchContext<'_>, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
-        self.text_tail.push_str(chunk);
-        if self.text_tail.len() > PROGRESS_MAX_TAIL_BYTES {
-            let mut cut = self.text_tail.len() - PROGRESS_MAX_TAIL_BYTES;
-            while !self.text_tail.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.text_tail.drain(..cut);
-        }
+        append_tail_bounded(&mut self.text_tail, chunk, PROGRESS_MAX_TEXT_BYTES);
         self.emit(ctx, false);
+    }
+
+    fn start_tool(&mut self, ctx: &DispatchContext<'_>, title: impl Into<String>) {
+        let title = title.into().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        self.step = Some(title.clone());
+        if let Some(last) = self.tools.last_mut() {
+            if last.title == title && last.status == ActivityToolStatus::Running {
+                self.emit(ctx, true);
+                return;
+            }
+        }
+        self.tools.push(ActivityToolStep {
+            title,
+            status: ActivityToolStatus::Running,
+        });
+        if self.tools.len() > PROGRESS_MAX_TOOLS {
+            let excess = self.tools.len() - PROGRESS_MAX_TOOLS;
+            self.tools.drain(..excess);
+        }
+        self.emit(ctx, true);
+    }
+
+    fn update_tool(
+        &mut self,
+        ctx: &DispatchContext<'_>,
+        title: impl Into<String>,
+        status: ActivityToolStatus,
+    ) {
+        let title = title.into().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        if status == ActivityToolStatus::Running {
+            self.step = Some(title.clone());
+        }
+        if let Some(existing) = self
+            .tools
+            .iter_mut()
+            .rev()
+            .find(|t| t.title == title)
+        {
+            existing.status = status;
+        } else {
+            self.tools.push(ActivityToolStep { title, status });
+            if self.tools.len() > PROGRESS_MAX_TOOLS {
+                let excess = self.tools.len() - PROGRESS_MAX_TOOLS;
+                self.tools.drain(..excess);
+            }
+        }
+        self.emit(ctx, true);
+    }
+
+    fn finish_active_tools(&mut self) {
+        for tool in &mut self.tools {
+            if tool.status == ActivityToolStatus::Running {
+                tool.status = ActivityToolStatus::Completed;
+            }
+        }
     }
 
     fn emit(&mut self, ctx: &DispatchContext<'_>, force: bool) {
@@ -492,9 +776,34 @@ impl ProgressEmitter {
         {
             return;
         }
-        if let Some(detail) = self.format_detail() {
+        let progress = self.build_progress();
+        if !progress.is_empty() {
+            let detail = self.format_detail();
             self.last_emit = Some(now);
-            (ctx.on_activity)(ActivityUpdate::working_with_detail(detail));
+            (ctx.on_activity)(ActivityUpdate::working_with_progress(detail, progress));
+        }
+    }
+
+    fn build_progress(&self) -> ActivityProgress {
+        let step = self
+            .step
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let thinking = {
+            let trimmed = self.thinking_tail.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let text = {
+            let trimmed = self.text_tail.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        ActivityProgress {
+            step,
+            thinking,
+            text,
+            tools: self.tools.clone(),
         }
     }
 
@@ -647,9 +956,10 @@ async fn drive_codex_turn(
                         return Err("codex turn cancelled".to_string());
                     }
                     "item/started" => {
-                        if let Some(step) = format_codex_item_step(&params) {
-                            progress.set_step(ctx, step);
-                        }
+                        handle_codex_item_started(&params, &mut progress, ctx);
+                    }
+                    "item/completed" => {
+                        handle_codex_item_completed(&params, &mut progress, ctx);
                     }
                     other if other.ends_with("Delta") || other.ends_with("/delta") => {
                         if let Some(delta) = params
@@ -657,7 +967,17 @@ async fn drive_codex_turn(
                             .or_else(|| params.get("text"))
                             .and_then(Value::as_str)
                         {
-                            progress.push_text(ctx, delta);
+                            let lower = other.to_ascii_lowercase();
+                            if lower.contains("reasoning") || lower.contains("thought") {
+                                progress.push_thinking(ctx, delta);
+                            } else if lower.contains("commandexecution")
+                                || lower.contains("command_execution")
+                                || lower.contains("output")
+                            {
+                                // Avoid flooding assistant response text with raw command stdout.
+                            } else {
+                                progress.push_text(ctx, delta);
+                            }
                         }
                     }
                     _ => {
@@ -713,6 +1033,52 @@ fn extract_codex_thread_id(val: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| is_safe_session_id(s))
         .map(ToString::to_string)
+}
+
+fn handle_codex_item_started(
+    params: &Value,
+    progress: &mut ProgressEmitter,
+    ctx: &DispatchContext<'_>,
+) {
+    let item = params.get("item").unwrap_or(params);
+    let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "reasoning" => progress.set_step(ctx, "Thinking..."),
+        "agentMessage" | "agent_message" => {
+            progress.finish_active_tools();
+            progress.set_step(ctx, "Writing response...");
+        }
+        _ => {
+            if let Some(step) = format_codex_item_step(params) {
+                progress.start_tool(ctx, step);
+            }
+        }
+    }
+}
+
+fn handle_codex_item_completed(
+    params: &Value,
+    progress: &mut ProgressEmitter,
+    ctx: &DispatchContext<'_>,
+) {
+    let item = params.get("item").unwrap_or(params);
+    let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    if matches!(
+        kind,
+        "commandExecution" | "command_execution" | "fileChange" | "file_change" | "mcpToolCall" | "mcp_tool_call"
+    ) {
+        let status = match item.get("status").and_then(Value::as_str) {
+            Some("failed" | "error") => ActivityToolStatus::Failed,
+            _ => ActivityToolStatus::Completed,
+        };
+        if let Some(step) = format_codex_item_step(params) {
+            progress.update_tool(ctx, step, status);
+        }
+    }
 }
 
 fn format_codex_item_step(params: &Value) -> Option<String> {
@@ -1051,12 +1417,20 @@ async fn drive_agy_acp_turn(
                                             .pointer("/content/text")
                                             .and_then(Value::as_str)
                                         {
+                                            progress.finish_active_tools();
                                             assistant_text.push_str(text);
                                             progress.push_text(ctx, text);
                                         }
                                     }
                                     "agent_thought_chunk" => {
-                                        progress.set_step(ctx, "Thinking...");
+                                        if let Some(text) = update
+                                            .pointer("/content/text")
+                                            .and_then(Value::as_str)
+                                        {
+                                            progress.push_thinking(ctx, text);
+                                        } else {
+                                            progress.set_step(ctx, "Thinking...");
+                                        }
                                     }
                                     "tool_call" | "tool_call_update" => {
                                         let title = update
@@ -1075,12 +1449,16 @@ async fn drive_agy_acp_turn(
                                             "Agy ACP tool update"
                                         );
                                         if !title.is_empty() {
-                                            let label = if status.is_empty() {
-                                                title.to_string()
-                                            } else {
-                                                format!("{title} ({status})")
+                                            let tool_status = match status.to_ascii_lowercase().as_str() {
+                                                "completed" | "done" | "succeeded" | "success" => {
+                                                    ActivityToolStatus::Completed
+                                                }
+                                                "failed" | "error" | "cancelled" | "canceled" => {
+                                                    ActivityToolStatus::Failed
+                                                }
+                                                _ => ActivityToolStatus::Running,
                                             };
-                                            progress.set_step(ctx, label);
+                                            progress.update_tool(ctx, title, tool_status);
                                         }
                                     }
                                     _ => {
@@ -1279,6 +1657,385 @@ fn build_acp_permission_reply(params: &Value, decision: ApprovalDecision) -> Val
     }
 }
 
+async fn get_or_spawn_claude_worker(
+    pool: &ClaudePool,
+    key: ClaudeWorkerKey,
+    spawn_worker: impl Future<Output = Result<WarmClaudeWorker, String>>,
+) -> Result<Arc<WarmClaudeWorker>, RpcAttemptError> {
+    {
+        let mut guard = pool.lock().await;
+        if let Some(existing) = guard.get(&key) {
+            if existing.stream.is_alive() {
+                existing.touch().await;
+                return Ok(Arc::clone(existing));
+            }
+            guard.remove(&key);
+        }
+    }
+
+    let worker = Arc::new(spawn_worker.await.map_err(RpcAttemptError::Startup)?);
+    let evicted = {
+        let mut guard = pool.lock().await;
+        let same_identity_keys: Vec<ClaudeWorkerKey> = guard
+            .keys()
+            .filter(|k| k.identity_id == key.identity_id && **k != key)
+            .cloned()
+            .collect();
+        let mut to_evict = Vec::new();
+        if same_identity_keys.len() >= MAX_WARM_CLAUDE_PER_IDENTITY {
+            let mut oldest: Option<(ClaudeWorkerKey, Instant)> = None;
+            for candidate in same_identity_keys {
+                if let Some(w) = guard.get(&candidate) {
+                    let ts = *w.last_used.lock().await;
+                    if oldest.as_ref().is_none_or(|(_, old_ts)| ts < *old_ts) {
+                        oldest = Some((candidate, ts));
+                    }
+                }
+            }
+            if let Some((old_key, _)) = oldest {
+                if let Some(old_worker) = guard.remove(&old_key) {
+                    to_evict.push(old_worker);
+                }
+            }
+        }
+        guard.insert(key, Arc::clone(&worker));
+        to_evict
+    };
+    for old_worker in evicted {
+        old_worker.stream.shutdown().await;
+    }
+    Ok(worker)
+}
+
+async fn evict_claude_worker(pool: &ClaudePool, key: &ClaudeWorkerKey) {
+    let removed = {
+        let mut guard = pool.lock().await;
+        guard.remove(key)
+    };
+    if let Some(worker) = removed {
+        worker.stream.shutdown().await;
+    }
+}
+
+fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&prefix))
+}
+
+fn is_claude_relaypod_mcp_tool(tool_name: &str) -> bool {
+    tool_name
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("mcp__relaypod__")
+}
+
+fn format_claude_approval(tool_name: &str, input: Option<&Value>) -> (String, String) {
+    let summary = if let Some(inp) = input {
+        if let Some(cmd) = inp.get("command").and_then(Value::as_str) {
+            let first_line = cmd.lines().next().unwrap_or(cmd).trim();
+            if !first_line.is_empty() {
+                format!("Run command: {first_line}")
+            } else {
+                format!("Use {tool_name}")
+            }
+        } else if let Some(path) = inp
+            .get("file_path")
+            .or_else(|| inp.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            format!("{tool_name}: {path}")
+        } else {
+            format!("Use {tool_name}")
+        }
+    } else {
+        format!("Use {tool_name}")
+    };
+
+    let detail = match input {
+        Some(inp) => {
+            let pretty = serde_json::to_string_pretty(inp).unwrap_or_else(|_| inp.to_string());
+            format!("Tool: {tool_name}\n{pretty}")
+        }
+        None => format!("Tool: {tool_name}"),
+    };
+    (summary, detail)
+}
+
+fn build_claude_control_response(
+    request_id: &str,
+    decision: ApprovalDecision,
+    input: Option<&Value>,
+    permission_suggestions: Option<&Value>,
+) -> Value {
+    let payload = match decision {
+        ApprovalDecision::Approve => {
+            let updated_input = input.cloned().unwrap_or_else(|| json!({}));
+            json!({
+                "behavior": "allow",
+                "updatedInput": updated_input,
+            })
+        }
+        ApprovalDecision::ApproveForSession => {
+            let updated_input = input.cloned().unwrap_or_else(|| json!({}));
+            let mut obj = json!({
+                "behavior": "allow",
+                "updatedInput": updated_input,
+            });
+            if let Some(suggestions) = permission_suggestions.filter(|v| {
+                v.as_array().is_some_and(|arr| !arr.is_empty())
+            }) {
+                obj["updatedPermissions"] = suggestions.clone();
+            }
+            obj
+        }
+        ApprovalDecision::Deny => {
+            json!({
+                "behavior": "deny",
+                "message": "Denied by user in RelayPod",
+            })
+        }
+    };
+
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": payload,
+        }
+    })
+}
+
+async fn run_claude_stream_turn(
+    pool: &ClaudePool,
+    ctx: &DispatchContext<'_>,
+    existing_session: Option<&str>,
+) -> Result<(), RpcAttemptError> {
+    let key = ClaudeWorkerKey {
+        identity_id: ctx.identity_id.to_string(),
+        thread_id: ctx.thread_id.to_string(),
+        cwd: ctx.target.cwd.clone(),
+        model: ctx.target.model.clone(),
+        effort: ctx.target.effort,
+        permission_level: ctx.target.permission_level,
+        args: ctx.target.args.clone(),
+    };
+
+    let raw_extra_args = ctx
+        .target
+        .args
+        .as_deref()
+        .map(split_shell_words)
+        .unwrap_or_default();
+    let mut extra_args = super::structured_cli_args(
+        Some(&AgentType::Claude),
+        ctx.target.model.as_deref(),
+        ctx.target.effort,
+        ctx.target.permission_level,
+        &raw_extra_args,
+    );
+    extra_args.extend(raw_extra_args);
+
+    let worker = get_or_spawn_claude_worker(pool, key.clone(), async {
+        let mut cmd = Command::new(resolve_program("claude"));
+        cmd.arg("-p");
+        if !has_cli_flag(&extra_args, "--input-format") {
+            cmd.arg("--input-format").arg("stream-json");
+        }
+        if !has_cli_flag(&extra_args, "--output-format") {
+            cmd.arg("--output-format").arg("stream-json");
+        }
+        if !has_cli_flag(&extra_args, "--verbose") {
+            cmd.arg("--verbose");
+        }
+        if !has_cli_flag(&extra_args, "--include-partial-messages") {
+            cmd.arg("--include-partial-messages");
+        }
+        if !has_cli_flag(&extra_args, "--permission-prompt-tool") {
+            cmd.arg("--permission-prompt-tool").arg("stdio");
+        }
+        if let Some(sid) = existing_session {
+            if !has_cli_flag(&extra_args, "--resume") && !has_cli_flag(&extra_args, "-r") {
+                cmd.arg("--resume").arg(sid);
+            }
+        }
+        cmd.args(&extra_args);
+        apply_common_env(
+            &mut cmd,
+            ctx.target,
+            ctx.handle,
+            ctx.item,
+            ctx.thread_id,
+            existing_session,
+        );
+
+        info!(
+            handle = %ctx.handle,
+            thread_id = %ctx.thread_id,
+            cwd = ?ctx.target.cwd,
+            resuming = existing_session.is_some(),
+            "Starting warm `claude` bidirectional stream-json process"
+        );
+        let stream = ClaudeStreamClient::spawn(cmd)?;
+        Ok(WarmClaudeWorker::new(stream))
+    })
+    .await?;
+
+    let result = drive_claude_stream_turn(
+        &worker,
+        ctx,
+        existing_session,
+        ctx.target.permission_level,
+    )
+    .await;
+    if result.is_err() && !worker.stream.is_alive() {
+        evict_claude_worker(pool, &key).await;
+    }
+    result.map_err(RpcAttemptError::Runtime)
+}
+
+async fn drive_claude_stream_turn(
+    worker: &WarmClaudeWorker,
+    ctx: &DispatchContext<'_>,
+    existing_session: Option<&str>,
+    permission_level: Option<PermissionLevel>,
+) -> Result<(), String> {
+    worker.touch().await;
+    worker.stream.drain_stale().await;
+
+    let is_resume = *worker.has_completed_turn.lock().await || existing_session.is_some();
+    let prompt = build_agent_prompt_with_context(ctx, is_resume).await;
+
+    info!(
+        handle = %ctx.handle,
+        thread_id = %ctx.thread_id,
+        resuming = is_resume,
+        "Starting Claude stream-json turn"
+    );
+
+    worker.stream.send(&json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt,
+        }
+    }))?;
+
+    let mut captured_session = existing_session.map(ToString::to_string);
+    let mut progress = ProgressEmitter::new();
+
+    while let Some(val) = worker.stream.recv().await {
+        if captured_session.is_none() {
+            if let Some(sid) = val
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_session_id(s))
+            {
+                info!(
+                    handle = %ctx.handle,
+                    thread_id = %ctx.thread_id,
+                    session_id = %sid,
+                    "Captured Claude session ID for thread"
+                );
+                ctx.sessions
+                    .set(ctx.identity_id, ctx.thread_id, sid.to_string());
+                captured_session = Some(sid.to_string());
+            }
+        }
+
+        let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match msg_type {
+            "control_request" => {
+                let Some(request_id) = val.get("request_id").and_then(Value::as_str) else {
+                    debug!(payload = %val, "ignoring claude control_request without request_id");
+                    continue;
+                };
+                let request_obj = val.get("request").unwrap_or(&val);
+                let subtype = request_obj
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+
+                if subtype == "can_use_tool" {
+                    let tool_name = request_obj
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let input = request_obj.get("input");
+                    let permission_suggestions = request_obj.get("permission_suggestions");
+                    let (summary, detail) = format_claude_approval(tool_name, input);
+
+                    let decision = if is_claude_relaypod_mcp_tool(tool_name)
+                        || permission_level == Some(PermissionLevel::FullAuto)
+                        || worker.is_tool_approved_for_session(tool_name).await
+                    {
+                        info!(
+                            handle = %ctx.handle,
+                            tool = %tool_name,
+                            "Auto-approved Claude tool permission request"
+                        );
+                        ApprovalDecision::ApproveForSession
+                    } else {
+                        let d = request_human_approval(ctx, summary.clone(), detail).await;
+                        if d == ApprovalDecision::ApproveForSession {
+                            worker.mark_tool_approved_for_session(tool_name).await;
+                        }
+                        d
+                    };
+
+                    let reply = build_claude_control_response(
+                        request_id,
+                        decision,
+                        input,
+                        permission_suggestions,
+                    );
+                    info!(
+                        handle = %ctx.handle,
+                        tool = %tool_name,
+                        decision = ?decision,
+                        "Replying to Claude permission request"
+                    );
+                    worker.stream.send(&reply)?;
+                } else {
+                    debug!(subtype = %subtype, "unsupported claude control_request");
+                    let _ = worker.stream.send(&json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "error",
+                            "request_id": request_id,
+                            "error": format!("unsupported control request: {subtype}"),
+                        }
+                    }));
+                }
+            }
+            "result" => {
+                *worker.has_completed_turn.lock().await = true;
+                worker.touch().await;
+                let is_error = val
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_error {
+                    let err_msg = val
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| val.get("errors").map(ToString::to_string))
+                        .unwrap_or_else(|| "claude turn failed".to_string());
+                    return Err(err_msg);
+                }
+                return Ok(());
+            }
+            _ => {
+                handle_claude_stream_json(&val, &mut progress, ctx);
+            }
+        }
+    }
+
+    Err("claude stream-json process exited before turn completed".to_string())
+}
+
 async fn request_human_approval(
     ctx: &DispatchContext<'_>,
     summary: String,
@@ -1316,7 +2073,7 @@ async fn run_custom_shell(
     );
 
     let mut cmd = Command::new(resolve_program("sh"));
-    cmd.arg("-c").arg(&rendered_cmd);
+    cmd.arg("-c").arg(&rendered_cmd).kill_on_drop(true);
     apply_common_env(
         &mut cmd,
         ctx.target,
@@ -1385,7 +2142,16 @@ async fn run_managed_agent_oneshot(
         }
         AgentType::Claude => {
             let mut c = Command::new(resolve_program("claude"));
-            c.arg("-p").arg("--output-format").arg("json");
+            c.arg("-p");
+            let has_output_format = extra_args
+                .iter()
+                .any(|a| a == "--output-format" || a.starts_with("--output-format="));
+            if !has_output_format {
+                c.arg("--output-format")
+                    .arg("stream-json")
+                    .arg("--verbose")
+                    .arg("--include-partial-messages");
+            }
             if let Some(sid) = existing_session {
                 c.arg("--resume").arg(sid);
             }
@@ -1394,7 +2160,21 @@ async fn run_managed_agent_oneshot(
             c
         }
         AgentType::Other(other) => match other.as_str() {
-            "gemini" | "agy" | "pi" => {
+            "gemini" => {
+                let mut c = Command::new(resolve_program(other));
+                let has_output_format = extra_args.iter().any(|a| {
+                    a == "--output-format"
+                        || a.starts_with("--output-format=")
+                        || a == "-o"
+                });
+                if !has_output_format {
+                    c.arg("--output-format").arg("stream-json");
+                }
+                c.args(&extra_args);
+                c.arg("-p").arg(&prompt);
+                c
+            }
+            "agy" | "pi" => {
                 let mut c = Command::new(resolve_program(other));
                 c.args(&extra_args);
                 c.arg("-p").arg(&prompt);
@@ -1422,7 +2202,9 @@ async fn run_managed_agent_oneshot(
         ctx.thread_id,
         existing_session,
     );
-    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
 
     info!(
         handle = %ctx.handle,
@@ -1448,6 +2230,7 @@ async fn run_managed_agent_oneshot(
     };
 
     let mut captured_session: Option<String> = None;
+    let mut progress = ProgressEmitter::new();
     if let Some(stdout) = child.stdout.take() {
         let mut reader = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = reader.next_line().await {
@@ -1464,6 +2247,7 @@ async fn run_managed_agent_oneshot(
                     captured_session = Some(sid);
                 }
             }
+            handle_oneshot_stream_line(agent_type, &line, &mut progress, ctx);
             println!("{line}");
         }
     }
@@ -1489,6 +2273,210 @@ async fn run_managed_agent_oneshot(
             );
             Err(format!("failed waiting on {:?}: {err}", agent_type))
         }
+    }
+}
+
+fn handle_oneshot_stream_line(
+    agent_type: &AgentType,
+    line: &str,
+    progress: &mut ProgressEmitter,
+    ctx: &DispatchContext<'_>,
+) {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+
+    match agent_type {
+        AgentType::Claude => handle_claude_stream_json(&val, progress, ctx),
+        AgentType::Codex => handle_codex_oneshot_json(&val, progress, ctx),
+        AgentType::Other(other) if other == "gemini" => {
+            handle_gemini_stream_json(&val, progress, ctx);
+        }
+        AgentType::Other(_) => {}
+    }
+}
+
+fn format_claude_tool_label(name: &str, input: Option<&Value>) -> String {
+    if let Some(inp) = input {
+        if let Some(cmd) = inp.get("command").and_then(Value::as_str) {
+            let first_line = cmd.lines().next().unwrap_or(cmd).trim();
+            if !first_line.is_empty() {
+                return format!("Running: {first_line}");
+            }
+        }
+        if let Some(path) = inp
+            .get("file_path")
+            .or_else(|| inp.get("path"))
+            .and_then(Value::as_str)
+        {
+            if !path.is_empty() {
+                return format!("{name}: {path}");
+            }
+        }
+        if let Some(pattern) = inp.get("pattern").and_then(Value::as_str) {
+            if !pattern.is_empty() {
+                return format!("{name}: {pattern}");
+            }
+        }
+    }
+    format!("Using {name}")
+}
+
+fn handle_claude_stream_json(
+    val: &Value,
+    progress: &mut ProgressEmitter,
+    ctx: &DispatchContext<'_>,
+) {
+    let Some(msg_type) = val.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match msg_type {
+        "stream_event" => {
+            let Some(event) = val.get("event") else {
+                return;
+            };
+            let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+            match ev_type {
+                "content_block_start" => {
+                    let block = event.get("content_block");
+                    let block_type = block
+                        .and_then(|b| b.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match block_type {
+                        "thinking" => progress.set_step(ctx, "Thinking..."),
+                        "tool_use" => {
+                            let name = block
+                                .and_then(|b| b.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            progress.start_tool(ctx, format_claude_tool_label(name, None));
+                        }
+                        "text" => {
+                            progress.finish_active_tools();
+                            progress.set_step(ctx, "Writing response...");
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_delta" => {
+                    let Some(delta) = event.get("delta") else {
+                        return;
+                    };
+                    let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                    match delta_type {
+                        "thinking_delta" => {
+                            if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                                progress.push_thinking(ctx, text);
+                            }
+                        }
+                        "text_delta" => {
+                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                                progress.push_text(ctx, text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let label = format_claude_tool_label(name, block.get("input"));
+                        progress.start_tool(ctx, label);
+                    }
+                }
+            }
+        }
+        "user" => {
+            progress.finish_active_tools();
+        }
+        _ => {}
+    }
+}
+
+fn handle_codex_oneshot_json(
+    val: &Value,
+    progress: &mut ProgressEmitter,
+    ctx: &DispatchContext<'_>,
+) {
+    let Some(ev_type) = val.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match ev_type {
+        "item.started" => handle_codex_item_started(val, progress, ctx),
+        "item.completed" => {
+            handle_codex_item_completed(val, progress, ctx);
+            if let Some(item) = val.get("item") {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            progress.push_thinking(ctx, text);
+                        }
+                    }
+                    Some("agent_message" | "agentMessage") => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            progress.push_text(ctx, text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_gemini_stream_json(
+    val: &Value,
+    progress: &mut ProgressEmitter,
+    ctx: &DispatchContext<'_>,
+) {
+    let Some(ev_type) = val.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match ev_type {
+        "message" => {
+            let role = val.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "assistant" || role == "model" {
+                if let Some(content) = val.get("content").and_then(Value::as_str) {
+                    progress.finish_active_tools();
+                    progress.push_text(ctx, content);
+                }
+            }
+        }
+        "thought" | "thinking" => {
+            if let Some(content) = val
+                .get("content")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+            {
+                progress.push_thinking(ctx, content);
+            }
+        }
+        "tool_use" => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            progress.start_tool(ctx, format!("Using {name}"));
+        }
+        "tool_result" => {
+            progress.finish_active_tools();
+        }
+        _ => {}
     }
 }
 
@@ -1878,21 +2866,75 @@ mod tests {
     }
 
     #[test]
-    fn progress_aware_only_enabled_for_rpc_harnesses() {
+    fn progress_aware_enabled_for_streaming_harnesses() {
         let exec = ExecAdapter::new();
 
         let codex_target = test_target(AgentType::Codex);
         let agy_target = test_target(AgentType::Other("agy".to_string()));
         let claude_target = test_target(AgentType::Claude);
         let gemini_target = test_target(AgentType::Other("gemini".to_string()));
+        let pi_target = test_target(AgentType::Other("pi".to_string()));
         let mut shell_target = test_target(AgentType::Codex);
         shell_target.agent_type = None;
 
         assert!(exec.progress_aware(&codex_target));
         assert!(exec.progress_aware(&agy_target));
-        assert!(!exec.progress_aware(&claude_target));
-        assert!(!exec.progress_aware(&gemini_target));
+        assert!(exec.progress_aware(&claude_target));
+        assert!(exec.progress_aware(&gemini_target));
+        assert!(!exec.progress_aware(&pi_target));
         assert!(!exec.progress_aware(&shell_target));
+    }
+
+    #[test]
+    fn claude_stream_json_emits_thinking_tools_and_text_progress() {
+        let sessions = SessionStore::load_from(
+            std::env::temp_dir().join(format!("relaypod-test-claude-stream-{}.json", std::process::id())),
+        );
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        let target = test_target(AgentType::Claude);
+        let item = test_unread();
+        let updates = Mutex::new(Vec::<ActivityUpdate>::new());
+        let on_activity = |u: ActivityUpdate| {
+            updates.lock().unwrap().push(u);
+        };
+        let ctx = DispatchContext {
+            client: &client,
+            target: &target,
+            identity_id: "id1",
+            handle: "claude",
+            item: &item,
+            thread_id: "t1",
+            sessions: &sessions,
+            on_activity: &on_activity,
+            approvals: None,
+        };
+
+        let mut progress = ProgressEmitter::new();
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Inspecting the codebase"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"All tests pass!"}}}"#,
+        ];
+
+        for line in lines {
+            handle_oneshot_stream_line(&AgentType::Claude, line, &mut progress, &ctx);
+        }
+        // Force final flush to capture any throttled tail delta
+        progress.emit(&ctx, true);
+
+        let captured = updates.lock().unwrap();
+        let last = captured.last().expect("expected at least one activity update");
+        let prog = last.progress.as_ref().expect("expected structured progress");
+        assert_eq!(prog.thinking.as_deref(), Some("Inspecting the codebase"));
+        assert_eq!(prog.text.as_deref(), Some("All tests pass!"));
+        assert!(prog
+            .tools
+            .iter()
+            .any(|t| t.title == "Running: cargo test" && t.status == ActivityToolStatus::Completed));
     }
 
     #[test]
@@ -1961,5 +3003,262 @@ mod tests {
                 "auto_edit",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn claude_stream_json_turn_handles_approvals_session_allow_and_persists_session() {
+        let (client_in, server_in) = tokio::io::duplex(16384);
+        let (server_out, client_out) = tokio::io::duplex(16384);
+        let worker = WarmClaudeWorker::new(ClaudeStreamClient::from_io(client_in, client_out, None));
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+
+            // Read initial user prompt message
+            let user_msg: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(user_msg["type"], "user");
+            assert_eq!(user_msg["message"]["role"], "user");
+
+            // Emit init + auto-approved RelayPod MCP tool + Bash tool (approved for session)
+            let init = json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "sess_claude_99"
+            });
+            let mcp_req = json!({
+                "type": "control_request",
+                "request_id": "req_mcp_1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "mcp__relaypod__post_message",
+                    "input": {"body": "hello"}
+                }
+            });
+            writer
+                .write_all(format!("{init}\n{mcp_req}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Expect immediate auto-approve for RelayPod MCP tool
+            let mcp_resp: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(mcp_resp["type"], "control_response");
+            assert_eq!(mcp_resp["response"]["subtype"], "success");
+            assert_eq!(mcp_resp["response"]["request_id"], "req_mcp_1");
+            assert_eq!(mcp_resp["response"]["response"]["behavior"], "allow");
+            assert_eq!(
+                mcp_resp["response"]["response"]["updatedInput"]["body"],
+                "hello"
+            );
+
+            // Emit Bash permission request (human will ApproveForSession)
+            let bash_req = json!({
+                "type": "control_request",
+                "request_id": "req_bash_1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "cargo test"},
+                    "permission_suggestions": [{"type": "addRules", "rules": [{"toolName": "Bash"}]}]
+                }
+            });
+            writer
+                .write_all(format!("{bash_req}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let bash_resp: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(bash_resp["response"]["request_id"], "req_bash_1");
+            assert_eq!(bash_resp["response"]["response"]["behavior"], "allow");
+            assert_eq!(
+                bash_resp["response"]["response"]["updatedInput"]["command"],
+                "cargo test"
+            );
+            assert!(bash_resp["response"]["response"]["updatedPermissions"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1));
+
+            // Second Bash request in same session should be auto-approved without prompting human
+            let bash_req_2 = json!({
+                "type": "control_request",
+                "request_id": "req_bash_2",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "cargo clippy"}
+                }
+            });
+            writer
+                .write_all(format!("{bash_req_2}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let bash_resp_2: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(bash_resp_2["response"]["request_id"], "req_bash_2");
+            assert_eq!(bash_resp_2["response"]["response"]["behavior"], "allow");
+
+            // Emit Write permission request (human will Deny)
+            let write_req = json!({
+                "type": "control_request",
+                "request_id": "req_write_1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Write",
+                    "input": {"file_path": "/etc/hosts", "content": "nope"}
+                }
+            });
+            writer
+                .write_all(format!("{write_req}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let write_resp: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(write_resp["response"]["request_id"], "req_write_1");
+            assert_eq!(write_resp["response"]["response"]["behavior"], "deny");
+
+            // Finish turn with result
+            let done = json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "session_id": "sess_claude_99",
+                "result": "All done"
+            });
+            writer
+                .write_all(format!("{done}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        let broker = ApprovalBroker::new(ws_tx);
+        let broker_for_human = broker.clone();
+        let human = tokio::spawn(async move {
+            // First prompt: Bash -> ApproveForSession
+            match ws_rx.recv().await.unwrap() {
+                WsClientMessage::ApprovalRequested {
+                    request_id,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(summary, "Run command: cargo test");
+                    broker_for_human.resolve(&request_id, ApprovalDecision::ApproveForSession);
+                }
+                other => panic!("unexpected ws msg: {other:?}"),
+            }
+            // Second prompt: Write -> Deny (second Bash was auto-approved!)
+            match ws_rx.recv().await.unwrap() {
+                WsClientMessage::ApprovalRequested {
+                    request_id,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(summary, "Write: /etc/hosts");
+                    broker_for_human.resolve(&request_id, ApprovalDecision::Deny);
+                }
+                other => panic!("unexpected ws msg: {other:?}"),
+            }
+        });
+
+        let sessions = SessionStore::load_from(
+            std::env::temp_dir().join(format!("relaypod-test-claude-{}.json", std::process::id())),
+        );
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        let target = test_target(AgentType::Claude);
+        let item = test_unread();
+        let seen_states = Mutex::new(Vec::new());
+        let on_activity = |u: ActivityUpdate| {
+            seen_states.lock().unwrap().push(u.state);
+        };
+        let ctx = DispatchContext {
+            client: &client,
+            target: &target,
+            identity_id: "id1",
+            handle: "claude",
+            item: &item,
+            thread_id: "t1",
+            sessions: &sessions,
+            on_activity: &on_activity,
+            approvals: Some(&broker),
+        };
+
+        drive_claude_stream_turn(&worker, &ctx, None, Some(PermissionLevel::Ask))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        human.await.unwrap();
+
+        assert_eq!(sessions.get("id1", "t1").as_deref(), Some("sess_claude_99"));
+        assert_eq!(
+            *seen_states.lock().unwrap(),
+            vec![
+                ActivityState::Blocked,
+                ActivityState::Working,
+                ActivityState::Blocked,
+                ActivityState::Working,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_stream_json_turn_surfaces_error_result() {
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let worker = WarmClaudeWorker::new(ClaudeStreamClient::from_io(client_in, client_out, None));
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            let _ = reader.next_line().await.unwrap().unwrap();
+            let err_res = json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "Invalid API key"
+            });
+            writer
+                .write_all(format!("{err_res}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let sessions = SessionStore::load_from(
+            std::env::temp_dir().join(format!(
+                "relaypod-test-claude-err-{}.json",
+                std::process::id()
+            )),
+        );
+        let client = RelayPodClient::new("http://127.0.0.1:1", "rp_test");
+        let target = test_target(AgentType::Claude);
+        let item = test_unread();
+        let on_activity = |_u: ActivityUpdate| {};
+        let ctx = DispatchContext {
+            client: &client,
+            target: &target,
+            identity_id: "id1",
+            handle: "claude",
+            item: &item,
+            thread_id: "t1",
+            sessions: &sessions,
+            on_activity: &on_activity,
+            approvals: None,
+        };
+
+        let err = drive_claude_stream_turn(&worker, &ctx, None, Some(PermissionLevel::Ask))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(err, "Invalid API key");
     }
 }

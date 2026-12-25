@@ -10,10 +10,11 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use relaypod_core::{
-    auth::normalize_handle, ActivityState, ApprovalDecision, ApprovalRequest, CoreError,
-    CreateChannelRequest, CreateIdentityRequest, Identity, IdentityKind, PostMessageRequest,
-    ResolveApprovalRequest, SearchHit, SearchMessagesQuery, ServerInstructions, Store,
-    UpdateChannelRequest, WsClientMessage, WsEvent, DEFAULT_SEARCH_LIMIT,
+    auth::normalize_handle, ActivityProgress, ActivityState, ActivityToolStep, ApprovalDecision,
+    ApprovalRequest, CoreError, CreateChannelRequest, CreateIdentityRequest, Identity,
+    IdentityKind, PostMessageRequest, ResolveApprovalRequest, SearchHit, SearchMessagesQuery,
+    ServerInstructions, Store, TerminalSessionSummary, UpdateChannelRequest, WsClientMessage,
+    WsEvent, DEFAULT_SEARCH_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -21,15 +22,21 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tracing::{error, info, warn};
 
 const PRESENCE_TTL: Duration = Duration::from_secs(30);
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
-const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
+// Must comfortably exceed the 128 KiB PTY ring buffer after base64 + JSON encoding (~175 KiB).
+const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_ACTIVITY_PER_IDENTITY: usize = 16;
 const MAX_ACTIVITY_ID_LEN: usize = 128;
 const MAX_ACTIVITY_DETAIL_LEN: usize = 2048;
+const MAX_PROGRESS_STEP_LEN: usize = 256;
+const MAX_PROGRESS_THINKING_LEN: usize = 2400;
+const MAX_PROGRESS_TEXT_LEN: usize = 4096;
+const MAX_PROGRESS_TOOLS: usize = 12;
+const MAX_PROGRESS_TOOL_TITLE_LEN: usize = 200;
 const MAX_APPROVALS_PER_IDENTITY: usize = 8;
 const MAX_APPROVAL_SUMMARY_LEN: usize = 256;
 const MAX_APPROVAL_DETAIL_LEN: usize = 4096;
@@ -42,6 +49,7 @@ struct ActivityEntry {
     state: ActivityState,
     pane_id: Option<String>,
     detail: Option<String>,
+    progress: Option<ActivityProgress>,
 }
 
 struct PresenceEntry {
@@ -63,6 +71,14 @@ pub struct AppState {
     activity: Mutex<HashMap<ActivityKey, ActivityEntry>>,
     /// Pending mid-turn agent approval requests keyed by `request_id`.
     approvals: Mutex<HashMap<String, ApprovalRequest>>,
+    /// Per-identity active WS connection senders `(conn_id, tx)` for directed terminal events.
+    direct_senders: Mutex<HashMap<String, Vec<(String, mpsc::UnboundedSender<WsEvent>)>>>,
+    /// Per-connection sender lookup `conn_id -> tx`.
+    conn_senders: Mutex<HashMap<String, mpsc::UnboundedSender<WsEvent>>>,
+    /// Live terminal sessions hosted by connected agent runtimes, keyed by `terminal_id`.
+    active_terminals: Mutex<HashMap<String, TerminalSessionSummary>>,
+    /// Subscribed human connection IDs per `terminal_id`.
+    terminal_subscribers: Mutex<HashMap<String, HashSet<String>>>,
     // Keep board events in the same order as their committed writes.
     board_writes: Mutex<()>,
 }
@@ -97,8 +113,146 @@ impl AppState {
             presence: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
+            direct_senders: Mutex::new(HashMap::new()),
+            conn_senders: Mutex::new(HashMap::new()),
+            active_terminals: Mutex::new(HashMap::new()),
+            terminal_subscribers: Mutex::new(HashMap::new()),
             board_writes: Mutex::new(()),
         })
+    }
+
+    pub fn can_access_agent_terminal(&self, agent: &Identity, requester: &Identity) -> bool {
+        if requester.kind != IdentityKind::Human || agent.kind != IdentityKind::Agent {
+            return false;
+        }
+        let remote_allowed = agent
+            .agent_config
+            .as_ref()
+            .and_then(|c| c.allow_remote_terminal)
+            .unwrap_or(false);
+        remote_allowed || agent.owner_id.as_deref() == Some(requester.id.as_str())
+    }
+
+    fn register_ws_sender(
+        &self,
+        identity_id: &str,
+        conn_id: &str,
+        tx: mpsc::UnboundedSender<WsEvent>,
+    ) {
+        self.direct_senders
+            .lock()
+            .expect("direct_senders lock poisoned")
+            .entry(identity_id.to_string())
+            .or_default()
+            .push((conn_id.to_string(), tx.clone()));
+        self.conn_senders
+            .lock()
+            .expect("conn_senders lock poisoned")
+            .insert(conn_id.to_string(), tx);
+    }
+
+    fn unregister_ws_sender(&self, identity_id: &str, conn_id: &str) {
+        self.conn_senders
+            .lock()
+            .expect("conn_senders lock poisoned")
+            .remove(conn_id);
+
+        let agent_fully_disconnected = {
+            let mut map = self
+                .direct_senders
+                .lock()
+                .expect("direct_senders lock poisoned");
+            if let Some(list) = map.get_mut(identity_id) {
+                list.retain(|(cid, _)| cid != conn_id);
+                if list.is_empty() {
+                    map.remove(identity_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        {
+            let mut subs = self
+                .terminal_subscribers
+                .lock()
+                .expect("terminal_subscribers lock poisoned");
+            subs.retain(|_, set| {
+                set.remove(conn_id);
+                !set.is_empty()
+            });
+        }
+
+        if agent_fully_disconnected {
+            let removed: Vec<TerminalSessionSummary> = {
+                let mut terms = self
+                    .active_terminals
+                    .lock()
+                    .expect("active_terminals lock poisoned");
+                let ids: Vec<String> = terms
+                    .iter()
+                    .filter(|(_, s)| s.identity_id == identity_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                ids.into_iter().filter_map(|id| terms.remove(&id)).collect()
+            };
+            if !removed.is_empty() {
+                let mut subs = self
+                    .terminal_subscribers
+                    .lock()
+                    .expect("terminal_subscribers lock poisoned");
+                for session in removed {
+                    subs.remove(&session.terminal_id);
+                    let _ = self.events.send(WsEvent::TerminalStateChanged {
+                        session,
+                        active: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn send_direct_to_identity(&self, identity_id: &str, event: WsEvent) -> bool {
+        let senders: Vec<mpsc::UnboundedSender<WsEvent>> = {
+            let map = self
+                .direct_senders
+                .lock()
+                .expect("direct_senders lock poisoned");
+            map.get(identity_id)
+                .map(|list| list.iter().map(|(_, tx)| tx.clone()).collect())
+                .unwrap_or_default()
+        };
+        let mut sent = false;
+        for tx in senders {
+            if tx.send(event.clone()).is_ok() {
+                sent = true;
+            }
+        }
+        sent
+    }
+
+    fn send_direct_to_conn(&self, conn_id: &str, event: WsEvent) {
+        let tx = self
+            .conn_senders
+            .lock()
+            .expect("conn_senders lock poisoned")
+            .get(conn_id)
+            .cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(event);
+        }
+    }
+
+    fn snapshot_terminal_sessions(&self) -> Vec<TerminalSessionSummary> {
+        self.active_terminals
+            .lock()
+            .expect("active_terminals lock poisoned")
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn is_admin(&self, identity: &Identity) -> bool {
@@ -236,6 +390,7 @@ impl AppState {
         state: ActivityState,
         pane_id: Option<String>,
         detail: Option<String>,
+        progress: Option<ActivityProgress>,
     ) {
         if channel_id.is_empty()
             || channel_id.len() > MAX_ACTIVITY_ID_LEN
@@ -253,16 +408,9 @@ impl AppState {
             if trimmed.is_empty() {
                 return None;
             }
-            if trimmed.len() <= MAX_ACTIVITY_DETAIL_LEN {
-                Some(trimmed.to_string())
-            } else {
-                let mut end = MAX_ACTIVITY_DETAIL_LEN;
-                while !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                Some(trimmed[..end].to_string())
-            }
+            Some(truncate_str(trimmed, MAX_ACTIVITY_DETAIL_LEN))
         });
+        let progress = progress.and_then(sanitize_progress);
 
         let emitted = {
             let mut guard = self.activity.lock().expect("activity lock poisoned");
@@ -283,22 +431,28 @@ impl AppState {
                     state,
                     pane_id,
                     detail,
+                    progress,
                 };
                 if guard.get(&key) == Some(&next) {
                     None
                 } else {
-                    let out = (next.state, next.pane_id.clone(), next.detail.clone());
+                    let out = (
+                        next.state,
+                        next.pane_id.clone(),
+                        next.detail.clone(),
+                        next.progress.clone(),
+                    );
                     guard.insert(key, next);
                     Some(out)
                 }
             } else {
                 guard
                     .remove(&key)
-                    .map(|removed| (removed.state, None, None))
+                    .map(|removed| (removed.state, None, None, None))
             }
         };
 
-        if let Some((emitted_state, emitted_pane_id, emitted_detail)) = emitted {
+        if let Some((emitted_state, emitted_pane_id, emitted_detail, emitted_progress)) = emitted {
             self.emit(WsEvent::ActivityChanged {
                 identity_id: identity_id.to_string(),
                 handle: handle.to_string(),
@@ -308,6 +462,7 @@ impl AppState {
                 state: emitted_state,
                 pane_id: emitted_pane_id,
                 detail: emitted_detail,
+                progress: emitted_progress,
             });
         }
     }
@@ -335,6 +490,7 @@ impl AppState {
                 state: entry.state,
                 pane_id: None,
                 detail: None,
+                progress: None,
             });
         }
         self.clear_approvals_for_identity(identity_id);
@@ -460,6 +616,7 @@ impl AppState {
                         state: entry.state,
                         pane_id: entry.pane_id.clone(),
                         detail: entry.detail.clone(),
+                        progress: entry.progress.clone(),
                     },
                 )
                 .collect()
@@ -470,6 +627,62 @@ impl AppState {
         }
         events
     }
+}
+
+fn truncate_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_string()
+    } else {
+        let mut start = s.len() - max_bytes;
+        while !s.is_char_boundary(start) {
+            start += 1;
+        }
+        s[start..].to_string()
+    }
+}
+
+fn sanitize_progress(progress: ActivityProgress) -> Option<ActivityProgress> {
+    let step = progress
+        .step
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_str(&s, MAX_PROGRESS_STEP_LEN));
+    let thinking = progress
+        .thinking
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_tail(&s, MAX_PROGRESS_THINKING_LEN));
+    let text = progress
+        .text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_tail(&s, MAX_PROGRESS_TEXT_LEN));
+    let mut tools: Vec<ActivityToolStep> = progress
+        .tools
+        .into_iter()
+        .filter_map(|t| {
+            let title = t.title.trim();
+            if title.is_empty() {
+                None
+            } else {
+                Some(ActivityToolStep {
+                    title: truncate_str(title, MAX_PROGRESS_TOOL_TITLE_LEN),
+                    status: t.status,
+                })
+            }
+        })
+        .collect();
+    if tools.len() > MAX_PROGRESS_TOOLS {
+        let excess = tools.len() - MAX_PROGRESS_TOOLS;
+        tools.drain(..excess);
+    }
+    let out = ActivityProgress {
+        step,
+        thinking,
+        text,
+        tools,
+    };
+    (!out.is_empty()).then_some(out)
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -1144,15 +1357,16 @@ async fn post_message(
         ActivityState::Working,
         None,
         None,
+        None,
     );
     state.emit(WsEvent::MessageCreated(res.message.clone()));
     for unread in res.created_unread {
         state.emit(WsEvent::UnreadCreated(unread));
     }
-    if let Some(unread_id) = res.acked_unread_id {
+    for unread_id in res.acked_unread_ids {
         state.emit(WsEvent::UnreadAcked {
             unread_id,
-            identity_id: author.id,
+            identity_id: author.id.clone(),
         });
     }
 
@@ -1368,11 +1582,15 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.events.subscribe();
     let mut token_revoked_rx = state.token_revoked.subscribe();
+    let conn_id = ulid::Ulid::new().to_string();
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<WsEvent>();
 
     state.on_ws_connect(&identity.id);
+    state.register_ws_sender(&identity.id, &conn_id, direct_tx);
     info!("ws connected: @{}", identity.handle);
 
     let initial_activity = state.snapshot_active_events();
+    let initial_terminals = state.snapshot_terminal_sessions();
     let my_id = identity.id.clone();
     let my_kind = identity.kind;
     let revoked = Arc::new(Notify::new());
@@ -1385,14 +1603,33 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                 }
             }
         }
-        loop {
-            let event = match rx.recv().await {
-                Ok(ev) => ev,
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!("ws client {my_id} lagged by {skipped} events");
-                    continue;
+        if !initial_terminals.is_empty() {
+            if let Ok(text) =
+                serde_json::to_string(&WsEvent::TerminalSessionsSnapshot(initial_terminals))
+            {
+                if sender.send(WsMessage::Text(text.into())).await.is_err() {
+                    return;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        loop {
+            let event = tokio::select! {
+                direct = direct_rx.recv() => {
+                    match direct {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                }
+                broadcast_ev = rx.recv() => {
+                    match broadcast_ev {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!("ws client {my_id} lagged by {skipped} events");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             };
 
             if let WsEvent::IdentityDeleted { ref identity_id } = event {
@@ -1451,6 +1688,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                                     state: activity_state,
                                     pane_id,
                                     detail,
+                                    progress,
                                 } => {
                                     state.on_ws_ping(&identity.id);
                                     let current_handle = state
@@ -1469,6 +1707,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                                         activity_state,
                                         pane_id,
                                         detail,
+                                        progress,
                                     );
                                 }
                                 WsClientMessage::ApprovalRequested {
@@ -1496,6 +1735,328 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
                                         detail,
                                     });
                                 }
+                                WsClientMessage::TerminalOpen {
+                                    terminal_id,
+                                    identity_id: target_agent_id,
+                                    channel_id,
+                                    thread_id,
+                                    cols,
+                                    rows,
+                                } => {
+                                    state.on_ws_ping(&identity.id);
+                                    match state.store.get_identity(&target_agent_id).ok().flatten() {
+                                        Some(agent) if state.can_access_agent_terminal(&agent, &identity) => {
+                                            state
+                                                .terminal_subscribers
+                                                .lock()
+                                                .expect("terminal_subscribers lock poisoned")
+                                                .entry(terminal_id.clone())
+                                                .or_default()
+                                                .insert(conn_id.clone());
+                                            let forwarded = state.send_direct_to_identity(
+                                                &target_agent_id,
+                                                WsEvent::TerminalOpenRequested {
+                                                    terminal_id: terminal_id.clone(),
+                                                    channel_id,
+                                                    thread_id,
+                                                    subscriber_id: conn_id.clone(),
+                                                    cols,
+                                                    rows,
+                                                },
+                                            );
+                                            if !forwarded {
+                                                state.send_direct_to_conn(
+                                                    &conn_id,
+                                                    WsEvent::TerminalError {
+                                                        terminal_id,
+                                                        message: format!(
+                                                            "Agent @{} runtime is offline",
+                                                            agent.handle
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Some(agent) => {
+                                            state.send_direct_to_conn(
+                                                &conn_id,
+                                                WsEvent::TerminalError {
+                                                    terminal_id,
+                                                    message: format!(
+                                                        "Remote terminal mode is disabled for @{}",
+                                                        agent.handle
+                                                    ),
+                                                },
+                                            );
+                                        }
+                                        None => {
+                                            state.send_direct_to_conn(
+                                                &conn_id,
+                                                WsEvent::TerminalError {
+                                                    terminal_id,
+                                                    message: "Target agent not found".to_string(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                WsClientMessage::TerminalAttach { terminal_id } => {
+                                    state.on_ws_ping(&identity.id);
+                                    let target_agent_id = state
+                                        .active_terminals
+                                        .lock()
+                                        .expect("active_terminals lock poisoned")
+                                        .get(&terminal_id)
+                                        .map(|s| s.identity_id.clone());
+                                    if let Some(agent_id) = target_agent_id {
+                                        if let Some(agent) =
+                                            state.store.get_identity(&agent_id).ok().flatten()
+                                        {
+                                            if state.can_access_agent_terminal(&agent, &identity) {
+                                                state
+                                                    .terminal_subscribers
+                                                    .lock()
+                                                    .expect("terminal_subscribers lock poisoned")
+                                                    .entry(terminal_id.clone())
+                                                    .or_default()
+                                                    .insert(conn_id.clone());
+                                                state.send_direct_to_identity(
+                                                    &agent_id,
+                                                    WsEvent::TerminalAttachRequested {
+                                                        terminal_id,
+                                                        subscriber_id: conn_id.clone(),
+                                                    },
+                                                );
+                                            } else {
+                                                state.send_direct_to_conn(
+                                                    &conn_id,
+                                                    WsEvent::TerminalError {
+                                                        terminal_id,
+                                                        message: format!(
+                                                            "Remote terminal mode is disabled for @{}",
+                                                            agent.handle
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientMessage::TerminalDetach { terminal_id } => {
+                                    let mut subs = state
+                                        .terminal_subscribers
+                                        .lock()
+                                        .expect("terminal_subscribers lock poisoned");
+                                    if let Some(set) = subs.get_mut(&terminal_id) {
+                                        set.remove(&conn_id);
+                                        if set.is_empty() {
+                                            subs.remove(&terminal_id);
+                                        }
+                                    }
+                                }
+                                WsClientMessage::TerminalInput {
+                                    terminal_id,
+                                    data_base64,
+                                } => {
+                                    let target_agent_id = state
+                                        .active_terminals
+                                        .lock()
+                                        .expect("active_terminals lock poisoned")
+                                        .get(&terminal_id)
+                                        .map(|s| s.identity_id.clone());
+                                    if let Some(agent_id) = target_agent_id {
+                                        if let Some(agent) =
+                                            state.store.get_identity(&agent_id).ok().flatten()
+                                        {
+                                            if state.can_access_agent_terminal(&agent, &identity) {
+                                                state.send_direct_to_identity(
+                                                    &agent_id,
+                                                    WsEvent::TerminalInput {
+                                                        terminal_id,
+                                                        data_base64,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientMessage::TerminalResize {
+                                    terminal_id,
+                                    cols,
+                                    rows,
+                                } => {
+                                    let target_agent_id = state
+                                        .active_terminals
+                                        .lock()
+                                        .expect("active_terminals lock poisoned")
+                                        .get(&terminal_id)
+                                        .map(|s| s.identity_id.clone());
+                                    if let Some(agent_id) = target_agent_id {
+                                        if let Some(agent) =
+                                            state.store.get_identity(&agent_id).ok().flatten()
+                                        {
+                                            if state.can_access_agent_terminal(&agent, &identity) {
+                                                state.send_direct_to_identity(
+                                                    &agent_id,
+                                                    WsEvent::TerminalResize {
+                                                        terminal_id,
+                                                        cols,
+                                                        rows,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientMessage::TerminalSwitchToChat { terminal_id } => {
+                                    state.on_ws_ping(&identity.id);
+                                    let target_agent_id = state
+                                        .active_terminals
+                                        .lock()
+                                        .expect("active_terminals lock poisoned")
+                                        .get(&terminal_id)
+                                        .map(|s| s.identity_id.clone());
+                                    if let Some(agent_id) = target_agent_id {
+                                        if let Some(agent) =
+                                            state.store.get_identity(&agent_id).ok().flatten()
+                                        {
+                                            if state.can_access_agent_terminal(&agent, &identity) {
+                                                state.send_direct_to_identity(
+                                                    &agent_id,
+                                                    WsEvent::TerminalSwitchToChatRequested {
+                                                        terminal_id,
+                                                    },
+                                                );
+                                            } else {
+                                                state.send_direct_to_conn(
+                                                    &conn_id,
+                                                    WsEvent::TerminalError {
+                                                        terminal_id,
+                                                        message: format!(
+                                                            "Remote terminal mode is disabled for @{}",
+                                                            agent.handle
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientMessage::TerminalState { mut session, active } => {
+                                    if identity.kind != IdentityKind::Agent {
+                                        continue;
+                                    }
+                                    session.identity_id = identity.id.clone();
+                                    {
+                                        let mut terms = state
+                                            .active_terminals
+                                            .lock()
+                                            .expect("active_terminals lock poisoned");
+                                        if active {
+                                            terms.insert(
+                                                session.terminal_id.clone(),
+                                                session.clone(),
+                                            );
+                                        } else {
+                                            terms.remove(&session.terminal_id);
+                                        }
+                                    }
+                                    if !active {
+                                        state
+                                            .terminal_subscribers
+                                            .lock()
+                                            .expect("terminal_subscribers lock poisoned")
+                                            .remove(&session.terminal_id);
+                                    }
+                                    let _ = state.events.send(WsEvent::TerminalStateChanged {
+                                        session,
+                                        active,
+                                    });
+                                }
+                                WsClientMessage::TerminalOutput {
+                                    terminal_id,
+                                    data_base64,
+                                } => {
+                                    if identity.kind != IdentityKind::Agent {
+                                        continue;
+                                    }
+                                    let owns_terminal = state
+                                        .active_terminals
+                                        .lock()
+                                        .expect("active_terminals lock poisoned")
+                                        .get(&terminal_id)
+                                        .is_some_and(|s| s.identity_id == identity.id);
+                                    if !owns_terminal {
+                                        continue;
+                                    }
+                                    let subs: Vec<String> = state
+                                        .terminal_subscribers
+                                        .lock()
+                                        .expect("terminal_subscribers lock poisoned")
+                                        .get(&terminal_id)
+                                        .map(|set| set.iter().cloned().collect())
+                                        .unwrap_or_default();
+                                    for sub_conn_id in subs {
+                                        state.send_direct_to_conn(
+                                            &sub_conn_id,
+                                            WsEvent::TerminalOutput {
+                                                terminal_id: terminal_id.clone(),
+                                                data_base64: data_base64.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                WsClientMessage::TerminalBufferSnapshot {
+                                    terminal_id,
+                                    subscriber_id,
+                                    data_base64,
+                                } => {
+                                    if identity.kind != IdentityKind::Agent {
+                                        continue;
+                                    }
+                                    state.send_direct_to_conn(
+                                        &subscriber_id,
+                                        WsEvent::TerminalBufferSnapshot {
+                                            terminal_id,
+                                            data_base64,
+                                        },
+                                    );
+                                }
+                                WsClientMessage::TerminalError {
+                                    terminal_id,
+                                    subscriber_id,
+                                    message,
+                                } => {
+                                    if identity.kind != IdentityKind::Agent {
+                                        continue;
+                                    }
+                                    if let Some(sub_id) = subscriber_id {
+                                        state.send_direct_to_conn(
+                                            &sub_id,
+                                            WsEvent::TerminalError {
+                                                terminal_id,
+                                                message,
+                                            },
+                                        );
+                                    } else {
+                                        let subs: Vec<String> = state
+                                            .terminal_subscribers
+                                            .lock()
+                                            .expect("terminal_subscribers lock poisoned")
+                                            .get(&terminal_id)
+                                            .map(|set| set.iter().cloned().collect())
+                                            .unwrap_or_default();
+                                        for sub_conn_id in subs {
+                                            state.send_direct_to_conn(
+                                                &sub_conn_id,
+                                                WsEvent::TerminalError {
+                                                    terminal_id: terminal_id.clone(),
+                                                    message: message.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1510,6 +2071,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>, identity: Identity) 
     }
 
     send_task.abort();
+    state.unregister_ws_sender(&identity.id, &conn_id);
     state.on_ws_disconnect(&identity.id);
     info!("ws disconnected: @{}", identity.handle);
 }
@@ -1531,6 +2093,7 @@ mod tests {
             Some("t1".into()),
             true,
             ActivityState::Working,
+            None,
             None,
             None,
         );
@@ -1556,6 +2119,7 @@ mod tests {
             ActivityState::Working,
             None,
             None,
+            None,
         );
         assert!(rx.try_recv().is_err());
 
@@ -1569,6 +2133,7 @@ mod tests {
             ActivityState::Blocked,
             Some("w4:p7".into()),
             Some("Allow running `rm -rf build`?".into()),
+            None,
         );
         let ev2 = rx.try_recv().unwrap();
         assert!(matches!(
@@ -1605,6 +2170,7 @@ mod tests {
             ActivityState::Working,
             None,
             None,
+            None,
         );
         let ev3 = rx.try_recv().unwrap();
         assert!(matches!(
@@ -1612,6 +2178,58 @@ mod tests {
             WsEvent::ActivityChanged { active: false, .. }
         ));
         assert!(app.snapshot_active_events().is_empty());
+    }
+
+    #[test]
+    fn activity_progress_is_sanitized_broadcast_and_snapshotted() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = AppState::new(store);
+        let mut rx = app.events.subscribe();
+
+        let progress = ActivityProgress {
+            step: Some("  Thinking...  ".into()),
+            thinking: Some("analyzing streaming pipeline".into()),
+            text: Some("Here is what I found".into()),
+            tools: vec![ActivityToolStep {
+                title: "Running: cargo test".into(),
+                status: relaypod_core::ActivityToolStatus::Running,
+            }],
+        };
+
+        app.set_activity(
+            "a1",
+            "claude",
+            "c1".into(),
+            Some("t1".into()),
+            true,
+            ActivityState::Working,
+            None,
+            Some("Step: Thinking...".into()),
+            Some(progress),
+        );
+
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            WsEvent::ActivityChanged {
+                progress: Some(p), ..
+            } => {
+                assert_eq!(p.step.as_deref(), Some("Thinking..."));
+                assert_eq!(p.thinking.as_deref(), Some("analyzing streaming pipeline"));
+                assert_eq!(p.text.as_deref(), Some("Here is what I found"));
+                assert_eq!(p.tools.len(), 1);
+            }
+            other => panic!("expected ActivityChanged with progress, got {other:?}"),
+        }
+
+        let snap = app.snapshot_active_events();
+        assert_eq!(snap.len(), 1);
+        assert!(matches!(
+            snap[0],
+            WsEvent::ActivityChanged {
+                progress: Some(ref p),
+                ..
+            } if p.text.as_deref() == Some("Here is what I found")
+        ));
     }
 
     #[test]

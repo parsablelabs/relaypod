@@ -179,7 +179,7 @@ struct IdentityCreateArgs {
     /// Watcher runner for the agent: 'exec'
     #[arg(long, default_value = "exec")]
     runner: String,
-    /// Agent harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'opencode', 'cursor', 'pi', or 'custom')
+    /// Agent harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'pi', or 'custom')
     #[arg(long, alias = "harness")]
     agent_type: Option<String>,
     /// Short agent role/capability description (stored in DB for routing/display)
@@ -810,7 +810,7 @@ async fn main() -> Result<()> {
                             && io::stdin().is_terminal()
                         {
                             let input = prompt_line(
-                                "Harness type (claude, codex, gemini, agy, opencode, cursor, pi, custom): ",
+                                "Harness type (claude, codex, gemini, agy, pi, custom): ",
                             )?;
                             if !input.is_empty() {
                                 raw_harness = Some(input);
@@ -934,6 +934,7 @@ async fn main() -> Result<()> {
                             drain_on_start: Some(!*no_drain),
                             cooldown_secs: *cooldown_secs,
                             description: description.clone(),
+                            allow_remote_terminal: None,
                         };
                         if cfg.is_empty() {
                             None
@@ -1078,6 +1079,7 @@ async fn main() -> Result<()> {
                             drain_on_start: drain_on_start.or(existing.drain_on_start),
                             cooldown_secs: cooldown_secs.or(existing.cooldown_secs),
                             description: description.clone().or(existing.description),
+                            allow_remote_terminal: existing.allow_remote_terminal,
                         })
                     } else {
                         None

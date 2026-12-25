@@ -1,49 +1,29 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
-use relaypod_core::EffortLevel;
-use relaypod_runtime::build_terminal_fork_command;
-use relaypod_runtime::supervisor::resolved_subprocess_path;
-use serde::Serialize;
+use relaypod_core::{EffortLevel, TerminalSessionSummary, WsClientMessage};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-use tauri::Emitter;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+use crate::supervisor::resolved_subprocess_path;
+use crate::terminal_fork::build_terminal_fork_command;
 
 const MAX_BUFFER_BYTES: usize = 128 * 1024;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct TerminalSessionInfo {
-    pub terminal_id: String,
-    pub workspace_id: String,
-    pub channel_id: String,
-    pub thread_id: String,
-    pub identity_id: String,
-    pub handle: String,
-    pub harness: String,
+#[derive(Debug, Clone)]
+pub struct RuntimeTerminalMeta {
+    pub summary: TerminalSessionSummary,
     pub cwd: String,
     pub model: Option<String>,
     pub source_session_id: Option<String>,
     pub terminal_session_id: Option<String>,
-    pub alive: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TerminalOutputEvent {
-    terminal_id: String,
-    data_base64: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TerminalExitEvent {
-    terminal_id: String,
 }
 
 struct RunningTerminal {
-    info: TerminalSessionInfo,
+    meta: RuntimeTerminalMeta,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -51,45 +31,42 @@ struct RunningTerminal {
     spawned_at: SystemTime,
 }
 
+/// Manages live PTY terminal sessions hosted by `relaypod-runtime` and streamed
+/// over the agent's WebSocket connection to `relaypod-server`.
+#[derive(Default)]
 pub struct TerminalManager {
     sessions: Arc<Mutex<BTreeMap<String, RunningTerminal>>>,
 }
 
-impl Default for TerminalManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TerminalManager {
     pub fn new() -> Self {
-        Self {
-            sessions: Arc::new(Mutex::new(BTreeMap::new())),
-        }
+        Self::default()
     }
 
-    pub fn make_terminal_id(workspace_id: &str, identity_id: &str, thread_id: &str) -> String {
-        format!("{workspace_id}:{identity_id}:{thread_id}")
+    pub fn has_session(&self, terminal_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("terminal manager lock poisoned")
+            .contains_key(terminal_id)
     }
 
-    pub fn list(&self, workspace_id: &str) -> Vec<TerminalSessionInfo> {
-        let guard = self.sessions.lock().expect("terminal manager lock poisoned");
-        guard
+    pub fn list_summaries(&self) -> Vec<TerminalSessionSummary> {
+        self.sessions
+            .lock()
+            .expect("terminal manager lock poisoned")
             .values()
-            .filter(|t| t.info.workspace_id == workspace_id)
-            .map(|t| t.info.clone())
+            .map(|t| t.meta.summary.clone())
             .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn fork_from_chat(
+    pub fn open_or_attach(
         &self,
-        app: tauri::AppHandle,
-        workspace_id: String,
-        channel_id: String,
-        thread_id: String,
+        terminal_id: String,
         identity_id: String,
         handle: String,
+        channel_id: String,
+        thread_id: String,
         harness: String,
         cwd: String,
         model: Option<String>,
@@ -98,22 +75,50 @@ impl TerminalManager {
         source_session_id: Option<String>,
         cols: u16,
         rows: u16,
-    ) -> Result<TerminalSessionInfo, String> {
-        let terminal_id = Self::make_terminal_id(&workspace_id, &identity_id, &thread_id);
-
-        // If a live terminal already exists for this (workspace, agent, thread), return it.
-        {
+        ws_out_tx: mpsc::UnboundedSender<WsClientMessage>,
+    ) -> Result<(TerminalSessionSummary, Option<String>), String> {
+        // If a live terminal already exists for this terminal_id, return it + current buffer.
+        // If an exited terminal exists for this terminal_id, carry forward its latest session ID
+        // so the respawned PTY resumes where the previous terminal left off.
+        let prior_session_id = {
             let guard = self.sessions.lock().expect("terminal manager lock poisoned");
             if let Some(existing) = guard.get(&terminal_id) {
-                if existing.info.alive {
-                    return Ok(existing.info.clone());
+                if existing.meta.summary.alive {
+                    let buf = existing
+                        .buffer
+                        .lock()
+                        .expect("terminal buffer lock poisoned");
+                    let b64 = if buf.is_empty() {
+                        None
+                    } else {
+                        Some(BASE64.encode(&*buf))
+                    };
+                    return Ok((existing.meta.summary.clone(), b64));
                 }
+                existing
+                    .meta
+                    .terminal_session_id
+                    .clone()
+                    .or_else(|| {
+                        if existing.meta.summary.harness.eq_ignore_ascii_case("codex") {
+                            crate::terminal_fork::discover_newest_codex_session_id(
+                                existing.spawned_at,
+                                existing.meta.source_session_id.as_deref(),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| existing.meta.source_session_id.clone())
+            } else {
+                None
             }
-        }
+        };
+        let effective_source_session_id = prior_session_id.or(source_session_id);
 
         let spec = build_terminal_fork_command(
             &harness,
-            source_session_id.as_deref(),
+            effective_source_session_id.as_deref(),
             &cwd,
             model.as_deref(),
             effort,
@@ -156,24 +161,27 @@ impl TerminalManager {
             .take_writer()
             .map_err(|e| format!("failed to take PTY writer: {e}"))?;
 
-        let info = TerminalSessionInfo {
+        let summary = TerminalSessionSummary {
             terminal_id: terminal_id.clone(),
-            workspace_id,
-            channel_id,
-            thread_id,
             identity_id,
             handle: handle.clone(),
+            channel_id,
+            thread_id,
             harness,
+            alive: true,
+        };
+
+        let meta = RuntimeTerminalMeta {
+            summary: summary.clone(),
             cwd,
             model,
-            source_session_id,
+            source_session_id: effective_source_session_id,
             terminal_session_id: spec.terminal_session_id,
-            alive: true,
         };
 
         let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
         let running = RunningTerminal {
-            info: info.clone(),
+            meta,
             master: pair.master,
             writer,
             child,
@@ -190,7 +198,7 @@ impl TerminalManager {
             terminal_id = %terminal_id,
             handle = %handle,
             program = %spec.program,
-            "Spawned interactive terminal session forked from chat"
+            "Spawned interactive PTY session in relaypod-runtime"
         );
 
         let sessions_ref = Arc::clone(&self.sessions);
@@ -210,13 +218,10 @@ impl TerminalManager {
                                 buf.drain(..overflow);
                             }
                         }
-                        let _ = app.emit(
-                            "terminal-output",
-                            TerminalOutputEvent {
-                                terminal_id: tid_for_thread.clone(),
-                                data_base64: BASE64.encode(bytes),
-                            },
-                        );
+                        let _ = ws_out_tx.send(WsClientMessage::TerminalOutput {
+                            terminal_id: tid_for_thread.clone(),
+                            data_base64: BASE64.encode(bytes),
+                        });
                     }
                     Err(err) => {
                         warn!(
@@ -229,21 +234,24 @@ impl TerminalManager {
                 }
             }
 
-            {
+            let updated_summary = {
                 let mut guard = sessions_ref.lock().expect("terminal manager lock poisoned");
                 if let Some(term) = guard.get_mut(&tid_for_thread) {
-                    term.info.alive = false;
+                    term.meta.summary.alive = false;
+                    Some(term.meta.summary.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(session) = updated_summary {
+                let _ = ws_out_tx.send(WsClientMessage::TerminalState {
+                    session,
+                    active: true,
+                });
             }
-            let _ = app.emit(
-                "terminal-exit",
-                TerminalExitEvent {
-                    terminal_id: tid_for_thread,
-                },
-            );
         });
 
-        Ok(info)
+        Ok((summary, None))
     }
 
     pub fn read_buffer_base64(&self, terminal_id: &str) -> Result<String, String> {
@@ -258,13 +266,16 @@ impl TerminalManager {
         Ok(BASE64.encode(&*bytes))
     }
 
-    pub fn write_input(&self, terminal_id: &str, data: &[u8]) -> Result<(), String> {
+    pub fn write_input_base64(&self, terminal_id: &str, data_base64: &str) -> Result<(), String> {
+        let bytes = BASE64
+            .decode(data_base64.as_bytes())
+            .map_err(|e| format!("invalid base64 terminal input: {e}"))?;
         let mut guard = self.sessions.lock().expect("terminal manager lock poisoned");
         let term = guard
             .get_mut(terminal_id)
             .ok_or_else(|| format!("terminal session '{terminal_id}' not found"))?;
         term.writer
-            .write_all(data)
+            .write_all(&bytes)
             .and_then(|_| term.writer.flush())
             .map_err(|e| format!("failed to write to PTY: {e}"))
     }
@@ -284,12 +295,10 @@ impl TerminalManager {
             .map_err(|e| format!("failed to resize PTY: {e}"))
     }
 
-    /// Removes and terminates a terminal session, returning its metadata and spawn timestamp
-    /// so the caller can fork it back into chat mode.
     pub fn take_for_switch_to_chat(
         &self,
         terminal_id: &str,
-    ) -> Result<(TerminalSessionInfo, SystemTime), String> {
+    ) -> Result<(RuntimeTerminalMeta, SystemTime), String> {
         let mut removed = {
             let mut guard = self.sessions.lock().expect("terminal manager lock poisoned");
             guard
@@ -297,6 +306,16 @@ impl TerminalManager {
                 .ok_or_else(|| format!("terminal session '{terminal_id}' not found"))?
         };
         let _ = removed.child.kill();
-        Ok((removed.info, removed.spawned_at))
+        Ok((removed.meta, removed.spawned_at))
+    }
+
+    pub fn kill_all(&self) {
+        let all: Vec<RunningTerminal> = {
+            let mut guard = self.sessions.lock().expect("terminal manager lock poisoned");
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for mut term in all {
+            let _ = term.child.kill();
+        }
     }
 }

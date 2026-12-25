@@ -2886,8 +2886,6 @@ name = "relaypod-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
- "portable-pty",
  "relaypod-client",
  "relaypod-core",
  "relaypod-runtime",
@@ -2899,7 +2897,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -2907,7 +2904,9 @@ name = "relaypod-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-util",
+ "portable-pty",
  "relaypod-client",
  "relaypod-core",
  "serde",
@@ -2932,6 +2931,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "ulid",
 ]
 
 [[package]]

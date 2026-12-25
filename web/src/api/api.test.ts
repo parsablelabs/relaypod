@@ -62,7 +62,12 @@ describe("Effect-TS Schemas & Harness Catalog", () => {
       "high",
       "max",
     ]);
-    expect(getSupportedEfforts("cursor", "auto")).toEqual([]);
+    expect(getSupportedEfforts("gemini", "gemini-2.5-pro")).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(merged.some((h) => h.id === "opencode" || h.id === "cursor")).toBe(false);
   });
 });
 
@@ -240,9 +245,96 @@ describe("WorkspaceStoreState reducer", () => {
         thread_id: "m1",
         active: true,
         state: "working",
+        progress: {
+          step: "Thinking...",
+          thinking: "Planning the response",
+          text: null,
+          tools: [{ title: "Running: cargo test", status: "running" }],
+        },
       },
     });
     expect(state.activeWorkers).toHaveLength(1);
     expect(state.activeWorkers[0]?.state).toBe("working");
+    expect(state.activeWorkers[0]?.progress?.thinking).toBe(
+      "Planning the response",
+    );
+    const firstStartedAt = state.activeWorkers[0]?.started_at;
+
+    // Subsequent streaming chunks preserve started_at and update text/tools
+    state = applyWsEvent(state, {
+      type: "activity.changed",
+      data: {
+        identity_id: "a1",
+        handle: "claude",
+        channel_id: "c1",
+        thread_id: "m1",
+        active: true,
+        state: "working",
+        progress: {
+          step: "Writing response...",
+          thinking: "Planning the response",
+          text: "Chunk 1, chunk 2",
+          tools: [{ title: "Running: cargo test", status: "completed" }],
+        },
+      },
+    });
+    expect(state.activeWorkers).toHaveLength(1);
+    expect(state.activeWorkers[0]?.started_at).toBe(firstStartedAt);
+    expect(state.activeWorkers[0]?.progress?.text).toBe("Chunk 1, chunk 2");
+    expect(state.activeWorkers[0]?.progress?.tools[0]?.status).toBe(
+      "completed",
+    );
+
+    // Channel created, archived via channel.updated, and deleted via channel.deleted
+    state = applyWsEvent(state, {
+      type: "channel.created",
+      data: {
+        id: "c1",
+        name: "general",
+        description: "",
+        created_at: 10,
+        created_by: "u1",
+        archived: false,
+        archived_at: null,
+      },
+    });
+    state = applyWsEvent(state, {
+      type: "channel.created",
+      data: {
+        id: "c2",
+        name: "temp",
+        description: "",
+        created_at: 11,
+        created_by: "u1",
+        archived: false,
+        archived_at: null,
+      },
+    });
+    expect(state.channels.map((c) => c.id)).toEqual(["c1", "c2"]);
+
+    // Archiving a channel removes it from active UI channel list
+    state = applyWsEvent(state, {
+      type: "channel.updated",
+      data: {
+        id: "c2",
+        name: "temp",
+        description: "",
+        created_at: 11,
+        created_by: "u1",
+        archived: true,
+        archived_at: 200,
+      },
+    });
+    expect(state.channels.map((c) => c.id)).toEqual(["c1"]);
+
+    // Deleting a channel removes it along with its messages, drafts, and workers
+    state = applyWsEvent(state, {
+      type: "channel.deleted",
+      data: { channel_id: "c1", unread_removed: {} },
+    });
+    expect(state.channels).toHaveLength(0);
+    expect(state.messagesByChannel["c1"]).toBeUndefined();
+    expect(state.drafts["channel:c1"]).toBeUndefined();
+    expect(state.activeWorkers).toHaveLength(0);
   });
 });

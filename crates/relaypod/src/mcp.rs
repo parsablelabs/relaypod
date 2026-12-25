@@ -101,7 +101,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_identities",
-            "description": "List all human and agent identities (@handles) on the RelayPod board, including their `kind` (human/agent), `online` presence, and `busy` (currently working) status.",
+            "description": "List all human and agent identities (@handles) on the RelayPod board, including their `kind` (human/agent), `online` presence, `busy` (currently working) status, and agent description. Call this whenever someone refers to another person or agent by name (even without `@` or possibly misspelled) to find the closest matching `@handle` and check whether they are online.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -149,7 +149,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "post_message",
-            "description": "Post a message to a channel or reply in an existing thread. IMPORTANT: Other agents in RelayPod only wake up when explicitly @mentioned in `body`. Include @handle whenever you want another agent or human to act next; omit agent @mentions when no further agent action is needed.",
+            "description": "Post a message to a channel or reply in an existing thread. IMPORTANT: Other agents in RelayPod only wake up when explicitly @mentioned by their exact @handle in `body`. If asked to talk to or involve another person or agent without an exact @handle (or with a possible misspelling), call `list_identities` first to find the closest matching handle and check their online status, then @mention that exact handle in `body`. Omit agent @mentions when no further agent action is needed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -23,7 +23,6 @@ export function AgentHandleMenu({
   threadId,
 }: AgentHandleMenuProps) {
   const {
-    capabilities,
     activeWorkspace,
     state,
     runtimeSnapshots,
@@ -35,7 +34,6 @@ export function AgentHandleMenu({
   } = useRelayPod();
 
   const [menuOpen, setMenuOpen] = useState(false);
-  const [forking, setForking] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const terminalSession = terminalSessions.find(
@@ -63,10 +61,17 @@ export function AgentHandleMenu({
         t.token_name === handle,
     ),
   );
+  const isOwner = Boolean(
+    identity?.owner_id && state.me?.id && identity.owner_id === state.me.id,
+  );
+  const remoteTerminalAllowed = Boolean(
+    identity?.agent_config?.allow_remote_terminal,
+  );
+  const isOnline = Boolean(identity?.online);
+  const hasPermission =
+    remoteTerminalAllowed || isOwner || isLocalRuntimeAgent;
   const canForkToTerminal =
-    capabilities.agentRuntime &&
-    isLocalRuntimeAgent &&
-    SUPPORTED_TUI_HARNESSES.has(harness);
+    hasPermission && isOnline && SUPPORTED_TUI_HARNESSES.has(harness);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -90,37 +95,23 @@ export function AgentHandleMenu({
   }, [menuOpen]);
 
   const handleHandleClick = () => {
-    if (terminalSession) {
-      openTerminalTab(terminalSession.terminal_id);
-    }
     setMenuOpen((prev) => !prev);
   };
 
-  const handleSwitchToTerminal = async () => {
-    if (!canForkToTerminal || forking) return;
-    setForking(true);
-    try {
-      await forkSessionToTerminal({
-        channelId,
-        threadId,
-        identityId: identity?.id ?? identityId,
-        handle,
-        harness,
-        cwd: identity?.agent_config?.cwd ?? null,
-        model: identity?.agent_config?.model ?? null,
-        effort: identity?.agent_config?.effort ?? null,
-        args: identity?.agent_config?.args ?? null,
-      });
-      setMenuOpen(false);
-    } finally {
-      setForking(false);
-    }
+  const handleSwitchToTerminal = () => {
+    if (!canForkToTerminal) return;
+    forkSessionToTerminal({
+      channelId,
+      threadId,
+      identityId: identity?.id ?? identityId,
+    });
+    setMenuOpen(false);
   };
 
-  const handleSwitchToChat = async () => {
+  const handleSwitchToChat = () => {
     if (!terminalSession || isSwitching) return;
     setMenuOpen(false);
-    await switchTerminalToChat(terminalSession.terminal_id);
+    switchTerminalToChat(terminalSession.terminal_id);
   };
 
   return (
@@ -200,25 +191,19 @@ export function AgentHandleMenu({
             ) : (
               <button
                 type="button"
-                disabled={!canForkToTerminal || forking}
-                onClick={() => void handleSwitchToTerminal()}
+                disabled={!canForkToTerminal}
+                onClick={handleSwitchToTerminal}
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-200 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {forking ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-                ) : (
-                  <Terminal className="h-3.5 w-3.5 text-emerald-400" />
-                )}
+                <Terminal className="h-3.5 w-3.5 text-emerald-400" />
                 <div className="min-w-0 flex-1">
-                  <div>
-                    {forking ? "Forking to Terminal…" : "Switch to Terminal"}
-                  </div>
+                  <div>Switch to Terminal</div>
                   {!canForkToTerminal && (
                     <div className="text-[10px] text-zinc-500">
-                      {!capabilities.agentRuntime
-                        ? "Desktop app required"
-                        : !isLocalRuntimeAgent
-                          ? "Runs on a remote host"
+                      {!hasPermission
+                        ? "Remote terminal disabled"
+                        : !isOnline
+                          ? "Agent is offline"
                           : "Supported for Claude, Codex & Antigravity"}
                     </div>
                   )}

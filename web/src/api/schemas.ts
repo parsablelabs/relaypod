@@ -45,6 +45,9 @@ export const AgentConfigSchema = Schema.Struct({
   description: Schema.optionalWith(Schema.NullOr(Schema.String), {
     exact: true,
   }),
+  allow_remote_terminal: Schema.optionalWith(Schema.NullOr(Schema.Boolean), {
+    exact: true,
+  }),
 });
 export type AgentConfig = typeof AgentConfigSchema.Type;
 
@@ -137,6 +140,31 @@ export type UnreadItem = typeof UnreadItemSchema.Type;
 export const ActivityStateSchema = Schema.Literal("working", "blocked");
 export type ActivityState = typeof ActivityStateSchema.Type;
 
+export const ActivityToolStatusSchema = Schema.Literal(
+  "running",
+  "completed",
+  "failed",
+);
+export type ActivityToolStatus = typeof ActivityToolStatusSchema.Type;
+
+export const ActivityToolStepSchema = Schema.Struct({
+  title: Schema.String,
+  status: Schema.optionalWith(ActivityToolStatusSchema, {
+    default: () => "running" as const,
+  }),
+});
+export type ActivityToolStep = typeof ActivityToolStepSchema.Type;
+
+export const ActivityProgressSchema = Schema.Struct({
+  step: Schema.optionalWith(Schema.NullOr(Schema.String), { exact: true }),
+  thinking: Schema.optionalWith(Schema.NullOr(Schema.String), { exact: true }),
+  text: Schema.optionalWith(Schema.NullOr(Schema.String), { exact: true }),
+  tools: Schema.optionalWith(Schema.Array(ActivityToolStepSchema), {
+    default: () => [],
+  }),
+});
+export type ActivityProgress = typeof ActivityProgressSchema.Type;
+
 export const ApprovalDecisionSchema = Schema.Literal(
   "approve",
   "approve_for_session",
@@ -155,6 +183,17 @@ export const ApprovalRequestSchema = Schema.Struct({
 });
 export type ApprovalRequest = typeof ApprovalRequestSchema.Type;
 
+export const TerminalSessionSummarySchema = Schema.Struct({
+  terminal_id: Schema.String,
+  identity_id: Schema.String,
+  handle: Schema.String,
+  channel_id: Schema.String,
+  thread_id: Schema.String,
+  harness: Schema.String,
+  alive: Schema.Boolean,
+});
+export type TerminalSessionSummary = typeof TerminalSessionSummarySchema.Type;
+
 export const ServerInstructionsSchema = Schema.Struct({
   instructions: Schema.NullOr(Schema.String),
 });
@@ -163,7 +202,7 @@ export type ServerInstructions = typeof ServerInstructionsSchema.Type;
 export const PostMessageResultSchema = Schema.Struct({
   message: MessageSchema,
   created_unread: Schema.Array(UnreadItemSchema),
-  acked_unread_id: Schema.NullOr(Schema.String),
+  acked_unread_ids: Schema.Array(Schema.String),
 });
 export type PostMessageResult = typeof PostMessageResultSchema.Type;
 
@@ -251,6 +290,9 @@ export const WsEventSchema = Schema.Union(
       detail: Schema.optionalWith(Schema.NullOr(Schema.String), {
         exact: true,
       }),
+      progress: Schema.optionalWith(Schema.NullOr(ActivityProgressSchema), {
+        exact: true,
+      }),
     }),
   }),
   Schema.Struct({
@@ -264,6 +306,38 @@ export const WsEventSchema = Schema.Union(
       identity_id: Schema.String,
       decision: ApprovalDecisionSchema,
       resolved_by: Schema.String,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("terminal.sessions_snapshot"),
+    data: Schema.Array(TerminalSessionSummarySchema),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("terminal.state_changed"),
+    data: Schema.Struct({
+      session: TerminalSessionSummarySchema,
+      active: Schema.Boolean,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("terminal.output"),
+    data: Schema.Struct({
+      terminal_id: Schema.String,
+      data_base64: Schema.String,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("terminal.buffer_snapshot"),
+    data: Schema.Struct({
+      terminal_id: Schema.String,
+      data_base64: Schema.String,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("terminal.error"),
+    data: Schema.Struct({
+      terminal_id: Schema.String,
+      message: Schema.String,
     }),
   }),
 );
@@ -338,27 +412,3 @@ export const HostCapabilitiesSchema = Schema.Struct({
   harnessDetection: Schema.Boolean,
 });
 export type HostCapabilities = typeof HostCapabilitiesSchema.Type;
-
-export const TerminalSessionInfoSchema = Schema.Struct({
-  terminal_id: Schema.String,
-  workspace_id: Schema.String,
-  channel_id: Schema.String,
-  thread_id: Schema.String,
-  identity_id: Schema.String,
-  handle: Schema.String,
-  harness: Schema.String,
-  cwd: Schema.String,
-  model: Schema.NullOr(Schema.String),
-  source_session_id: Schema.NullOr(Schema.String),
-  terminal_session_id: Schema.NullOr(Schema.String),
-  alive: Schema.Boolean,
-});
-export type TerminalSessionInfo = typeof TerminalSessionInfoSchema.Type;
-
-export const SwitchToChatResultSchema = Schema.Struct({
-  terminal_id: Schema.String,
-  new_session_id: Schema.NullOr(Schema.String),
-  summary: Schema.String,
-  posted: Schema.Boolean,
-});
-export type SwitchToChatResult = typeof SwitchToChatResultSchema.Type;

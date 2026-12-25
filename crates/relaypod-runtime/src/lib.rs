@@ -3,6 +3,7 @@ pub mod exec_adapter;
 pub mod rpc_client;
 pub mod supervisor;
 pub mod terminal_fork;
+pub mod terminal_manager;
 
 use anyhow::{anyhow, Context, Result};
 use relaypod_client::{
@@ -27,6 +28,7 @@ use tracing::{error, info, warn};
 use self::adapter::{ActivityUpdate, ApprovalBroker, DispatchContext, WatcherAdapter};
 use self::exec_adapter::ExecAdapter;
 use self::supervisor::{resolved_subprocess_path, WatcherReporter};
+use self::terminal_manager::TerminalManager;
 pub use self::supervisor::{
     MultiWorkspaceRuntimeManager, RuntimeSnapshot, RuntimeSupervisor, RuntimeTargetState,
     TargetPhase,
@@ -67,9 +69,7 @@ pub fn detect_installed_harnesses() -> Vec<HarnessStatus> {
         ("claude", "claude"),
         ("codex", "codex"),
         ("gemini", "gemini"),
-        ("opencode", "opencode"),
         ("agy", "agy"),
-        ("cursor", "cursor-agent"),
         ("pi", "pi"),
     ];
     let path_env = resolved_subprocess_path()
@@ -147,6 +147,8 @@ enum StoredSession {
         last_message_id: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         terminal_mode: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_channel_id: Option<String>,
     },
 }
 
@@ -175,6 +177,16 @@ impl StoredSession {
         match self {
             Self::Legacy(_) => false,
             Self::Full { terminal_mode, .. } => *terminal_mode,
+        }
+    }
+
+    fn terminal_channel_id(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Full {
+                terminal_channel_id,
+                ..
+            } => terminal_channel_id.as_deref(),
         }
     }
 }
@@ -264,15 +276,27 @@ impl SessionStore {
             .is_some_and(|entry| entry.terminal_mode())
     }
 
-    pub fn set_terminal_mode(&self, identity_id: &str, thread_id: &str, terminal_mode: bool) {
+    pub fn set_terminal_mode(
+        &self,
+        identity_id: &str,
+        thread_id: &str,
+        terminal_mode: bool,
+        channel_id: Option<String>,
+    ) {
         let key = Self::key(identity_id, thread_id);
         let mut guard = self.map.lock().expect("session store lock poisoned");
-        let (session_id, last_message_id) = match guard.get(&key) {
+        let (session_id, last_message_id, existing_channel_id) = match guard.get(&key) {
             Some(existing) => (
                 existing.session_id().to_string(),
                 existing.last_message_id().map(ToString::to_string),
+                existing.terminal_channel_id().map(ToString::to_string),
             ),
-            None => (String::new(), None),
+            None => (String::new(), None, None),
+        };
+        let terminal_channel_id = if terminal_mode {
+            channel_id.or(existing_channel_id)
+        } else {
+            None
         };
         guard.insert(
             key,
@@ -280,9 +304,33 @@ impl SessionStore {
                 session_id,
                 last_message_id,
                 terminal_mode,
+                terminal_channel_id,
             },
         );
         self.persist_locked(&guard);
+    }
+
+    /// Returns `(thread_id, optional_session_id, optional_channel_id)` for all sessions
+    /// of `identity_id` currently marked with `terminal_mode: true`.
+    pub fn list_terminal_mode_sessions(
+        &self,
+        identity_id: &str,
+    ) -> Vec<(String, Option<String>, Option<String>)> {
+        let prefix = format!("{identity_id}:");
+        let guard = self.map.lock().expect("session store lock poisoned");
+        guard
+            .iter()
+            .filter_map(|(k, v)| {
+                if !v.terminal_mode() {
+                    return None;
+                }
+                let thread_id = k.strip_prefix(&prefix)?;
+                let sid = v.session_id().trim();
+                let session_id = (!sid.is_empty()).then(|| sid.to_string());
+                let channel_id = v.terminal_channel_id().map(ToString::to_string);
+                Some((thread_id.to_string(), session_id, channel_id))
+            })
+            .collect()
     }
 
     pub fn touch(&self, identity_id: &str, thread_id: &str) {
@@ -309,12 +357,14 @@ impl SessionStore {
         };
         let session_id = existing.session_id().to_string();
         let terminal_mode = existing.terminal_mode();
+        let terminal_channel_id = existing.terminal_channel_id().map(ToString::to_string);
         guard.insert(
             key,
             StoredSession::Full {
                 session_id,
                 last_message_id: Some(message_id),
                 terminal_mode,
+                terminal_channel_id,
             },
         );
         self.persist_locked(&guard);
@@ -409,12 +459,14 @@ pub async fn run_runtime(opts: RuntimeOptions) -> Result<()> {
     );
 
     let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
+    let (_cancel_turn_tx, cancel_turn_rx) = tokio_watch::channel(0u64);
     let mut join_handles = Vec::with_capacity(total_targets);
     for plan in plans {
         let sessions = SessionStore::load_in(&plan.data_dir);
         for target in plan.targets {
             let sessions_clone = sessions.clone();
             let rx_clone = shutdown_rx.clone();
+            let cancel_rx_clone = cancel_turn_rx.clone();
             let default_workspace = plan.default_workspace.clone();
             join_handles.push(tokio::spawn(async move {
                 if let Err(err) = watch_single_target(
@@ -423,6 +475,7 @@ pub async fn run_runtime(opts: RuntimeOptions) -> Result<()> {
                     default_workspace,
                     None,
                     rx_clone,
+                    cancel_rx_clone,
                 )
                 .await
                 {
@@ -964,6 +1017,7 @@ pub(crate) async fn watch_single_target(
     default_workspace: PathBuf,
     reporter: Option<WatcherReporter>,
     mut shutdown_rx: tokio_watch::Receiver<bool>,
+    cancel_turn_rx: tokio_watch::Receiver<u64>,
 ) -> Result<()> {
     let token_name = target.label.clone();
     let client = RelayPodClient::new(target.url.clone(), target.token.clone());
@@ -1024,6 +1078,7 @@ pub(crate) async fn watch_single_target(
     let (tx, mut rx) = mpsc::unbounded_channel::<UnreadItem>();
     let (ws_out_tx, ws_out_rx) = mpsc::unbounded_channel::<WsClientMessage>();
     let approvals = ApprovalBroker::new(ws_out_tx.clone());
+    let terminal_manager = Arc::new(TerminalManager::new());
 
     // Sequential worker so one handle never runs overlapping dispatches at the same time
     let worker_client = client.clone();
@@ -1038,6 +1093,7 @@ pub(crate) async fn watch_single_target(
     let worker_ws_live = Arc::clone(&ws_live_flag);
     let worker_unread_queue = Arc::clone(&unread_queue);
     let mut worker_shutdown_rx = shutdown_rx.clone();
+    let mut worker_cancel_rx = cancel_turn_rx;
     tokio::spawn(async move {
         let exec_adapter = ExecAdapter::new();
         while let Some(item) = rx.recv().await {
@@ -1128,9 +1184,58 @@ pub(crate) async fn watch_single_target(
                 on_activity_change: &on_phase,
             };
 
-            let outcome = tokio::select! {
-                _ = wait_for_shutdown(&mut worker_shutdown_rx) => break,
-                res = dispatch_unread_item(&dispatch_env, &current_handle, &item) => res,
+            // Clear any stale stop signal from when the agent was idle before starting this turn.
+            let _ = worker_cancel_rx.borrow_and_update();
+
+            enum DispatchRace {
+                Shutdown,
+                Cancelled,
+                Completed(DispatchStatus),
+            }
+
+            let race = tokio::select! {
+                _ = wait_for_shutdown(&mut worker_shutdown_rx) => DispatchRace::Shutdown,
+                res = worker_cancel_rx.changed() => {
+                    if res.is_ok() {
+                        DispatchRace::Cancelled
+                    } else {
+                        DispatchRace::Shutdown
+                    }
+                }
+                res = dispatch_unread_item(&dispatch_env, &current_handle, &item) => DispatchRace::Completed(res),
+            };
+
+            let outcome = match race {
+                DispatchRace::Shutdown => break,
+                DispatchRace::Cancelled => {
+                    info!(
+                        handle = %current_handle,
+                        unread_id = %item.id,
+                        thread_id = %item_thread_id,
+                        "Active turn cancelled by user; keeping agent online"
+                    );
+                    let _ = worker_ws_tx.send(WsClientMessage::Activity {
+                        channel_id: item.channel_id.clone(),
+                        thread_id: Some(item_thread_id.to_string()),
+                        active: false,
+                        state: ActivityState::Working,
+                        pane_id: None,
+                        detail: None,
+                        progress: None,
+                    });
+                    worker_approvals.cancel_all();
+                    exec_adapter.shutdown().await;
+                    if let Err(err) = worker_client.ack_unread(&item.id).await {
+                        warn!(
+                            handle = %current_handle,
+                            unread_id = %item.id,
+                            error = %err,
+                            "Failed to ack cancelled unread item (may already be acked)"
+                        );
+                    }
+                    DispatchStatus::Cancelled
+                }
+                DispatchRace::Completed(status) => status,
             };
 
             let item_thread_id = item.parent_id.as_deref().unwrap_or(&item.message_id);
@@ -1162,6 +1267,7 @@ pub(crate) async fn watch_single_target(
                     DispatchStatus::Failed(Some(detail)) => format!("dispatch failed: {detail}"),
                     DispatchStatus::Failed(None) => "dispatch failed".to_string(),
                     DispatchStatus::CircuitBreakerPaused => "paused by circuit breaker".to_string(),
+                    DispatchStatus::Cancelled => "turn stopped by user".to_string(),
                 };
                 rep.push_log(format!("[@{}] {status_label}", current_handle));
             }
@@ -1188,6 +1294,11 @@ pub(crate) async fn watch_single_target(
     let status_token_name = token_name.clone();
     let status_ws_live = Arc::clone(&ws_live_flag);
     let status_approvals = approvals.clone();
+    let status_terminals = Arc::clone(&terminal_manager);
+    let status_sessions = sessions.clone();
+    let status_me_id = me.id.clone();
+    let status_default_workspace = default_workspace.clone();
+    let status_ws_out_tx = ws_out_tx.clone();
 
     let event_handle = Arc::clone(&live_handle);
     let event_target = Arc::clone(&live_target);
@@ -1198,6 +1309,11 @@ pub(crate) async fn watch_single_target(
     let event_reporter = reporter;
     let event_token_name = token_name;
     let event_approvals = approvals.clone();
+    let event_terminals = Arc::clone(&terminal_manager);
+    let event_sessions = sessions.clone();
+    let event_ws_out_tx = ws_out_tx.clone();
+    let event_client = client.clone();
+    let event_default_workspace = default_workspace.clone();
 
     tokio::select! {
         _ = wait_for_shutdown(&mut shutdown_rx) => {}
@@ -1223,6 +1339,123 @@ pub(crate) async fn watch_single_target(
                     info!(handle = %h, "WebSocket connected (live pings active) — waiting for unread events");
                     if let Some(ref rep) = status_reporter {
                         rep.push_log(format!("[@{h}] connected"));
+                    }
+                    // Re-announce any active terminal sessions hosted by this runtime after reconnect.
+                    for session in status_terminals.list_summaries() {
+                        let _ = status_ws_out_tx.send(WsClientMessage::TerminalState {
+                            session,
+                            active: true,
+                        });
+                    }
+                    // Restore any persisted `terminal_mode: true` sessions that are not yet open
+                    // (e.g. after app/runtime restart) so their PTYs re-open and stay visible in the UI.
+                    let persisted_terminals =
+                        status_sessions.list_terminal_mode_sessions(&status_me_id);
+                    if !persisted_terminals.is_empty() {
+                        let restore_terminals = Arc::clone(&status_terminals);
+                        let restore_sessions = status_sessions.clone();
+                        let restore_client = status_client.clone();
+                        let restore_ws_out = status_ws_out_tx.clone();
+                        let restore_me_id = status_me_id.clone();
+                        let restore_handle = h.clone();
+                        let restore_target = status_target
+                            .lock()
+                            .expect("live_target lock poisoned")
+                            .clone();
+                        let restore_default_workspace = status_default_workspace.clone();
+                        tokio::spawn(async move {
+                            let harness = restore_target
+                                .agent_type
+                                .as_ref()
+                                .map(|at| at.as_str().to_string())
+                                .unwrap_or_default();
+                            let cwd = restore_target
+                                .cwd
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    let _ = std::fs::create_dir_all(&restore_default_workspace);
+                                    restore_default_workspace.to_string_lossy().into_owned()
+                                });
+                            for (thread_id, existing_sid, maybe_channel_id) in persisted_terminals {
+                                let terminal_id = format!("{restore_me_id}:{thread_id}");
+                                if restore_terminals.has_session(&terminal_id) {
+                                    continue;
+                                }
+                                let channel_id = match maybe_channel_id {
+                                    Some(cid) => cid,
+                                    None => match restore_client.get_thread(&thread_id).await {
+                                        Ok(thread) => {
+                                            let cid = thread.parent.channel_id;
+                                            restore_sessions.set_terminal_mode(
+                                                &restore_me_id,
+                                                &thread_id,
+                                                true,
+                                                Some(cid.clone()),
+                                            );
+                                            cid
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                handle = %restore_handle,
+                                                thread_id = %thread_id,
+                                                error = %err,
+                                                "Failed to resolve channel for persisted terminal session; skipping restore"
+                                            );
+                                            continue;
+                                        }
+                                    },
+                                };
+                                match restore_terminals.open_or_attach(
+                                    terminal_id.clone(),
+                                    restore_me_id.clone(),
+                                    restore_handle.clone(),
+                                    channel_id.clone(),
+                                    thread_id.clone(),
+                                    harness.clone(),
+                                    cwd.clone(),
+                                    restore_target.model.clone(),
+                                    restore_target.effort,
+                                    restore_target.args.clone(),
+                                    existing_sid,
+                                    100,
+                                    28,
+                                    restore_ws_out.clone(),
+                                ) {
+                                    Ok((session, _)) => {
+                                        info!(
+                                            handle = %restore_handle,
+                                            terminal_id = %terminal_id,
+                                            "Restored persisted terminal_mode session on startup"
+                                        );
+                                        let _ = restore_ws_out.send(WsClientMessage::TerminalState {
+                                            session,
+                                            active: true,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            handle = %restore_handle,
+                                            terminal_id = %terminal_id,
+                                            error = %err,
+                                            "Failed to auto-reopen terminal session on startup; announcing inactive indicator"
+                                        );
+                                        let _ = restore_ws_out.send(WsClientMessage::TerminalState {
+                                            session: relaypod_core::TerminalSessionSummary {
+                                                terminal_id,
+                                                identity_id: restore_me_id.clone(),
+                                                handle: restore_handle.clone(),
+                                                channel_id,
+                                                thread_id,
+                                                harness: harness.clone(),
+                                                alive: false,
+                                            },
+                                            active: true,
+                                        });
+                                    }
+                                }
+                            }
+                        });
                     }
                     if drain_on_start {
                         let c = status_client.clone();
@@ -1328,11 +1561,201 @@ pub(crate) async fn watch_single_target(
                 } if identity_id == event_me_id => {
                     event_approvals.resolve(&request_id, decision);
                 }
+                WsEvent::TerminalOpenRequested {
+                    terminal_id,
+                    channel_id,
+                    thread_id,
+                    subscriber_id,
+                    cols,
+                    rows,
+                } => {
+                    let current_handle = event_handle
+                        .lock()
+                        .expect("live_handle lock poisoned")
+                        .clone();
+                    let current_target = event_target
+                        .lock()
+                        .expect("live_target lock poisoned")
+                        .clone();
+                    let harness = current_target
+                        .agent_type
+                        .as_ref()
+                        .map(|at| at.as_str().to_string())
+                        .unwrap_or_default();
+                    let cwd = current_target
+                        .cwd
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            let _ = std::fs::create_dir_all(&event_default_workspace);
+                            event_default_workspace.to_string_lossy().into_owned()
+                        });
+                    let existing_sid = event_sessions
+                        .get(&event_me_id, &thread_id)
+                        .filter(|s| !s.trim().is_empty());
+
+                    match event_terminals.open_or_attach(
+                        terminal_id.clone(),
+                        event_me_id.clone(),
+                        current_handle,
+                        channel_id.clone(),
+                        thread_id.clone(),
+                        harness,
+                        cwd,
+                        current_target.model.clone(),
+                        current_target.effort,
+                        current_target.args.clone(),
+                        existing_sid,
+                        cols,
+                        rows,
+                        event_ws_out_tx.clone(),
+                    ) {
+                        Ok((session, maybe_buf)) => {
+                            event_sessions.set_terminal_mode(
+                                &event_me_id,
+                                &thread_id,
+                                true,
+                                Some(channel_id),
+                            );
+                            let _ = event_ws_out_tx.send(WsClientMessage::TerminalState {
+                                session,
+                                active: true,
+                            });
+                            if let Some(data_base64) = maybe_buf {
+                                let _ = event_ws_out_tx.send(
+                                    WsClientMessage::TerminalBufferSnapshot {
+                                        terminal_id,
+                                        subscriber_id,
+                                        data_base64,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = event_ws_out_tx.send(WsClientMessage::TerminalError {
+                                terminal_id,
+                                subscriber_id: Some(subscriber_id),
+                                message: err,
+                            });
+                        }
+                    }
+                }
+                WsEvent::TerminalAttachRequested {
+                    terminal_id,
+                    subscriber_id,
+                } => {
+                    if let Ok(data_base64) = event_terminals.read_buffer_base64(&terminal_id) {
+                        let _ = event_ws_out_tx.send(WsClientMessage::TerminalBufferSnapshot {
+                            terminal_id,
+                            subscriber_id,
+                            data_base64,
+                        });
+                    }
+                }
+                WsEvent::TerminalInput {
+                    terminal_id,
+                    data_base64,
+                } => {
+                    let _ = event_terminals.write_input_base64(&terminal_id, &data_base64);
+                }
+                WsEvent::TerminalResize {
+                    terminal_id,
+                    cols,
+                    rows,
+                } => {
+                    let _ = event_terminals.resize(&terminal_id, cols, rows);
+                }
+                WsEvent::TerminalSwitchToChatRequested { terminal_id } => {
+                    let terminals_clone = Arc::clone(&event_terminals);
+                    let sessions_clone = event_sessions.clone();
+                    let client_clone = event_client.clone();
+                    let ws_out_clone = event_ws_out_tx.clone();
+                    let me_id_clone = event_me_id.clone();
+                    tokio::spawn(async move {
+                        let Ok((meta, spawned_at)) =
+                            terminals_clone.take_for_switch_to_chat(&terminal_id)
+                        else {
+                            return;
+                        };
+                        let resolved_s2 = meta.terminal_session_id.clone().or_else(|| {
+                            if meta.summary.harness.eq_ignore_ascii_case("codex") {
+                                discover_newest_codex_session_id(
+                                    spawned_at,
+                                    meta.source_session_id.as_deref(),
+                                )
+                            } else {
+                                None
+                            }
+                        });
+
+                        let summary_text = if let Some(ref s2) = resolved_s2 {
+                            match fork_terminal_session_to_chat(
+                                &meta.summary.harness,
+                                s2,
+                                &meta.cwd,
+                                meta.model.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    if !res.new_session_id.is_empty() {
+                                        sessions_clone.set(
+                                            &me_id_clone,
+                                            &meta.summary.thread_id,
+                                            res.new_session_id,
+                                        );
+                                    }
+                                    res.summary
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        terminal_id = %terminal_id,
+                                        error = %err,
+                                        "Failed to fork terminal session back to chat; falling back to plain handoff"
+                                    );
+                                    sessions_clone.set(
+                                        &me_id_clone,
+                                        &meta.summary.thread_id,
+                                        s2.clone(),
+                                    );
+                                    "Switched session back from terminal to chat mode.".to_string()
+                                }
+                            }
+                        } else {
+                            "Switched session back from terminal to chat mode.".to_string()
+                        };
+
+                        sessions_clone.set_terminal_mode(
+                            &me_id_clone,
+                            &meta.summary.thread_id,
+                            false,
+                            None,
+                        );
+
+                        let body = format!("*[Terminal → Chat summary]*\n\n{summary_text}");
+                        if let Err(err) = client_clone
+                            .post_message(
+                                &meta.summary.channel_id,
+                                body,
+                                Some(meta.summary.thread_id.clone()),
+                            )
+                            .await
+                        {
+                            warn!(error = %err, "Failed to post terminal delta summary");
+                        }
+
+                        let _ = ws_out_clone.send(WsClientMessage::TerminalState {
+                            session: meta.summary,
+                            active: false,
+                        });
+                    });
+                }
                 _ => {}
             },
         ) => {}
     }
 
+    terminal_manager.kill_all();
     approvals.cancel_all();
     Ok(())
 }
@@ -1398,6 +1821,7 @@ enum DispatchStatus {
     Blocked,
     Failed(Option<String>),
     CircuitBreakerPaused,
+    Cancelled,
 }
 
 async fn dispatch_unread_item(
@@ -1482,15 +1906,16 @@ async fn dispatch_unread_item(
         state: ActivityState::Working,
         pane_id: None,
         detail: None,
+        progress: None,
     });
 
     let progress_aware = adapter.progress_aware(target);
     let last_activity_state = Mutex::new(ActivityState::Working);
     let on_activity = |update: ActivityUpdate| {
-        let detail = if update.state == ActivityState::Working && !progress_aware {
-            None
+        let (detail, progress) = if update.state == ActivityState::Working && !progress_aware {
+            (None, None)
         } else {
-            update.detail
+            (update.detail, update.progress)
         };
         let _ = ws_out_tx.send(WsClientMessage::Activity {
             channel_id: item.channel_id.clone(),
@@ -1499,6 +1924,7 @@ async fn dispatch_unread_item(
             state: update.state,
             pane_id: update.pane_id,
             detail,
+            progress,
         });
         let mut prev = last_activity_state
             .lock()
@@ -1530,6 +1956,7 @@ async fn dispatch_unread_item(
         state: ActivityState::Working,
         pane_id: None,
         detail: None,
+        progress: None,
     });
 
     if outcome.succeeded {
@@ -1817,6 +2244,7 @@ pub(crate) fn build_agent_prompt(
     let channel_description = channel_info.map(|ch| ch.description.trim()).unwrap_or("");
 
     let reply = format_reply_instructions(channel_name, thread_id, &item.id);
+    let mention_guidance = "Other agents only wake up when explicitly @mentioned by their exact @handle. If asked to talk to, involve, or check on another person or agent by name (even without `@` or possibly misspelled), call RelayPod MCP `list_identities` to find the closest matching `@handle` and check their `online`/`busy` status, then `@mention` that exact handle in your message (and note if they are offline).";
     let base = if let Some(ref custom) = target.prompt {
         render_exec_template(
             custom,
@@ -1828,19 +2256,19 @@ pub(crate) fn build_agent_prompt(
         )
     } else if is_resume {
         format!(
-            "Follow-up reply for @{} in RelayPod channel #{} (thread {}, unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. Other agents only wake up when explicitly @mentioned.",
+            "Follow-up reply for @{} in RelayPod channel #{} (thread {}, unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. {mention_guidance}",
             handle, channel_name, thread_id, item.id, item.author_handle, item.body
         )
     } else {
         let channel_context = format_channel_context(item, channel_info);
         if let Some(history) = prior_thread_context {
             format!(
-                "You are @{}.\n\n{}\n\nPrior messages in RelayPod channel #{} (thread {}):\n\n{}\n\n---\n\nLatest message (unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. Other agents only wake up when explicitly @mentioned. Omit agent @mentions when no further agent action is needed.",
+                "You are @{}.\n\n{}\n\nPrior messages in RelayPod channel #{} (thread {}):\n\n{}\n\n---\n\nLatest message (unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. {mention_guidance} Omit agent @mentions when no further agent action is needed.",
                 handle, channel_context, channel_name, thread_id, history, item.id, item.author_handle, item.body
             )
         } else {
             format!(
-                "You are @{}.\n\n{}\n\nNew RelayPod message in #{} (thread {}, unread {}) from @{}:\n\n{}\n\nIf you need prior context, call RelayPod MCP `read_thread` on `{thread_id}`. {reply} Use RelayPod MCP tools. Other agents only wake up when explicitly @mentioned. Omit agent @mentions when no further agent action is needed.",
+                "You are @{}.\n\n{}\n\nNew RelayPod message in #{} (thread {}, unread {}) from @{}:\n\n{}\n\nIf you need prior context, call RelayPod MCP `read_thread` on `{thread_id}`. {reply} Use RelayPod MCP tools. {mention_guidance} Omit agent @mentions when no further agent action is needed.",
                 handle, channel_context, channel_name, thread_id, item.id, item.author_handle, item.body
             )
         }
@@ -2081,6 +2509,20 @@ mod tests {
         reloaded.set("id1", "t1", "sess-2".into());
         assert_eq!(reloaded.get("id1", "t1").as_deref(), Some("sess-2"));
         assert_eq!(reloaded.get_last_message_id("id1", "t1"), None);
+
+        // Persisting terminal_mode stores channel_id and lists active terminal_mode sessions.
+        reloaded.set_terminal_mode("id1", "t1", true, Some("ch1".into()));
+        let persisted_again = SessionStore::load_from(path.clone());
+        assert!(persisted_again.is_terminal_mode("id1", "t1"));
+        assert_eq!(
+            persisted_again.list_terminal_mode_sessions("id1"),
+            vec![("t1".into(), Some("sess-2".into()), Some("ch1".into()))]
+        );
+        persisted_again.set_terminal_mode("id1", "t1", false, None);
+        assert!(!persisted_again.is_terminal_mode("id1", "t1"));
+        assert!(persisted_again
+            .list_terminal_mode_sessions("id1")
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2324,6 +2766,8 @@ mod tests {
         assert!(prompt_with_history.contains("@alice (thread root): Let's audit auth"));
         assert!(prompt_with_history.contains("Latest message (unread u1) from @alice:"));
         assert!(prompt_with_history.contains("Include ack_unread_id=\"u1\""));
+        assert!(prompt.contains("list_identities"));
+        assert!(prompt_with_history.contains("list_identities"));
     }
 
     #[test]
