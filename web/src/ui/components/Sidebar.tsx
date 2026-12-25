@@ -154,35 +154,44 @@ export function Sidebar({
               const effort = agent.agent_config?.effort;
               const meta = [harness, model, effort].filter(Boolean).join(" · ");
               return (
-                <button
+                <div
                   key={agent.id}
-                  type="button"
-                  onClick={() => onEditAgent(agent)}
-                  className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-zinc-800/60"
+                  className="group flex items-center rounded-lg transition-colors hover:bg-zinc-800/60"
                 >
-                  <span className="relative mt-0.5 shrink-0">
-                    <Bot className="h-3.5 w-3.5 text-violet-400" />
-                    <span
-                      className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full border border-zinc-900 ${
-                        agent.busy
-                          ? "bg-amber-400"
-                          : agent.online
-                            ? "bg-emerald-400"
-                            : "bg-zinc-600"
-                      }`}
-                    />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-xs font-medium text-zinc-200">
-                      @{agent.handle}
-                    </div>
-                    {meta && (
-                      <div className="truncate font-mono text-[10px] text-zinc-500">
-                        {meta}
+                  <div className="flex min-w-0 flex-1 items-start gap-2 px-2 py-1.5">
+                    <span className="relative mt-0.5 shrink-0">
+                      <Bot className="h-3.5 w-3.5 text-violet-400" />
+                      <span
+                        className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full border border-zinc-900 ${
+                          agent.busy
+                            ? "bg-amber-400"
+                            : agent.online
+                              ? "bg-emerald-400"
+                              : "bg-zinc-600"
+                        }`}
+                      />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium text-zinc-200">
+                        @{agent.handle}
                       </div>
-                    )}
+                      {meta && (
+                        <div className="truncate font-mono text-[10px] text-zinc-500">
+                          {meta}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </button>
+                  <button
+                    type="button"
+                    title={`@${agent.handle} settings`}
+                    aria-label={`@${agent.handle} settings`}
+                    onClick={() => onEditAgent(agent)}
+                    className="mr-1 shrink-0 rounded p-1 text-zinc-500 opacity-0 transition-opacity hover:bg-zinc-700/70 hover:text-zinc-100 focus-visible:opacity-100 group-hover:opacity-100"
+                  >
+                    <Settings className="h-3 w-3" />
+                  </button>
+                </div>
               );
             })}
             {agents.length === 0 && (
