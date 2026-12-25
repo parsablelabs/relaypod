@@ -371,6 +371,7 @@ impl RuntimeSupervisor {
             }
             Err(err) => {
                 let mut logs = prior_logs;
+                error!(target: "relaypod_diagnostics", workspace = ?workspace_id, "Failed to resolve runtime configuration");
                 push_capped(&mut logs, format!("Config error: {err}"));
                 let snap = RuntimeSnapshot {
                     workspace_id,
@@ -403,6 +404,7 @@ impl RuntimeSupervisor {
             Ok(plans) => plans,
             Err(err) => {
                 let mut logs = prior_logs;
+                error!(target: "relaypod_diagnostics", workspace = ?workspace_id, "Failed to load runtime configuration");
                 push_capped(&mut logs, format!("Failed to load runtime config: {err}"));
                 let snap = RuntimeSnapshot {
                     workspace_id,
@@ -478,6 +480,7 @@ impl RuntimeSupervisor {
         let channel_projects = plan.channel_projects.clone();
 
         info!(
+            target: "relaypod_diagnostics",
             workspace = %plan.workspace_id,
             targets = plan.targets.len(),
             "Starting embedded RelayPod Agent Runtime"
@@ -492,6 +495,7 @@ impl RuntimeSupervisor {
             let channel_projects_clone = channel_projects.clone();
             let default_workspace = plan.default_workspace.clone();
             let rep_clone = reporter.clone();
+            let workspace_id = plan.workspace_id.clone();
             let label = target.label.clone();
             let key = label.clone();
             let task = tokio::spawn(async move {
@@ -508,6 +512,7 @@ impl RuntimeSupervisor {
                 .await
                 {
                     let msg = format!("{err:#}");
+                    error!(target: "relaypod_diagnostics", workspace = %workspace_id, agent = %label, "Agent runtime task exited with an error");
                     error!(target = %label, error = %msg, "embedded agent runtime exited with error");
                     rep_clone.set_target_phase(&label, TargetPhase::Error { message: msg.clone() });
                     rep_clone.push_log(format!("[{label}] error: {msg}"));

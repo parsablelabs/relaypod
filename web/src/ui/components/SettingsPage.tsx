@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import type { WorktreeDiff } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
+import { RuntimeSettings } from "./RuntimeSettings.js";
 import { WorktreeDiffModal } from "./WorktreeDiffModal.js";
 
 interface SettingsPageProps {
@@ -22,7 +23,7 @@ interface SettingsPageProps {
   readonly onClose: () => void;
 }
 
-type SettingsCategoryId = "worktrees";
+type SettingsCategoryId = "worktrees" | "runtime";
 
 interface SettingsCategory {
   readonly id: SettingsCategoryId;
@@ -32,6 +33,7 @@ interface SettingsCategory {
 
 const SETTINGS_CATEGORIES: ReadonlyArray<SettingsCategory> = [
   { id: "worktrees", label: "Worktrees", icon: GitBranch },
+  { id: "runtime", label: "Agent Runtime", icon: Terminal },
 ];
 
 export function SettingsPage({ open, onClose }: SettingsPageProps) {
@@ -189,7 +191,9 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
               aria-label="Settings categories"
               className="flex w-44 shrink-0 flex-col gap-1 border-r border-zinc-800 bg-zinc-950/50 p-3"
             >
-              {SETTINGS_CATEGORIES.map((cat) => {
+              {SETTINGS_CATEGORIES.filter(
+                (cat) => cat.id !== "runtime" || capabilities.agentRuntime,
+              ).map((cat) => {
                 const Icon = cat.icon;
                 const active = activeCategory === cat.id;
                 return (
@@ -215,6 +219,7 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
             </nav>
 
             <div className="flex-1 overflow-y-auto p-5">
+              {activeCategory === "runtime" && <RuntimeSettings />}
               {activeCategory === "worktrees" && (
                 <div className="flex flex-col gap-5">
           {!capabilities.worktrees && (

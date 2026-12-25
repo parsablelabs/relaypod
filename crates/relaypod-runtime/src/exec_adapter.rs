@@ -988,6 +988,7 @@ async fn drive_codex_turn(
         }
     }
 
+    warn!(target: "relaypod_diagnostics", handle = %ctx.handle, "codex app-server exited before turn completed");
     Err("codex app-server exited before turn completed".to_string())
 }
 
@@ -1365,7 +1366,10 @@ async fn drive_agy_acp_turn(
                     return prompt_fut
                         .await
                         .map(|_| ())
-                        .map_err(|_| "agy acp process exited before prompt completed".to_string());
+                        .map_err(|_| {
+                            warn!(target: "relaypod_diagnostics", handle = %ctx.handle, "agy acp process exited before prompt completed");
+                            "agy acp process exited before prompt completed".to_string()
+                        });
                 };
                 match msg {
                     IncomingRpc::Request { id, method, params } => {
@@ -2033,6 +2037,7 @@ async fn drive_claude_stream_turn(
         }
     }
 
+    warn!(target: "relaypod_diagnostics", handle = %ctx.handle, "claude stream-json process exited before turn completed");
     Err("claude stream-json process exited before turn completed".to_string())
 }
 
@@ -2087,8 +2092,8 @@ async fn run_custom_shell(
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
             warn!(
+                target: "relaypod_diagnostics",
                 handle = %ctx.handle,
-                unread_id = %ctx.item.id,
                 code = ?status.code(),
                 "Watcher command exited non-zero"
             );
@@ -2256,9 +2261,8 @@ async fn run_managed_agent_oneshot(
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
             warn!(
+                target: "relaypod_diagnostics",
                 handle = %ctx.handle,
-                agent_type = ?agent_type,
-                unread_id = %ctx.item.id,
                 code = ?status.code(),
                 "Managed agent exited non-zero"
             );
