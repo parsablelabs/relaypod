@@ -42,7 +42,6 @@ const MAX_BLOCK_DEPTH = 12;
 const MAX_INLINE_DEPTH = 8;
 
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
-const SINGLE_LINE_FENCE_RE = /^[ ]{0,3}```([^`]+)```[ \t]*$/;
 const HR_RE = /^[ ]{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/;
 const HEADING_RE = /^[ ]{0,3}(#{1,6})[ \t]+(.+)$/;
 const BLOCKQUOTE_RE = /^[ ]{0,3}>[ ]?(.*)$/;
@@ -204,10 +203,55 @@ function matchListMarker(line: string): ListMarker | null {
   return null;
 }
 
+type TripleFenceSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "code"; readonly code: string };
+
+function splitTripleBacktickLine(line: string): TripleFenceSegment[] | null {
+  if (!line.includes("```")) return null;
+  const segments: TripleFenceSegment[] = [];
+  let textBuf = "";
+  let foundCode = false;
+  let pos = 0;
+
+  while (pos < line.length) {
+    if (line[pos] === "`") {
+      let runLen = 1;
+      while (pos + runLen < line.length && line[pos + runLen] === "`") runLen++;
+      const closeIdx = findMatchingBackticks(line, pos + runLen, runLen);
+      if (closeIdx !== -1) {
+        if (runLen === 3) {
+          if (textBuf.length > 0) {
+            segments.push({ kind: "text", text: textBuf });
+            textBuf = "";
+          }
+          segments.push({ kind: "code", code: line.slice(pos + 3, closeIdx) });
+          foundCode = true;
+        } else {
+          textBuf += line.slice(pos, closeIdx + runLen);
+        }
+        pos = closeIdx + runLen;
+        continue;
+      }
+      textBuf += line.slice(pos, pos + runLen);
+      pos += runLen;
+      continue;
+    }
+    textBuf += line[pos]!;
+    pos++;
+  }
+
+  if (!foundCode) return null;
+  if (textBuf.length > 0) {
+    segments.push({ kind: "text", text: textBuf });
+  }
+  return segments;
+}
+
 function isBlockStart(lines: readonly string[], index: number): boolean {
   const line = lines[index]!;
-  if (SINGLE_LINE_FENCE_RE.test(line)) return true;
   if (isFenceOpen(line)) return true;
+  if (splitTripleBacktickLine(line) !== null) return true;
   if (HR_RE.test(line)) return true;
   if (HEADING_RE.test(line)) return true;
   if (BLOCKQUOTE_RE.test(line)) return true;
@@ -253,20 +297,7 @@ function parseBlocks(lines: readonly string[], depth: number): BlockNode[] {
       continue;
     }
 
-    // 1a. Standalone same-line triple-backtick code block (preserves existing CodeBlock + Copy UX)
-    const singleLineFence = SINGLE_LINE_FENCE_RE.exec(line);
-    if (singleLineFence) {
-      blocks.push({
-        type: "code",
-        lang: "",
-        code: singleLineFence[1]!,
-        streaming: false,
-      });
-      i++;
-      continue;
-    }
-
-    // 1b. Fenced code block (handles unclosed fences gracefully for streaming)
+    // 1a. Multi-line fenced code block (handles unclosed fences gracefully for streaming)
     const fence = isFenceOpen(line);
     if (fence) {
       i++;
@@ -291,6 +322,31 @@ function parseBlocks(lines: readonly string[], depth: number): BlockNode[] {
         code,
         streaming: !closed,
       });
+      continue;
+    }
+
+    // 1b. Same-line triple-backtick code blocks (standalone or sharing a line with prose)
+    const inlineFences = splitTripleBacktickLine(line);
+    if (inlineFences) {
+      for (const seg of inlineFences) {
+        if (seg.kind === "code") {
+          blocks.push({
+            type: "code",
+            lang: "",
+            code: seg.code,
+            streaming: false,
+          });
+        } else {
+          const trimmed = seg.text.trim();
+          if (trimmed.length > 0) {
+            blocks.push({
+              type: "paragraph",
+              children: parseInline(trimmed),
+            });
+          }
+        }
+      }
+      i++;
       continue;
     }
 

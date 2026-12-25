@@ -129,6 +129,23 @@ describe("MessageBody Markdown rendering", () => {
       copyCodeText(sameLineBlocks[0].code);
     }
     expect(writeText).toHaveBeenCalledWith("echo ok");
+
+    const proseWithFence = "Run ```echo ok``` to continue.";
+    const proseBlocks = parseMarkdown(proseWithFence);
+    expect(proseBlocks).toEqual([
+      { type: "paragraph", children: [{ type: "text", text: "Run" }] },
+      { type: "code", lang: "", code: "echo ok", streaming: false },
+      { type: "paragraph", children: [{ type: "text", text: "to continue." }] },
+    ]);
+    const proseHtml = render(proseWithFence);
+    expect(proseHtml).toContain("<p class=\"whitespace-pre-wrap\">Run</p>");
+    expect(proseHtml).toContain("<span>Copy</span>");
+    expect(proseHtml).toContain("<code>echo ok</code>");
+    expect(proseHtml).toContain("<p class=\"whitespace-pre-wrap\">to continue.</p>");
+    if (proseBlocks[1]?.type === "code") {
+      copyCodeText(proseBlocks[1].code);
+    }
+    expect(writeText).toHaveBeenLastCalledWith("echo ok");
   });
 
   it("renders inline formatting: bold, italic, bold+italic, strikethrough, inline code, escapes", () => {
