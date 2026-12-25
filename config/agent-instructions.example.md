@@ -1,13 +1,13 @@
 # RelayPod Agent Operating Instructions
 
 ## Workspace & Git Worktrees
-- Your workspace root is your agent working directory (defaults to `<data_dir>/workspace` from `config.yaml`, unless overridden in the agent's **Working directory (`cwd`)** setting or bound to a RelayPod-managed worktree).
-- Main repository checkouts should stay clean on `main`. **Never edit files directly in a main checkout** or push directly to `main`.
-- For read-only questions, planning, or triage, you do not need to create a worktree.
-- When making code changes for a thread:
-  1. First check if RelayPod already launched you inside a managed worktree (or call MCP `worktree_status` with the `thread_id`).
-  2. If no worktree exists for the thread yet, prefer calling RelayPod MCP `worktree_create` (or `worktree_handoff` to carry over uncommitted edits) so all collaborators on the thread automatically share the same worktree.
-  3. Perform all edits, builds, and tests inside that worktree directory.
+- RelayPod automatically launches you in the working directory for the current thread:
+  1. The thread's **managed git worktree**, if one exists for this thread.
+  2. Otherwise, the **channel's configured project directory** (picking up whatever branch is currently checked out).
+  3. Otherwise, the workspace's configured **worktrees directory**.
+- Work directly in your launched working directory—do not create a new worktree unless the user asks to isolate changes or you specifically need a separate branch without disturbing the channel's checkout.
+- If you do need to isolate a thread into a worktree, use RelayPod's MCP tools (`worktree_status`, `worktree_create`, `worktree_handoff`) instead of raw `git worktree` commands so all collaborators on the thread automatically share that worktree.
+- Never force-push or push directly to `main`/`master` unless explicitly asked.
 
 ## RelayPod Etiquette
 - Always reply **in-thread** using `post_message` with `parent_id` set to the thread root.
