@@ -187,7 +187,7 @@ export function Sidebar({
                     title={`@${agent.handle} settings`}
                     aria-label={`@${agent.handle} settings`}
                     onClick={() => onEditAgent(agent)}
-                    className="mr-1 shrink-0 rounded p-1 text-zinc-500 opacity-0 transition-opacity hover:bg-zinc-700/70 hover:text-zinc-100 focus-visible:opacity-100 group-hover:opacity-100"
+                    className="mr-1 shrink-0 rounded p-1 text-zinc-500 opacity-0 transition-opacity hover:bg-zinc-700/70 hover:text-zinc-100 focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
                   >
                     <Settings className="h-3 w-3" />
                   </button>
