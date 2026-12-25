@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -6,7 +6,6 @@ import { Check, Copy } from "lucide-react";
 
 const MENTION_SCAN_RE = /@[a-zA-Z0-9_-]+/g;
 const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
-const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
 
 export function sanitizeHttpUrl(raw: string): string | null {
@@ -27,170 +26,160 @@ export function copyCodeText(code: string): void {
   void navigator.clipboard?.writeText(code);
 }
 
-type BodySegment =
-  | { readonly kind: "markdown"; readonly text: string }
-  | { readonly kind: "code"; readonly code: string }
-  | { readonly kind: "spacer"; readonly lines: number };
-
-function isFenceOpen(line: string): { char: string; len: number } | null {
-  const m = FENCE_OPEN_RE.exec(line);
-  if (!m) return null;
-  const marker = m[1]!;
-  const info = (m[2] ?? "").trim();
-  const char = marker[0]!;
-  if (char === "`" && info.includes("`")) return null;
-  return { char, len: marker.length };
+interface MdastPosition {
+  start?: { line?: number; offset?: number };
+  end?: { line?: number; offset?: number };
 }
 
-function isFenceClose(line: string, char: string, minLen: number): boolean {
-  const trimmed = line.trimStart();
-  if (line.length - trimmed.length > 3) return false;
-  let count = 0;
-  while (count < trimmed.length && trimmed[count] === char) {
-    count++;
+interface MdastNode {
+  type: string;
+  value?: string;
+  lang?: string | null;
+  children?: MdastNode[];
+  position?: MdastPosition;
+  data?: Record<string, unknown>;
+}
+
+function getExactTripleBacktickCode(node: MdastNode, source: string): string | null {
+  if (node.type !== "inlineCode") return null;
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end - start < 7) {
+    return null;
   }
-  return count >= minLen && trimmed.slice(count).trim() === "";
+  const raw = source.slice(start, end);
+  if (!raw.startsWith("```") || !raw.endsWith("```")) return null;
+  if (raw.startsWith("````") || raw.endsWith("````")) return null;
+  return raw.slice(3, -3);
 }
 
-function findMatchingBackticks(text: string, start: number, tickLen: number): number {
-  let i = start;
-  while (i < text.length) {
-    if (text[i] === "`") {
-      let run = 1;
-      while (i + run < text.length && text[i + run] === "`") run++;
-      if (run === tickLen) return i;
-      i += run;
+function trimEdgeText(children: MdastNode[]): MdastNode[] {
+  const result = children.map((child) => ({ ...child }));
+  while (result.length > 0 && result[0]!.type === "text") {
+    const trimmed = (result[0]!.value ?? "").replace(/^[ \t]+/, "");
+    if (trimmed.length === 0) {
+      result.shift();
     } else {
-      i++;
+      result[0]!.value = trimmed;
+      break;
     }
   }
-  return -1;
+  while (result.length > 0 && result[result.length - 1]!.type === "text") {
+    const trimmed = (result[result.length - 1]!.value ?? "").replace(/[ \t]+$/, "");
+    if (trimmed.length === 0) {
+      result.pop();
+    } else {
+      result[result.length - 1]!.value = trimmed;
+      break;
+    }
+  }
+  return result;
 }
 
-type TripleFencePart =
-  | { readonly kind: "text"; readonly text: string }
-  | { readonly kind: "code"; readonly code: string };
+function splitParagraphTripleBackticks(paragraph: MdastNode, source: string): MdastNode[] | null {
+  const children = paragraph.children;
+  if (!children || children.length === 0) return null;
 
-function splitTripleBacktickLine(line: string): TripleFencePart[] | null {
-  if (!line.includes("```")) return null;
-  const parts: TripleFencePart[] = [];
-  let textBuf = "";
-  let foundCode = false;
-  let pos = 0;
+  const hasTriple = children.some((child) => getExactTripleBacktickCode(child, source) !== null);
+  if (!hasTriple) return null;
 
-  while (pos < line.length) {
-    if (line[pos] === "`") {
-      let runLen = 1;
-      while (pos + runLen < line.length && line[pos + runLen] === "`") runLen++;
-      const closeIdx = findMatchingBackticks(line, pos + runLen, runLen);
-      if (closeIdx !== -1) {
-        if (runLen === 3) {
-          if (textBuf.length > 0) {
-            parts.push({ kind: "text", text: textBuf });
-            textBuf = "";
-          }
-          parts.push({ kind: "code", code: line.slice(pos + 3, closeIdx) });
-          foundCode = true;
-        } else {
-          textBuf += line.slice(pos, closeIdx + runLen);
-        }
-        pos = closeIdx + runLen;
-        continue;
-      }
-      textBuf += line.slice(pos, pos + runLen);
-      pos += runLen;
-      continue;
+  const out: MdastNode[] = [];
+  let pending: MdastNode[] = [];
+
+  const flushParagraph = () => {
+    const trimmed = trimEdgeText(pending);
+    if (trimmed.length > 0) {
+      out.push({ type: "paragraph", children: trimmed });
     }
-    textBuf += line[pos]!;
-    pos++;
-  }
-
-  if (!foundCode) return null;
-  if (textBuf.length > 0) {
-    parts.push({ kind: "text", text: textBuf });
-  }
-  return parts;
-}
-
-function segmentMessageBody(body: string): BodySegment[] {
-  const lines = body.replace(/\r\n?/g, "\n").split("\n");
-  const segments: BodySegment[] = [];
-  let mdBuf: string[] = [];
-
-  const flushMd = () => {
-    if (mdBuf.length > 0) {
-      segments.push({ kind: "markdown", text: mdBuf.join("\n") });
-      mdBuf = [];
-    }
+    pending = [];
   };
 
-  let i = 0;
-  let activeFence: { char: string; len: number } | null = null;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-
-    if (activeFence) {
-      mdBuf.push(line);
-      if (isFenceClose(line, activeFence.char, activeFence.len)) {
-        activeFence = null;
-      }
-      i++;
-      continue;
+  for (const child of children) {
+    const tripleCode = getExactTripleBacktickCode(child, source);
+    if (tripleCode !== null) {
+      flushParagraph();
+      out.push({
+        type: "relaypodInlineCodeBlock",
+        data: {
+          hName: "pre",
+          hChildren: [
+            {
+              type: "element",
+              tagName: "code",
+              properties: {},
+              children: [{ type: "text", value: tripleCode }],
+            },
+          ],
+        },
+      });
+    } else {
+      pending.push(child);
     }
+  }
+  flushParagraph();
+  return out;
+}
 
-    const fence = isFenceOpen(line);
-    if (fence) {
-      activeFence = fence;
-      mdBuf.push(line);
-      i++;
-      continue;
-    }
+function makeSpacerNode(extraBlankLines: number): MdastNode {
+  return {
+    type: "relaypodSpacer",
+    data: {
+      hName: "div",
+      hProperties: {
+        ariaHidden: "true",
+        "data-blank-lines": extraBlankLines,
+        className: ["whitespace-pre-wrap", "select-none"],
+      },
+      hChildren: [{ type: "text", value: "\n".repeat(extraBlankLines) }],
+    },
+  };
+}
 
-    // Preserve extra consecutive blank lines (2+ blank lines between blocks)
-    if (line.trim() === "") {
-      let blankCount = 0;
-      while (i < lines.length && lines[i]!.trim() === "") {
-        blankCount++;
-        i++;
-      }
-      const hasBefore = mdBuf.some((l) => l.trim() !== "") || segments.length > 0;
-      const hasAfter = i < lines.length;
-      if (hasBefore && hasAfter && blankCount > 1) {
-        flushMd();
-        segments.push({ kind: "spacer", lines: blankCount - 1 });
-      } else {
-        for (let b = 0; b < blankCount; b++) {
-          mdBuf.push("");
+function transformMdastContainer(node: MdastNode, source: string): void {
+  if (!node.children || node.children.length === 0) return;
+
+  const insertSpacers = node.type === "root" || node.type === "blockquote";
+  const nextChildren: MdastNode[] = [];
+  let prevVisibleEndLine: number | undefined;
+
+  for (const child of node.children) {
+    const isInvisible = child.type === "definition";
+
+    if (insertSpacers && !isInvisible) {
+      const startLine = child.position?.start?.line;
+      if (typeof prevVisibleEndLine === "number" && typeof startLine === "number") {
+        const blankLines = startLine - prevVisibleEndLine - 1;
+        if (blankLines > 1) {
+          nextChildren.push(makeSpacerNode(blankLines - 1));
         }
       }
-      continue;
-    }
-
-    // Preserve Copy button for same-line triple-backtick spans (standalone or sharing a line with prose)
-    const inlineFences = splitTripleBacktickLine(line);
-    if (inlineFences) {
-      flushMd();
-      for (const part of inlineFences) {
-        if (part.kind === "code") {
-          segments.push({ kind: "code", code: part.code });
-        } else {
-          const trimmed = part.text.trim();
-          if (trimmed.length > 0) {
-            segments.push({ kind: "markdown", text: trimmed });
-          }
-        }
+      const endLine = child.position?.end?.line;
+      if (typeof endLine === "number") {
+        prevVisibleEndLine = endLine;
       }
-      i++;
-      continue;
     }
 
-    mdBuf.push(line);
-    i++;
+    if (child.type === "paragraph") {
+      const split = splitParagraphTripleBackticks(child, source);
+      if (split) {
+        nextChildren.push(...split);
+        continue;
+      }
+    } else {
+      transformMdastContainer(child, source);
+    }
+
+    nextChildren.push(child);
   }
 
-  flushMd();
-  return segments;
+  node.children = nextChildren;
+}
+
+function remarkRelayPodCompat() {
+  return (tree: MdastNode, file: { value?: unknown }) => {
+    const source = typeof file.value === "string" ? file.value : String(file);
+    transformMdastContainer(tree, source);
+  };
 }
 
 interface HastNode {
@@ -355,7 +344,7 @@ function CodeBlock({ lang, code }: CodeBlockProps) {
   );
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkBreaks];
+const REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkRelayPodCompat];
 const REHYPE_PLUGINS = [rehypeRelayPodChat];
 
 const MARKDOWN_COMPONENTS: Components = {
@@ -522,37 +511,16 @@ const MARKDOWN_COMPONENTS: Components = {
 };
 
 export function MessageBody({ body }: { readonly body: string }) {
-  const segments = useMemo(() => segmentMessageBody(body), [body]);
   return (
     <div className="space-y-1.5 text-[13.5px] leading-relaxed text-zinc-200 break-words">
-      {segments.map((seg, idx) => {
-        if (seg.kind === "code") {
-          return <CodeBlock key={idx} lang="" code={seg.code} />;
-        }
-        if (seg.kind === "spacer") {
-          return (
-            <div
-              key={idx}
-              aria-hidden="true"
-              data-blank-lines={seg.lines}
-              className="whitespace-pre-wrap select-none"
-            >
-              {"\n".repeat(seg.lines)}
-            </div>
-          );
-        }
-        return (
-          <Markdown
-            key={idx}
-            remarkPlugins={REMARK_PLUGINS}
-            rehypePlugins={REHYPE_PLUGINS}
-            urlTransform={(url) => sanitizeHttpUrl(url) ?? ""}
-            components={MARKDOWN_COMPONENTS}
-          >
-            {seg.text}
-          </Markdown>
-        );
-      })}
+      <Markdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        urlTransform={(url) => sanitizeHttpUrl(url) ?? ""}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {body}
+      </Markdown>
     </div>
   );
 }

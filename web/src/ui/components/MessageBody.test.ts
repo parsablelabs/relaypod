@@ -126,6 +126,27 @@ describe("MessageBody Markdown rendering", () => {
     expect(proseHtml).toContain("<span>Copy</span>");
     expect(proseHtml).toContain("<code>echo ok</code>");
     expect(proseHtml).toContain("<p class=\"whitespace-pre-wrap\">to continue.</p>");
+
+    // Quoted tilde fence containing a literal triple-backtick example stays one quoted CodeBlock
+    const quotedFenceHtml = render(["> ~~~text", "> literal ```example```", "> ~~~"].join("\n"));
+    expect(quotedFenceHtml.match(/<span>Copy<\/span>/g)).toHaveLength(1);
+    expect(quotedFenceHtml).toContain("<blockquote ");
+    expect(quotedFenceHtml).toContain("<span class=\"font-mono\">text</span>");
+    expect(quotedFenceHtml).toContain("<code>literal ```example```\n</code>");
+  });
+
+  it("preserves single-parse Markdown structures across extra blank lines (lists and reference links)", () => {
+    const looseListHtml = render("1. First\n\n\n1. Second");
+    expect(looseListHtml.match(/<ol /g)).toHaveLength(1);
+    expect(looseListHtml).toContain("First");
+    expect(looseListHtml).toContain("Second");
+
+    const refLinkHtml = render("[Docs][ref]\n\n\n[ref]: https://example.com/docs");
+    expect(refLinkHtml).toContain(
+      "href=\"https://example.com/docs\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(refLinkHtml).toContain(">Docs</a>");
+    expect(refLinkHtml).not.toContain("data-blank-lines");
   });
 
   it("renders inline formatting: bold, italic, bold+italic, strikethrough, inline code, escapes", () => {
