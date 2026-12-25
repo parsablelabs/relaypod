@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -6,6 +6,8 @@ import { Check, Copy } from "lucide-react";
 
 const MENTION_SCAN_RE = /@[a-zA-Z0-9_-]+/g;
 const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
 
 export function sanitizeHttpUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -25,12 +27,210 @@ export function copyCodeText(code: string): void {
   void navigator.clipboard?.writeText(code);
 }
 
+type BodySegment =
+  | { readonly kind: "markdown"; readonly text: string }
+  | { readonly kind: "code"; readonly code: string }
+  | { readonly kind: "spacer"; readonly lines: number };
+
+function isFenceOpen(line: string): { char: string; len: number } | null {
+  const m = FENCE_OPEN_RE.exec(line);
+  if (!m) return null;
+  const marker = m[1]!;
+  const info = (m[2] ?? "").trim();
+  const char = marker[0]!;
+  if (char === "`" && info.includes("`")) return null;
+  return { char, len: marker.length };
+}
+
+function isFenceClose(line: string, char: string, minLen: number): boolean {
+  const trimmed = line.trimStart();
+  if (line.length - trimmed.length > 3) return false;
+  let count = 0;
+  while (count < trimmed.length && trimmed[count] === char) {
+    count++;
+  }
+  return count >= minLen && trimmed.slice(count).trim() === "";
+}
+
+function findMatchingBackticks(text: string, start: number, tickLen: number): number {
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let run = 1;
+      while (i + run < text.length && text[i + run] === "`") run++;
+      if (run === tickLen) return i;
+      i += run;
+    } else {
+      i++;
+    }
+  }
+  return -1;
+}
+
+type TripleFencePart =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "code"; readonly code: string };
+
+function splitTripleBacktickLine(line: string): TripleFencePart[] | null {
+  if (!line.includes("```")) return null;
+  const parts: TripleFencePart[] = [];
+  let textBuf = "";
+  let foundCode = false;
+  let pos = 0;
+
+  while (pos < line.length) {
+    if (line[pos] === "`") {
+      let runLen = 1;
+      while (pos + runLen < line.length && line[pos + runLen] === "`") runLen++;
+      const closeIdx = findMatchingBackticks(line, pos + runLen, runLen);
+      if (closeIdx !== -1) {
+        if (runLen === 3) {
+          if (textBuf.length > 0) {
+            parts.push({ kind: "text", text: textBuf });
+            textBuf = "";
+          }
+          parts.push({ kind: "code", code: line.slice(pos + 3, closeIdx) });
+          foundCode = true;
+        } else {
+          textBuf += line.slice(pos, closeIdx + runLen);
+        }
+        pos = closeIdx + runLen;
+        continue;
+      }
+      textBuf += line.slice(pos, pos + runLen);
+      pos += runLen;
+      continue;
+    }
+    textBuf += line[pos]!;
+    pos++;
+  }
+
+  if (!foundCode) return null;
+  if (textBuf.length > 0) {
+    parts.push({ kind: "text", text: textBuf });
+  }
+  return parts;
+}
+
+function segmentMessageBody(body: string): BodySegment[] {
+  const lines = body.replace(/\r\n?/g, "\n").split("\n");
+  const segments: BodySegment[] = [];
+  let mdBuf: string[] = [];
+
+  const flushMd = () => {
+    if (mdBuf.length > 0) {
+      segments.push({ kind: "markdown", text: mdBuf.join("\n") });
+      mdBuf = [];
+    }
+  };
+
+  let i = 0;
+  let activeFence: { char: string; len: number } | null = null;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+
+    if (activeFence) {
+      mdBuf.push(line);
+      if (isFenceClose(line, activeFence.char, activeFence.len)) {
+        activeFence = null;
+      }
+      i++;
+      continue;
+    }
+
+    const fence = isFenceOpen(line);
+    if (fence) {
+      activeFence = fence;
+      mdBuf.push(line);
+      i++;
+      continue;
+    }
+
+    // Preserve extra consecutive blank lines (2+ blank lines between blocks)
+    if (line.trim() === "") {
+      let blankCount = 0;
+      while (i < lines.length && lines[i]!.trim() === "") {
+        blankCount++;
+        i++;
+      }
+      const hasBefore = mdBuf.some((l) => l.trim() !== "") || segments.length > 0;
+      const hasAfter = i < lines.length;
+      if (hasBefore && hasAfter && blankCount > 1) {
+        flushMd();
+        segments.push({ kind: "spacer", lines: blankCount - 1 });
+      } else {
+        for (let b = 0; b < blankCount; b++) {
+          mdBuf.push("");
+        }
+      }
+      continue;
+    }
+
+    // Preserve Copy button for same-line triple-backtick spans (standalone or sharing a line with prose)
+    const inlineFences = splitTripleBacktickLine(line);
+    if (inlineFences) {
+      flushMd();
+      for (const part of inlineFences) {
+        if (part.kind === "code") {
+          segments.push({ kind: "code", code: part.code });
+        } else {
+          const trimmed = part.text.trim();
+          if (trimmed.length > 0) {
+            segments.push({ kind: "markdown", text: trimmed });
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+
+    mdBuf.push(line);
+    i++;
+  }
+
+  flushMd();
+  return segments;
+}
+
 interface HastNode {
   type: string;
   tagName?: string;
   value?: string;
   properties?: Record<string, unknown>;
   children?: HastNode[];
+}
+
+function unwrapIncompleteStreamedLinks(node: HastNode): void {
+  if (!node.children) return;
+  const nextChildren: HastNode[] = [];
+  let changed = false;
+
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i]!;
+    const prev = nextChildren[nextChildren.length - 1];
+    // When remark-gfm autolinks a URL inside an unclosed `[label](https://...` Markdown link,
+    // keep the pending destination inert as plain text until the closing `)` arrives.
+    if (
+      child.type === "element" &&
+      child.tagName === "a" &&
+      prev?.type === "text" &&
+      typeof prev.value === "string" &&
+      UNCLOSED_MD_LINK_PREFIX_RE.test(prev.value)
+    ) {
+      if (child.children && child.children.length > 0) {
+        nextChildren.push(...child.children);
+      }
+      changed = true;
+      continue;
+    }
+    unwrapIncompleteStreamedLinks(child);
+    nextChildren.push(child);
+  }
+
+  if (changed) {
+    node.children = nextChildren;
+  }
 }
 
 function splitMentionsInText(value: string): HastNode[] | null {
@@ -100,8 +300,9 @@ function walkHastForMentions(node: HastNode): void {
   }
 }
 
-function rehypeMentions() {
+function rehypeRelayPodChat() {
   return (tree: HastNode) => {
+    unwrapIncompleteStreamedLinks(tree);
     walkHastForMentions(tree);
   };
 }
@@ -155,7 +356,7 @@ function CodeBlock({ lang, code }: CodeBlockProps) {
 }
 
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks];
-const REHYPE_PLUGINS = [rehypeMentions];
+const REHYPE_PLUGINS = [rehypeRelayPodChat];
 
 const MARKDOWN_COMPONENTS: Components = {
   p({ children }) {
@@ -239,11 +440,7 @@ const MARKDOWN_COMPONENTS: Components = {
   },
   li({ children, className }) {
     const isTaskItem = className?.includes("task-list-item");
-    return (
-      <li className={isTaskItem ? "list-none" : undefined}>
-        {children}
-      </li>
-    );
+    return <li className={isTaskItem ? "list-none" : undefined}>{children}</li>;
   },
   input({ type, checked }) {
     if (type !== "checkbox") return null;
@@ -325,16 +522,37 @@ const MARKDOWN_COMPONENTS: Components = {
 };
 
 export function MessageBody({ body }: { readonly body: string }) {
+  const segments = useMemo(() => segmentMessageBody(body), [body]);
   return (
     <div className="space-y-1.5 text-[13.5px] leading-relaxed text-zinc-200 break-words">
-      <Markdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        urlTransform={(url) => sanitizeHttpUrl(url) ?? ""}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {body}
-      </Markdown>
+      {segments.map((seg, idx) => {
+        if (seg.kind === "code") {
+          return <CodeBlock key={idx} lang="" code={seg.code} />;
+        }
+        if (seg.kind === "spacer") {
+          return (
+            <div
+              key={idx}
+              aria-hidden="true"
+              data-blank-lines={seg.lines}
+              className="whitespace-pre-wrap select-none"
+            >
+              {"\n".repeat(seg.lines)}
+            </div>
+          );
+        }
+        return (
+          <Markdown
+            key={idx}
+            remarkPlugins={REMARK_PLUGINS}
+            rehypePlugins={REHYPE_PLUGINS}
+            urlTransform={(url) => sanitizeHttpUrl(url) ?? ""}
+            components={MARKDOWN_COMPONENTS}
+          >
+            {seg.text}
+          </Markdown>
+        );
+      })}
     </div>
   );
 }
