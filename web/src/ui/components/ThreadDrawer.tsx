@@ -127,6 +127,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     () => (parent ? [parent, ...replies] : replies),
     [parent, replies],
   );
+  const firstMessageId = messages[0]?.id;
 
   const unreadIdsByMessageId = useMemo(
     () => new Map(state.unread.map((item) => [item.message_id, item.id])),
@@ -214,7 +215,9 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   }, [clearJumpScrollTimer]);
 
   const jumpToMessage = useCallback((messageId: string) => {
-    const target = scrollRef.current?.querySelector<HTMLElement>(
+    const viewport = scrollRef.current;
+    if (!viewport) return false;
+    const target = viewport.querySelector<HTMLElement>(
       `[data-message-id="${CSS.escape(messageId)}"]`,
     );
     if (!target) return false;
@@ -222,11 +225,16 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     stickToBottomRef.current = false;
     waitForJumpToSettle();
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    target.scrollIntoView({ block: "center", behavior: reduceMotion ? "instant" : "smooth" });
+    const behavior = reduceMotion ? "instant" : "smooth";
+    if (messageId === firstMessageId) {
+      viewport.scrollTo({ top: 0, behavior });
+    } else {
+      target.scrollIntoView({ block: "center", behavior });
+    }
     setHighlightedMessageId(messageId);
     setNavigatedMessageId(messageId);
     return true;
-  }, [waitForJumpToSettle]);
+  }, [firstMessageId, waitForJumpToSettle]);
 
   // Scroll to the target message when jumping into this thread from Unread Queue
   useEffect(() => {
