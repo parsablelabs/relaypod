@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   FileDiff,
   Folder,
@@ -268,20 +268,30 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       ? "Close the active terminal session before settling."
       : null;
 
-  const handleSettleWorktree = async () => {
-    if (!threadWorktree || wtBusy) return;
-    if (settleBlocked) throw new Error(settleBlocked);
-    setWtError(null);
-    setWtBusy(true);
-    try {
-      await removeWorktree(threadWorktree.worktree.id, {
-        force: false,
-        deleteBranch: false,
-      });
-    } finally {
-      setWtBusy(false);
-    }
-  };
+  const worktreeId = threadWorktree?.worktree.id;
+  const worktreeBranch = threadWorktree?.worktree.branch;
+
+  useLayoutEffect(() => {
+    setConfirmWorktreeId(null);
+  }, [activeWorkspace?.id, worktreeId]);
+
+  const settleDeletion = useMemo(() => {
+    if (!worktreeId || confirmWorktreeId !== worktreeId) return null;
+    return {
+      title: `Settle worktree ${worktreeBranch}?`,
+      description: "This deletes the managed checkout and keeps the local branch. Future turns use the channel’s working directory.",
+      confirm: async () => {
+        if (settleBlocked) throw new Error(settleBlocked);
+        setWtError(null);
+        setWtBusy(true);
+        try {
+          await removeWorktree(worktreeId, { force: false, deleteBranch: false });
+        } finally {
+          setWtBusy(false);
+        }
+      },
+    };
+  }, [confirmWorktreeId, removeWorktree, settleBlocked, worktreeBranch, worktreeId]);
 
   return (
     <aside
@@ -520,13 +530,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       </div>
 
       <DeleteConfirmation
-        deletion={threadWorktree && confirmWorktreeId === threadWorktree.worktree.id
-          ? {
-              title: `Settle worktree ${threadWorktree.worktree.branch}?`,
-              description: "This deletes the managed checkout and keeps the local branch. Future turns use the channel’s working directory.",
-              confirm: handleSettleWorktree,
-            }
-          : null}
+        deletion={settleDeletion}
         onClose={() => setConfirmWorktreeId(null)}
       />
 

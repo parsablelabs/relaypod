@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 export interface Deletion {
   readonly title: string;
@@ -17,8 +17,17 @@ interface DeleteConfirmationProps {
 export function DeleteConfirmation({ deletion, onClose }: DeleteConfirmationProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
   const submitting = useRef(false);
+  const activeDeletion = useRef<Deletion | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    activeDeletion.current = deletion;
+    setError(null);
+    return () => {
+      activeDeletion.current = null;
+    };
+  }, [deletion]);
 
   const close = () => {
     if (!submitting.current) {
@@ -34,9 +43,11 @@ export function DeleteConfirmation({ deletion, onClose }: DeleteConfirmationProp
     setError(null);
     try {
       await deletion.confirm();
-      onClose();
+      if (activeDeletion.current === deletion) onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (activeDeletion.current === deletion) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       submitting.current = false;
       setBusy(false);

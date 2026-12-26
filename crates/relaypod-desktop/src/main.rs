@@ -595,6 +595,10 @@ async fn host_prune_worktrees(
     workspace_id: String,
     worktree_ids: HashSet<String>,
 ) -> Result<PruneWorktreesResult, String> {
+    if worktree_ids.is_empty() {
+        return Ok(PruneWorktreesResult::default());
+    }
+
     let ws = load_workspace_entry(&workspace_id)?;
     let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
     let mut shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;

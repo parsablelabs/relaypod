@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Hash,
@@ -73,10 +73,7 @@ function RelayPodShell() {
     useState<Channel | null>(null);
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelDesc, setNewChannelDesc] = useState("");
-  const [deletion, setDeletion] = useState<{
-    workspaceId: string | undefined;
-    request: Deletion;
-  } | null>(null);
+  const [deletion, setDeletion] = useState<Deletion | null>(null);
   const [threadWidthPct, setThreadWidthPct] = useState(50);
   const [isResizingThread, setIsResizingThread] = useState(false);
   const [contextMenu, setContextMenu] =
@@ -87,6 +84,10 @@ function RelayPodShell() {
   const feedStickToBottomRef = useRef(true);
   const handledFeedFocusSeqRef = useRef<number | null>(null);
   const prevThreadOpenRef = useRef(false);
+
+  useLayoutEffect(() => {
+    setDeletion(null);
+  }, [activeWorkspace?.id]);
 
   // Always start thread panel at 50% when opened
   useEffect(() => {
@@ -255,13 +256,10 @@ function RelayPodShell() {
 
   const requestChannelDeletion = (channel: Channel) => {
     setDeletion({
-      workspaceId: activeWorkspace?.id,
-      request: {
-        title: `Archive or delete #${channel.name}?`,
-        description: "An empty channel will be deleted. A channel with messages will be archived, clearing its unread items and preserving its history.",
-        actionLabel: "Archive or delete",
-        confirm: () => deleteChannel(channel.id),
-      },
+      title: `Archive or delete #${channel.name}?`,
+      description: "An empty channel will be deleted. A channel with messages will be archived, clearing its unread items and preserving its history.",
+      actionLabel: "Archive or delete",
+      confirm: () => deleteChannel(channel.id),
     });
   };
 
@@ -269,19 +267,16 @@ function RelayPodShell() {
     const replyCount = message.reply_count;
     const preview = message.body.trim().replace(/\s+/g, " ");
     setDeletion({
-      workspaceId: activeWorkspace?.id,
-      request: {
-        title: `Delete message from @${message.author_handle}?`,
-        description: replyCount === 0
-          ? "This permanently deletes the selected message."
-          : `This permanently deletes the selected message and its ${replyCount} thread ${replyCount === 1 ? "reply" : "replies"}.`,
-        details: (
-          <blockquote className="mt-3 break-words rounded-md bg-zinc-950 p-3 text-sm text-zinc-300">
-            {preview.length > 160 ? `${preview.slice(0, 160)}…` : preview}
-          </blockquote>
-        ),
-        confirm: () => deleteMessage(message.id, replyCount),
-      },
+      title: `Delete message from @${message.author_handle}?`,
+      description: replyCount === 0
+        ? "This permanently deletes the selected message."
+        : `This permanently deletes the selected message and its ${replyCount} thread ${replyCount === 1 ? "reply" : "replies"}.`,
+      details: (
+        <blockquote className="mt-3 break-words rounded-md bg-zinc-950 p-3 text-sm text-zinc-300">
+          {preview.length > 160 ? `${preview.slice(0, 160)}…` : preview}
+        </blockquote>
+      ),
+      confirm: () => deleteMessage(message.id, replyCount),
     });
   };
 
@@ -816,7 +811,7 @@ function RelayPodShell() {
       />
 
       <DeleteConfirmation
-        deletion={deletion?.workspaceId === activeWorkspace?.id ? deletion?.request ?? null : null}
+        deletion={deletion}
         onClose={() => setDeletion(null)}
       />
     </div>

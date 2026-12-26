@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import {
   Check,
@@ -64,14 +64,15 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeDiff, setActiveDiff] = useState<WorktreeDiff | null>(null);
-  const [deletion, setDeletion] = useState<{
-    workspaceId: string | undefined;
-    request: Deletion;
-  } | null>(null);
+  const [deletion, setDeletion] = useState<Deletion | null>(null);
   const pruneCandidates = worktrees.filter((status) =>
     !status.exists_on_disk ||
     (status.merged && status.dirty_files === 0 && status.untracked_files === 0),
   );
+
+  useLayoutEffect(() => {
+    setDeletion(null);
+  }, [activeWorkspace?.id, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -127,32 +128,29 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
     const worktreeIds = pruneCandidates.map(({ worktree }) => worktree.id);
     if (worktreeIds.length === 0) return;
     setDeletion({
-      workspaceId: activeWorkspace?.id,
-      request: {
-        title: `Delete ${worktreeIds.length} worktree ${worktreeIds.length === 1 ? "record" : "records"}?`,
-        description: "This deletes the listed clean, merged checkouts and attempts to delete their local branches. Missing checkouts are removed from the registry. Worktrees that become ineligible will be skipped.",
-        details: (
-          <ul className="mt-3 max-h-40 list-disc space-y-1 overflow-y-auto pl-5 text-sm text-zinc-300">
-            {pruneCandidates.map(({ worktree, exists_on_disk }) => (
-              <li key={worktree.id} className="break-words">
-                {worktree.branch} {exists_on_disk ? "" : "(missing checkout)"}
-                <span className="block text-xs text-zinc-400">{worktree.worktree_path}</span>
-              </li>
-            ))}
-          </ul>
-        ),
-        confirm: async () => {
-          setErrorMsg(null);
-          setStatusMsg(null);
-          const result = await pruneWorktrees(worktreeIds);
-          setStatusMsg(
-            `Pruned ${result.removed_ids.length} merged worktree(s), ${result.pruned_orphans} orphan(s)${
-              result.skipped_dirty_ids.length > 0
-                ? `, skipped ${result.skipped_dirty_ids.length} dirty`
-                : ""
-            }.`,
-          );
-        },
+      title: `Delete ${worktreeIds.length} worktree ${worktreeIds.length === 1 ? "record" : "records"}?`,
+      description: "This deletes the listed clean, merged checkouts and attempts to delete their local branches. Missing checkouts are removed from the registry. Worktrees that become ineligible will be skipped.",
+      details: (
+        <ul className="mt-3 max-h-40 list-disc space-y-1 overflow-y-auto pl-5 text-sm text-zinc-300">
+          {pruneCandidates.map(({ worktree, exists_on_disk }) => (
+            <li key={worktree.id} className="break-words">
+              {worktree.branch} {exists_on_disk ? "" : "(missing checkout)"}
+              <span className="block text-xs text-zinc-400">{worktree.worktree_path}</span>
+            </li>
+          ))}
+        </ul>
+      ),
+      confirm: async () => {
+        setErrorMsg(null);
+        setStatusMsg(null);
+        const result = await pruneWorktrees(worktreeIds);
+        setStatusMsg(
+          `Pruned ${result.removed_ids.length} merged worktree(s), ${result.pruned_orphans} orphan(s)${
+            result.skipped_dirty_ids.length > 0
+              ? `, skipped ${result.skipped_dirty_ids.length} dirty`
+              : ""
+          }.`,
+        );
       },
     });
   };
@@ -161,17 +159,14 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
     const { id, branch, worktree_path } = status.worktree;
     const isDirty = status.dirty_files > 0 || status.untracked_files > 0;
     setDeletion({
-      workspaceId: activeWorkspace?.id,
-      request: {
-        title: `Delete worktree ${branch}?`,
-        description: isDirty
-          ? "This deletes the checkout and permanently discards its uncommitted and untracked changes. The local branch is kept."
-          : "This deletes the checkout and its RelayPod record. The local branch is kept.",
-        details: <p className="mt-3 break-words text-xs text-zinc-400">{worktree_path}</p>,
-        confirm: async () => {
-          setErrorMsg(null);
-          await removeWorktree(id, { force: isDirty, deleteBranch: false });
-        },
+      title: `Delete worktree ${branch}?`,
+      description: isDirty
+        ? "This deletes the checkout and permanently discards its uncommitted and untracked changes. The local branch is kept."
+        : "This deletes the checkout and its RelayPod record. The local branch is kept.",
+      details: <p className="mt-3 break-words text-xs text-zinc-400">{worktree_path}</p>,
+      confirm: async () => {
+        setErrorMsg(null);
+        await removeWorktree(id, { force: isDirty, deleteBranch: false });
       },
     });
   };
@@ -547,9 +542,7 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
           </div>
 
           <DeleteConfirmation
-            deletion={open && deletion?.workspaceId === activeWorkspace?.id
-              ? deletion?.request ?? null
-              : null}
+            deletion={open ? deletion : null}
             onClose={() => setDeletion(null)}
           />
           <WorktreeDiffModal
