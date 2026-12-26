@@ -46,6 +46,7 @@ import {
   type WorktreeDiff,
   type WorktreeSettingsDto,
 } from "../api/index.js";
+import { ExternalLinkOpenerContext } from "./components/MessageBody.js";
 
 function isTauriRuntime(): boolean {
   return (
@@ -145,6 +146,7 @@ export interface RelayPodContextValue {
   ) => void;
   readonly startOrReloadRuntime: (workspaceId: string) => Promise<void>;
   readonly openLogsFolder: () => Promise<void>;
+  readonly openExternalUrl: (url: string) => Promise<void>;
   readonly stopRuntimeAgent: (
     workspaceId: string,
     tokenName: string,
@@ -993,6 +995,22 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [runEffect],
   );
 
+  const openExternalUrl = useCallback(
+    (url: string) =>
+      runEffect(Effect.flatMap(HostApi, (h) => h.openExternalUrl(url))),
+    [runEffect],
+  );
+
+  const desktopExternalLinkOpener = useMemo(
+    () =>
+      isTauriRuntime()
+        ? (url: string) => {
+            void openExternalUrl(url);
+          }
+        : null,
+    [openExternalUrl],
+  );
+
   const stopRuntimeAgent = useCallback(
     async (workspaceId: string, tokenName: string) => {
       await runEffect(
@@ -1446,6 +1464,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       updateDraft,
       startOrReloadRuntime,
       openLogsFolder,
+      openExternalUrl,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
       refreshWorktrees,
@@ -1514,6 +1533,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       updateDraft,
       startOrReloadRuntime,
       openLogsFolder,
+      openExternalUrl,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
       refreshWorktrees,
@@ -1542,7 +1562,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <RelayPodContext.Provider value={value}>{children}</RelayPodContext.Provider>
+    <RelayPodContext.Provider value={value}>
+      <ExternalLinkOpenerContext.Provider value={desktopExternalLinkOpener}>
+        {children}
+      </ExternalLinkOpenerContext.Provider>
+    </RelayPodContext.Provider>
   );
 }
 

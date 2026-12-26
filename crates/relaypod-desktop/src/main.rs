@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diagnostics;
+mod external_url;
 mod worktree_shell;
 
 use relaypod_client::{
@@ -751,6 +752,21 @@ fn main() {
 
     tauri::Builder::default()
         .manage(host)
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("external-nav-guard")
+                .on_navigation(|_webview, url| {
+                    if external_url::is_internal_webview_url(url) {
+                        return true;
+                    }
+                    if matches!(url.scheme(), "http" | "https") {
+                        if let Err(err) = external_url::open_external_url(url.as_str()) {
+                            warn!(url = %url, error = %err, "failed to open intercepted external URL");
+                        }
+                    }
+                    false
+                })
+                .build(),
+        )
         .setup(move |app| {
             let log_dir = app.path().app_log_dir().map_err(|err| err.to_string());
             diagnostics::init(log_dir.as_deref().map_err(String::as_str));
@@ -772,6 +788,7 @@ fn main() {
             host_get_runtime_snapshots,
             host_start_or_reload_runtime,
             host_open_logs_folder,
+            external_url::host_open_external_url,
             host_stop_runtime_agent,
             host_detect_installed_harnesses,
             host_get_worktree_settings,

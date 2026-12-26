@@ -92,6 +92,7 @@ export interface HostApiService {
     workspaceId: string,
   ) => Effect.Effect<void, HostApiError>;
   readonly openLogsFolder: () => Effect.Effect<void, HostApiError>;
+  readonly openExternalUrl: (url: string) => Effect.Effect<void, HostApiError>;
   readonly stopRuntimeAgent: (
     workspaceId: string,
     tokenName: string,
@@ -241,6 +242,8 @@ export function makeTauriHostLayer(
     startOrReloadRuntime: (workspaceId) =>
       call("host_start_or_reload_runtime", { workspaceId }).pipe(Effect.asVoid),
     openLogsFolder: () => call("host_open_logs_folder").pipe(Effect.asVoid),
+    openExternalUrl: (url) =>
+      call("host_open_external_url", { url }).pipe(Effect.asVoid),
     stopRuntimeAgent: (workspaceId, tokenName) =>
       call("host_stop_runtime_agent", { workspaceId, tokenName }).pipe(
         Effect.asVoid,
@@ -440,6 +443,12 @@ export function makeBrowserHostLayer(
     getRuntimeSnapshots: () => Effect.succeed({}),
     startOrReloadRuntime: () => unsupported("agentRuntime"),
     openLogsFolder: () => unsupported("agentRuntime"),
+    openExternalUrl: (url) =>
+      Effect.sync(() => {
+        if (typeof window !== "undefined") {
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
+      }),
     stopRuntimeAgent: () => unsupported("agentRuntime"),
     detectInstalledHarnesses: () => Effect.succeed([]),
     getWorktreeSettings: () => unsupported("worktrees"),

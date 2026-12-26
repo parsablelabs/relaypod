@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { createContext, useContext, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -7,6 +7,15 @@ import { Check, Copy } from "lucide-react";
 const MENTION_SCAN_RE = /@[a-zA-Z0-9_-]+/g;
 const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
+const BARE_WWW_AUTOLINK_RE = /^www\./i;
+
+/**
+ * Optional external URL opener provided by the host runtime (e.g. Tauri desktop).
+ * When `null` (web client), links use native `<a target="_blank" rel="noopener noreferrer">`.
+ */
+export const ExternalLinkOpenerContext = createContext<
+  ((url: string) => void) | null
+>(null);
 
 export function sanitizeHttpUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -175,10 +184,31 @@ function transformMdastContainer(node: MdastNode, source: string): void {
   node.children = nextChildren;
 }
 
+function unwrapBareWwwAutolinks(node: MdastNode, source: string): void {
+  if (!node.children || node.children.length === 0) return;
+
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i]!;
+    if (child.type === "link") {
+      const start = child.position?.start?.offset;
+      const end = child.position?.end?.offset;
+      if (typeof start === "number" && typeof end === "number" && end > start) {
+        const raw = source.slice(start, end);
+        if (BARE_WWW_AUTOLINK_RE.test(raw)) {
+          node.children[i] = { type: "text", value: raw };
+          continue;
+        }
+      }
+    }
+    unwrapBareWwwAutolinks(child, source);
+  }
+}
+
 function remarkRelayPodCompat() {
   return (tree: MdastNode, file: { value?: unknown }) => {
     const source = typeof file.value === "string" ? file.value : String(file);
     transformMdastContainer(tree, source);
+    unwrapBareWwwAutolinks(tree, source);
   };
 }
 
@@ -266,7 +296,10 @@ function splitMentionsInText(value: string): HastNode[] | null {
 
 function walkHastForMentions(node: HastNode): void {
   if (!node.children) return;
-  if (node.type === "element" && (node.tagName === "code" || node.tagName === "pre")) {
+  if (
+    node.type === "element" &&
+    (node.tagName === "code" || node.tagName === "pre" || node.tagName === "a")
+  ) {
     return;
   }
   const nextChildren: HastNode[] = [];
@@ -341,6 +374,65 @@ function CodeBlock({ lang, code }: CodeBlockProps) {
         <code>{code}</code>
       </pre>
     </div>
+  );
+}
+
+export function createExternalLinkHandlers(
+  safeHref: string,
+  openExternalUrl: ((url: string) => void) | null,
+) {
+  return {
+    onClick(e: { preventDefault(): void; stopPropagation(): void }) {
+      e.stopPropagation();
+      if (openExternalUrl) {
+        e.preventDefault();
+        openExternalUrl(safeHref);
+      }
+    },
+    onAuxClick(e: {
+      button: number;
+      preventDefault(): void;
+      stopPropagation(): void;
+    }) {
+      if (e.button !== 1) return;
+      e.stopPropagation();
+      if (openExternalUrl) {
+        e.preventDefault();
+        openExternalUrl(safeHref);
+      }
+    },
+  };
+}
+
+function ExternalLink({
+  href,
+  children,
+}: {
+  readonly href?: string;
+  readonly children?: React.ReactNode;
+}) {
+  const openExternalUrl = useContext(ExternalLinkOpenerContext);
+  const safeHref = href ? sanitizeHttpUrl(href) : null;
+  if (!safeHref) {
+    return <>{children}</>;
+  }
+
+  const { onClick, onAuxClick } = createExternalLinkHandlers(
+    safeHref,
+    openExternalUrl,
+  );
+
+  return (
+    <a
+      href={safeHref}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={onClick}
+      onAuxClick={onAuxClick}
+      className="rounded-sm text-blue-400 underline decoration-blue-400/40 underline-offset-2 hover:text-blue-300 hover:decoration-blue-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/70"
+    >
+      {children}
+    </a>
   );
 }
 
@@ -445,21 +537,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
   a({ href, children }) {
-    const safeHref = href ? sanitizeHttpUrl(href) : null;
-    if (!safeHref) {
-      return <>{children}</>;
-    }
-    return (
-      <a
-        href={safeHref}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => e.stopPropagation()}
-        className="text-blue-400 underline decoration-blue-400/40 underline-offset-2 hover:text-blue-300 hover:decoration-blue-300"
-      >
-        {children}
-      </a>
-    );
+    return <ExternalLink href={href}>{children}</ExternalLink>;
   },
   pre({ children }) {
     const child = React.Children.toArray(children)[0];
@@ -510,8 +588,14 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export function MessageBody({ body }: { readonly body: string }) {
-  return (
+export function MessageBody({
+  body,
+  onOpenExternalUrl,
+}: {
+  readonly body: string;
+  readonly onOpenExternalUrl?: (url: string) => void;
+}) {
+  const content = (
     <div className="space-y-1.5 text-[13.5px] leading-relaxed text-zinc-200 break-words">
       <Markdown
         remarkPlugins={REMARK_PLUGINS}
@@ -523,4 +607,13 @@ export function MessageBody({ body }: { readonly body: string }) {
       </Markdown>
     </div>
   );
+
+  if (onOpenExternalUrl) {
+    return (
+      <ExternalLinkOpenerContext.Provider value={onOpenExternalUrl}>
+        {content}
+      </ExternalLinkOpenerContext.Provider>
+    );
+  }
+  return content;
 }

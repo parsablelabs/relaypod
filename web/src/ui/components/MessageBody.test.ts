@@ -1,7 +1,12 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyCodeText, MessageBody, sanitizeHttpUrl } from "./MessageBody.js";
+import {
+  copyCodeText,
+  createExternalLinkHandlers,
+  MessageBody,
+  sanitizeHttpUrl,
+} from "./MessageBody.js";
 
 function render(body: string): string {
   return renderToStaticMarkup(React.createElement(MessageBody, { body }));
@@ -245,5 +250,72 @@ describe("MessageBody Markdown rendering", () => {
     const partialTable = render("| Col A | Col B |");
     expect(partialTable).not.toContain("<table");
     expect(partialTable).toContain("| Col A | Col B |");
+  });
+
+  it("autolinks plain http/https URLs while keeping trailing punctuation outside and leaving bare www. as plain text", () => {
+    const md = [
+      "Visit https://github.com/parsablelabs/relaypod/issues/26.",
+      "Also check (http://example.com/a(b)), https://example.com/q?x=1&y=2; and https://example.com/done!",
+      "Bare www.example.com should stay plain text, while [www.example.com](https://www.example.com) stays a link.",
+      "Profile https://example.com/@martek/post stays a clean link.",
+    ].join("\n");
+
+    const html = render(md);
+    expect(html).toContain(
+      "href=\"https://github.com/parsablelabs/relaypod/issues/26\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://github.com/parsablelabs/relaypod/issues/26</a>.");
+    expect(html).toContain(
+      "href=\"http://example.com/a(b)\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">http://example.com/a(b)</a>),");
+    expect(html).toContain(
+      "href=\"https://example.com/q?x=1&amp;y=2\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/q?x=1&amp;y=2</a>;");
+    expect(html).toContain(">https://example.com/done</a>!");
+    expect(html).not.toContain("href=\"http://www.example.com\"");
+    expect(html).toContain("Bare www.example.com should stay plain text");
+    expect(html).toContain(
+      "href=\"https://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">www.example.com</a>");
+    expect(html).toContain(
+      "href=\"https://example.com/@martek/post\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/@martek/post</a>");
+    expect(html).not.toContain(">@martek</span>");
+    expect(html).toContain("focus-visible:ring-2");
+  });
+
+  it("routes link activation to host opener on desktop and preserves native browser tab navigation on web", () => {
+    const url = "https://github.com/parsablelabs/relaypod/issues/26";
+
+    // Desktop: preventDefault + stopPropagation + invoke opener
+    const opener = vi.fn();
+    const desktopHandlers = createExternalLinkHandlers(url, opener);
+    const clickEvent = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    desktopHandlers.onClick(clickEvent);
+    expect(clickEvent.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(clickEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(opener).toHaveBeenCalledWith(url);
+
+    // Desktop middle-click opens via host opener; right-click (button 2) is ignored
+    const middleClick = { button: 1, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    desktopHandlers.onAuxClick(middleClick);
+    expect(middleClick.preventDefault).toHaveBeenCalledTimes(1);
+    expect(opener).toHaveBeenCalledTimes(2);
+
+    const rightClick = { button: 2, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    desktopHandlers.onAuxClick(rightClick);
+    expect(rightClick.preventDefault).not.toHaveBeenCalled();
+    expect(opener).toHaveBeenCalledTimes(2);
+
+    // Web (opener === null): stopPropagation only, let native <a target="_blank"> handle it
+    const webHandlers = createExternalLinkHandlers(url, null);
+    const webClick = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    webHandlers.onClick(webClick);
+    expect(webClick.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(webClick.preventDefault).not.toHaveBeenCalled();
   });
 });
