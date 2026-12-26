@@ -693,7 +693,7 @@ const MARKDOWN_COMPONENTS: Components = {
 
 export function MessageBody({ body }: { readonly body: string }) {
   return (
-    <div className="space-y-1.5 text-[13.5px] leading-relaxed text-zinc-200 break-words">
+    <div className="space-y-1.5 text-[13.5px] leading-relaxed text-zinc-200 break-words select-text">
       <Markdown
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
