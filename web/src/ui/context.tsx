@@ -46,6 +46,7 @@ import {
   type WorktreeDiff,
   type WorktreeSettingsDto,
 } from "../api/index.js";
+import { ExternalLinkOpenerContext } from "./components/MessageBody.js";
 
 function isTauriRuntime(): boolean {
   return (
@@ -993,6 +994,24 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [runEffect],
   );
 
+  const desktopExternalLinkOpener = useMemo(
+    () =>
+      isTauriRuntime()
+        ? (url: string) => {
+            void runEffect(
+              Effect.flatMap(HostApi, (h) => h.openExternalUrl(url)),
+            ).catch((err: unknown) => {
+              setErrorBanner(
+                err instanceof Error
+                  ? err.message
+                  : `Failed to open external link: ${String(err)}`,
+              );
+            });
+          }
+        : null,
+    [runEffect],
+  );
+
   const stopRuntimeAgent = useCallback(
     async (workspaceId: string, tokenName: string) => {
       await runEffect(
@@ -1542,7 +1561,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <RelayPodContext.Provider value={value}>{children}</RelayPodContext.Provider>
+    <RelayPodContext.Provider value={value}>
+      <ExternalLinkOpenerContext.Provider value={desktopExternalLinkOpener}>
+        {children}
+      </ExternalLinkOpenerContext.Provider>
+    </RelayPodContext.Provider>
   );
 }
 

@@ -257,6 +257,7 @@ describe("HostApi Layers (Browser vs Tauri)", () => {
       const harnesses = yield* host.detectInstalledHarnesses();
       expect(harnesses[0]?.installed).toBe(true);
       yield* host.openLogsFolder();
+      yield* host.openExternalUrl("https://github.com/parsablelabs/relaypod/issues/26");
     });
 
     await Effect.runPromise(
@@ -266,6 +267,7 @@ describe("HostApi Layers (Browser vs Tauri)", () => {
       "host_list_workspaces",
       "host_detect_installed_harnesses",
       "host_open_logs_folder",
+      "host_open_external_url",
     ]);
   });
 });
