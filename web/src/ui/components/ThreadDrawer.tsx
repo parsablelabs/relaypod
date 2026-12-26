@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { threadDraftKey, type WorktreeDiff } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
+import { AcknowledgeButton } from "./AcknowledgeButton.js";
 import { AgentHandleMenu } from "./AgentHandleMenu.js";
 import { AgentStreamCard } from "./AgentStreamCard.js";
 import { Composer } from "./Composer.js";
@@ -44,6 +45,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     threadParents,
     focusedMessage,
     closeThread,
+    ackUnread,
     sendMessage,
     updateDraft,
     stopRuntimeAgent,
@@ -95,10 +97,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       null)
     : null;
 
-  const unreadMessageIds = useMemo(
-    () => new Set(state.unread.map((u) => u.message_id)),
+  const unreadIdsByMessageId = useMemo(
+    () => new Map(state.unread.map((item) => [item.message_id, item.id])),
     [state.unread],
   );
+  const parentUnreadId = parent
+    ? unreadIdsByMessageId.get(parent.id)
+    : undefined;
 
   // Latest handle that responded in this thread (excluding the current user)
   const latestResponder = useMemo(() => {
@@ -396,11 +401,15 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         {parent && (
           <div
             data-message-id={parent.id}
-            onContextMenu={(e) => openMessageContextMenu(e, parent.id)}
+            onContextMenu={
+              parentUnreadId
+                ? undefined
+                : (e) => openMessageContextMenu(e, parent.id)
+            }
             className={`border-b border-zinc-800/80 pb-4 transition-colors ${
               highlightedMessageId === parent.id
                 ? "rounded-lg bg-blue-500/15 p-3 ring-2 ring-blue-400/70"
-                : unreadMessageIds.has(parent.id)
+                : parentUnreadId
                   ? "rounded-lg bg-blue-500/5 p-3 ring-1 ring-blue-500/20"
                   : ""
             }`}
@@ -424,10 +433,11 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
                   minute: "2-digit",
                 })}
               </span>
-              {unreadMessageIds.has(parent.id) && (
-                <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
-                  Un-acked
-                </span>
+              {parentUnreadId && (
+                <AcknowledgeButton
+                  iconOnly
+                  onAcknowledge={() => void ackUnread(parentUnreadId)}
+                />
               )}
             </div>
             <MessageBody body={parent.body} />
@@ -436,17 +446,21 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
         <div className="space-y-3">
           {replies.map((reply) => {
-            const isUnread = unreadMessageIds.has(reply.id);
+            const unreadId = unreadIdsByMessageId.get(reply.id);
             const isHighlighted = highlightedMessageId === reply.id;
             return (
               <div
                 key={reply.id}
                 data-message-id={reply.id}
-                onContextMenu={(e) => openMessageContextMenu(e, reply.id)}
+                onContextMenu={
+                  unreadId
+                    ? undefined
+                    : (e) => openMessageContextMenu(e, reply.id)
+                }
                 className={`rounded-lg p-3 transition-colors ${
                   isHighlighted
                     ? "bg-blue-500/15 ring-2 ring-blue-400/70"
-                    : isUnread
+                    : unreadId
                       ? "bg-blue-500/5 ring-1 ring-blue-500/20"
                       : "bg-zinc-950/50"
                 }`}
@@ -470,10 +484,11 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
                       minute: "2-digit",
                     })}
                   </span>
-                  {isUnread && (
-                    <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
-                      Un-acked
-                    </span>
+                  {unreadId && (
+                    <AcknowledgeButton
+                      iconOnly
+                      onAcknowledge={() => void ackUnread(unreadId)}
+                    />
                   )}
                 </div>
                 <MessageBody body={reply.body} />
