@@ -431,18 +431,24 @@ async fn enforces_message_delete_permissions() {
         .status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        request(
-            &app,
-            &alice.token,
-            "DELETE",
-            &format!("/api/messages/{}", alice_msg.id),
-            Value::Null,
-        )
-        .await
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+    // A reply added since confirmation must survive a stale delete request.
+    for (expected_count, status) in [(0, StatusCode::CONFLICT), (1, StatusCode::NO_CONTENT)] {
+        assert_eq!(
+            request(
+                &app,
+                &alice.token,
+                "DELETE",
+                &format!(
+                    "/api/messages/{}?expected_reply_count={expected_count}",
+                    alice_msg.id,
+                ),
+                Value::Null,
+            )
+            .await
+            .status(),
+            status,
+        );
+    }
 
     // Admin can delete bob's top-level message.
     assert_eq!(

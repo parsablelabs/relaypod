@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  Archive,
   Hash,
   MessageSquare,
   ShieldAlert,
@@ -10,7 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { channelDraftKey, type Channel, type Identity } from "../api/index.js";
+import { channelDraftKey, type Channel, type Identity, type Message } from "../api/index.js";
 import { agentHandleAction, appendMention } from "./agentHandle.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
 import { AcknowledgeButton } from "./components/AcknowledgeButton.js";
@@ -22,6 +21,7 @@ import {
 } from "./components/AgentStreamCard.js";
 import { ChannelSettingsModal } from "./components/ChannelSettingsModal.js";
 import { Composer } from "./components/Composer.js";
+import { DeleteConfirmation, type Deletion } from "./components/DeleteConfirmation.js";
 import { MessageBody } from "./components/MessageBody.js";
 import {
   MessageContextMenu,
@@ -73,8 +73,10 @@ function RelayPodShell() {
     useState<Channel | null>(null);
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelDesc, setNewChannelDesc] = useState("");
-  const [deletingChannel, setDeletingChannel] = useState<Channel | null>(null);
-  const [isDeletingChannel, setIsDeletingChannel] = useState(false);
+  const [deletion, setDeletion] = useState<{
+    workspaceId: string | undefined;
+    request: Deletion;
+  } | null>(null);
   const [threadWidthPct, setThreadWidthPct] = useState(50);
   const [isResizingThread, setIsResizingThread] = useState(false);
   const [contextMenu, setContextMenu] =
@@ -251,17 +253,36 @@ function RelayPodShell() {
     }
   };
 
-  const handleConfirmDeleteChannel = async () => {
-    if (!deletingChannel || isDeletingChannel) return;
-    setIsDeletingChannel(true);
-    try {
-      await deleteChannel(deletingChannel.id);
-      setDeletingChannel(null);
-    } catch {
-      // Error banner is shown by context
-    } finally {
-      setIsDeletingChannel(false);
-    }
+  const requestChannelDeletion = (channel: Channel) => {
+    setDeletion({
+      workspaceId: activeWorkspace?.id,
+      request: {
+        title: `Archive or delete #${channel.name}?`,
+        description: "An empty channel will be deleted. A channel with messages will be archived, clearing its unread items and preserving its history.",
+        actionLabel: "Archive or delete",
+        confirm: () => deleteChannel(channel.id),
+      },
+    });
+  };
+
+  const requestMessageDeletion = (message: Message) => {
+    const replyCount = message.reply_count;
+    const preview = message.body.trim().replace(/\s+/g, " ");
+    setDeletion({
+      workspaceId: activeWorkspace?.id,
+      request: {
+        title: `Delete message from @${message.author_handle}?`,
+        description: replyCount === 0
+          ? "This permanently deletes the selected message."
+          : `This permanently deletes the selected message and its ${replyCount} thread ${replyCount === 1 ? "reply" : "replies"}.`,
+        details: (
+          <blockquote className="mt-3 break-words rounded-md bg-zinc-950 p-3 text-sm text-zinc-300">
+            {preview.length > 160 ? `${preview.slice(0, 160)}…` : preview}
+          </blockquote>
+        ),
+        confirm: () => deleteMessage(message.id, replyCount),
+      },
+    });
   };
 
   return (
@@ -568,7 +589,7 @@ function RelayPodShell() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void deleteMessage(msg.id)}
+                      onClick={() => requestMessageDeletion(msg)}
                       className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
                       title="Delete message"
                     >
@@ -772,7 +793,7 @@ function RelayPodShell() {
 
       <ChannelSettingsModal
         channel={editingChannelSettings}
-        onArchiveChannel={(ch) => setDeletingChannel(ch)}
+        onArchiveChannel={requestChannelDeletion}
         onClose={() => setEditingChannelSettings(null)}
       />
 
@@ -794,65 +815,10 @@ function RelayPodShell() {
         }}
       />
 
-      {deletingChannel && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-          onClick={() => {
-            if (!isDeletingChannel) setDeletingChannel(null);
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="delete-channel-title"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl space-y-4"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Archive className="h-4 w-4 shrink-0 text-red-400" />
-                <h2
-                  id="delete-channel-title"
-                  className="text-sm font-semibold text-zinc-100"
-                >
-                  Archive #{deletingChannel.name}?
-                </h2>
-              </div>
-              <button
-                type="button"
-                disabled={isDeletingChannel}
-                onClick={() => setDeletingChannel(null)}
-                className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="text-xs leading-relaxed text-zinc-400">
-              If this channel contains messages, it will be archived and hidden
-              from the sidebar while preserving its history. If it has no
-              messages, it will be removed.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={isDeletingChannel}
-                onClick={() => setDeletingChannel(null)}
-                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingChannel}
-                onClick={() => void handleConfirmDeleteChannel()}
-                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
-              >
-                {isDeletingChannel ? "Archiving…" : "Archive channel"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <DeleteConfirmation
+        deletion={deletion?.workspaceId === activeWorkspace?.id ? deletion?.request ?? null : null}
+        onClose={() => setDeletion(null)}
+      />
     </div>
   );
 }

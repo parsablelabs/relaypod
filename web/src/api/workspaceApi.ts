@@ -128,6 +128,7 @@ export interface WorkspaceApiService {
   readonly deleteMessage: (
     endpoint: WorkspaceEndpoint,
     messageId: string,
+    expectedReplyCount?: number,
   ) => Effect.Effect<void, WorkspaceApiError>;
   readonly getThread: (
     endpoint: WorkspaceEndpoint,
@@ -298,10 +299,14 @@ export function makeWorkspaceApi(
     endpoint: WorkspaceEndpoint,
     method: string,
     segments: ReadonlyArray<string>,
-    body?: unknown,
+    options?: {
+      readonly body?: unknown;
+      readonly query?: Record<string, string | number | boolean | undefined>;
+    },
   ): Effect.Effect<void, WorkspaceApiError> =>
     Effect.gen(function* () {
-      const url = endpointUrl(endpoint.url, segments);
+      const { body, query } = options ?? {};
+      const url = endpointUrl(endpoint.url, segments, query);
       const response = yield* Effect.tryPromise({
         try: () =>
           fetchImpl(url, {
@@ -517,8 +522,10 @@ export function makeWorkspaceApi(
           },
         },
       ),
-    deleteMessage: (ep, messageId) =>
-      requestVoid(ep, "DELETE", ["api", "messages", messageId]),
+    deleteMessage: (ep, messageId, expectedReplyCount) =>
+      requestVoid(ep, "DELETE", ["api", "messages", messageId], {
+        query: { expected_reply_count: expectedReplyCount },
+      }),
     getThread: (ep, messageId) =>
       requestJson(ep, "GET", ["api", "messages", messageId, "thread"], ThreadViewSchema),
     unackMessage: (ep, messageId) =>
@@ -553,7 +560,7 @@ export function makeWorkspaceApi(
       ),
     resolveApproval: (ep, requestId, decision) =>
       requestVoid(ep, "POST", ["api", "approvals", requestId, "resolve"], {
-        decision,
+        body: { decision },
       }),
     streamEvents: (ep, options) =>
       singleWsConnection(ep, options?.onStatus, options?.onSender).pipe(

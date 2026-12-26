@@ -1453,10 +1453,16 @@ async fn post_message(
     Ok((StatusCode::CREATED, Json(res.message)))
 }
 
+#[derive(Deserialize)]
+struct DeleteMessageQuery {
+    expected_reply_count: Option<u64>,
+}
+
 async fn delete_message(
     State(state): State<Arc<AppState>>,
     AuthIdentity(caller): AuthIdentity,
     Path(message_id): Path<String>,
+    Query(query): Query<DeleteMessageQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_human(&caller)?;
     let _write = state
@@ -1488,7 +1494,9 @@ async fn delete_message(
             "only an admin, the message author, or the owner of the authoring agent can delete this message",
         ));
     }
-    let deleted = state.store.delete_message(&message_id)?;
+    let deleted = state
+        .store
+        .delete_message_with_reply_count(&message_id, query.expected_reply_count)?;
     let queue_changed = !deleted.affected_unread.is_empty();
     for (unread_id, identity_id) in deleted.affected_unread {
         state.emit(WsEvent::UnreadAcked {

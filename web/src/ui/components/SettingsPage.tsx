@@ -13,8 +13,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { WorktreeDiff } from "../../api/index.js";
+import type { ManagedWorktreeStatus, WorktreeDiff } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
+import { DeleteConfirmation, type Deletion } from "./DeleteConfirmation.js";
 import { RuntimeSettings } from "./RuntimeSettings.js";
 import { WorktreeDiffModal } from "./WorktreeDiffModal.js";
 
@@ -63,7 +64,14 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeDiff, setActiveDiff] = useState<WorktreeDiff | null>(null);
-  const [pruning, setPruning] = useState(false);
+  const [deletion, setDeletion] = useState<{
+    workspaceId: string | undefined;
+    request: Deletion;
+  } | null>(null);
+  const pruneCandidates = worktrees.filter((status) =>
+    !status.exists_on_disk ||
+    (status.merged && status.dirty_files === 0 && status.untracked_files === 0),
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -115,33 +123,57 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
     }
   };
 
-  const handlePrune = async () => {
-    setPruning(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      const res = await pruneWorktrees({ mergedOnly: true, olderThanDays: 0 });
-      setStatusMsg(
-        `Pruned ${res.removed_ids.length} merged worktree(s), ${res.pruned_orphans} orphan(s)${
-          res.skipped_dirty_ids.length > 0
-            ? `, skipped ${res.skipped_dirty_ids.length} dirty`
-            : ""
-        }.`,
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPruning(false);
-    }
+  const requestPrune = () => {
+    const worktreeIds = pruneCandidates.map(({ worktree }) => worktree.id);
+    if (worktreeIds.length === 0) return;
+    setDeletion({
+      workspaceId: activeWorkspace?.id,
+      request: {
+        title: `Delete ${worktreeIds.length} worktree ${worktreeIds.length === 1 ? "record" : "records"}?`,
+        description: "This deletes the listed clean, merged checkouts and attempts to delete their local branches. Missing checkouts are removed from the registry. Worktrees that become ineligible will be skipped.",
+        details: (
+          <ul className="mt-3 max-h-40 list-disc space-y-1 overflow-y-auto pl-5 text-sm text-zinc-300">
+            {pruneCandidates.map(({ worktree, exists_on_disk }) => (
+              <li key={worktree.id} className="break-words">
+                {worktree.branch} {exists_on_disk ? "" : "(missing checkout)"}
+                <span className="block text-xs text-zinc-400">{worktree.worktree_path}</span>
+              </li>
+            ))}
+          </ul>
+        ),
+        confirm: async () => {
+          setErrorMsg(null);
+          setStatusMsg(null);
+          const result = await pruneWorktrees(worktreeIds);
+          setStatusMsg(
+            `Pruned ${result.removed_ids.length} merged worktree(s), ${result.pruned_orphans} orphan(s)${
+              result.skipped_dirty_ids.length > 0
+                ? `, skipped ${result.skipped_dirty_ids.length} dirty`
+                : ""
+            }.`,
+          );
+        },
+      },
+    });
   };
 
-  const handleRemove = async (id: string, isDirty: boolean) => {
-    setErrorMsg(null);
-    try {
-      await removeWorktree(id, { force: isDirty, deleteBranch: false });
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
+  const requestRemove = (status: ManagedWorktreeStatus) => {
+    const { id, branch, worktree_path } = status.worktree;
+    const isDirty = status.dirty_files > 0 || status.untracked_files > 0;
+    setDeletion({
+      workspaceId: activeWorkspace?.id,
+      request: {
+        title: `Delete worktree ${branch}?`,
+        description: isDirty
+          ? "This deletes the checkout and permanently discards its uncommitted and untracked changes. The local branch is kept."
+          : "This deletes the checkout and its RelayPod record. The local branch is kept.",
+        details: <p className="mt-3 break-words text-xs text-zinc-400">{worktree_path}</p>,
+        confirm: async () => {
+          setErrorMsg(null);
+          await removeWorktree(id, { force: isDirty, deleteBranch: false });
+        },
+      },
+    });
   };
 
   const handleInspectDiff = async (id: string) => {
@@ -160,6 +192,7 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
       onOpenChange={(next) => {
         if (!next) {
           setActiveDiff(null);
+          setDeletion(null);
           onClose();
         }
       }}
@@ -391,12 +424,12 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={!capabilities.worktrees || pruning}
-                  onClick={() => void handlePrune()}
+                  disabled={!capabilities.worktrees || pruneCandidates.length === 0}
+                  onClick={requestPrune}
                   className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   <Trash2 className="h-3 w-3" />
-                  {pruning ? "Pruning…" : "Prune Merged"}
+                  Prune Merged
                 </button>
               </div>
             </div>
@@ -495,9 +528,7 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
                                 ? "Force remove dirty worktree"
                                 : "Remove worktree"
                             }
-                            onClick={() =>
-                              void handleRemove(st.worktree.id, isDirty)
-                            }
+                            onClick={() => requestRemove(st)}
                             className="rounded-md border border-zinc-800 p-1.5 text-zinc-400 hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -515,6 +546,12 @@ export function SettingsPage({ open, onClose }: SettingsPageProps) {
             </div>
           </div>
 
+          <DeleteConfirmation
+            deletion={open && deletion?.workspaceId === activeWorkspace?.id
+              ? deletion?.request ?? null
+              : null}
+            onClose={() => setDeletion(null)}
+          />
           <WorktreeDiffModal
             diff={activeDiff}
             onClose={() => setActiveDiff(null)}

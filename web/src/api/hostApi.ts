@@ -125,7 +125,7 @@ export interface HostApiService {
   ) => Effect.Effect<ManagedWorktree, HostApiError>;
   readonly pruneWorktrees: (
     workspaceId: string,
-    opts?: { mergedOnly?: boolean; olderThanDays?: number },
+    worktreeIds: readonly string[],
   ) => Effect.Effect<PruneWorktreesResult, HostApiError>;
   readonly openWorktreeIn: (
     path: string,
@@ -280,12 +280,8 @@ export function makeTauriHostLayer(
         force: opts?.force ?? false,
         deleteBranch: opts?.deleteBranch ?? false,
       }).pipe(Effect.flatMap((raw) => decodeHost(ManagedWorktreeSchema, raw))),
-    pruneWorktrees: (workspaceId, opts) =>
-      call("host_prune_worktrees", {
-        workspaceId,
-        mergedOnly: opts?.mergedOnly ?? true,
-        olderThanDays: opts?.olderThanDays ?? 0,
-      }).pipe(
+    pruneWorktrees: (workspaceId, worktreeIds) =>
+      call("host_prune_worktrees", { workspaceId, worktreeIds }).pipe(
         Effect.flatMap((raw) => decodeHost(PruneWorktreesResultSchema, raw)),
       ),
     openWorktreeIn: (path, target) =>

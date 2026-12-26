@@ -18,7 +18,7 @@ use relaypod_runtime::{
 };
 use relaypod_server::{serve_embedded, EmbeddedServerHandle};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -593,20 +593,18 @@ async fn host_remove_worktree(
 async fn host_prune_worktrees(
     host: State<'_, Arc<DesktopHost>>,
     workspace_id: String,
-    merged_only: bool,
-    older_than_days: u32,
+    worktree_ids: HashSet<String>,
 ) -> Result<PruneWorktreesResult, String> {
     let ws = load_workspace_entry(&workspace_id)?;
     let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
     let mut shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;
     let result = mgr
-        .prune_where(
-            PruneWorktreesOptions {
-                merged_only,
-                older_than_days,
-            },
-            |wt| !shells.terminals.is_alive(&worktree_shell::terminal_id(&wt.id)),
-        )
+        .prune_where(PruneWorktreesOptions::default(), |wt| {
+            worktree_ids.contains(&wt.id)
+                && !shells
+                    .terminals
+                    .is_alive(&worktree_shell::terminal_id(&wt.id))
+        })
         .map_err(|e| e.to_string())?;
     for id in &result.removed_ids {
         shells.close(&worktree_shell::terminal_id(id))?;

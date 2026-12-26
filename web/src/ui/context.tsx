@@ -131,7 +131,7 @@ export interface RelayPodContextValue {
     body: string,
     parentId?: string | null,
   ) => Promise<void>;
-  readonly deleteMessage: (messageId: string) => Promise<void>;
+  readonly deleteMessage: (messageId: string, expectedReplyCount: number) => Promise<void>;
   readonly ackUnread: (unreadId: string) => Promise<void>;
   readonly ackUnreadBatch: (unreadIds: ReadonlyArray<string>) => Promise<void>;
   readonly unackMessage: (messageId: string) => Promise<void>;
@@ -163,10 +163,7 @@ export interface RelayPodContextValue {
     idOrThread: string,
     opts?: { force?: boolean; deleteBranch?: boolean },
   ) => Promise<ManagedWorktree>;
-  readonly pruneWorktrees: (opts?: {
-    mergedOnly?: boolean;
-    olderThanDays?: number;
-  }) => Promise<PruneWorktreesResult>;
+  readonly pruneWorktrees: (worktreeIds: readonly string[]) => Promise<PruneWorktreesResult>;
   readonly openWorktreeIn: (
     path: string,
     target: "terminal" | "editor" | "finder",
@@ -887,11 +884,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   const deleteMessage = useCallback(
-    async (messageId: string) => {
+    async (messageId: string, expectedReplyCount: number) => {
       if (!activeEndpoint) return;
       await runEffect(
         Effect.flatMap(WorkspaceApi, (api) =>
-          api.deleteMessage(activeEndpoint, messageId),
+          api.deleteMessage(activeEndpoint, messageId, expectedReplyCount),
         ),
       );
     },
@@ -1334,16 +1331,13 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   const pruneWorktrees = useCallback(
-    async (opts?: {
-      mergedOnly?: boolean;
-      olderThanDays?: number;
-    }): Promise<PruneWorktreesResult> => {
+    async (worktreeIds: readonly string[]): Promise<PruneWorktreesResult> => {
       const wsId = activeWorkspace?.id;
       if (!wsId) {
         throw new Error("No active workspace");
       }
       const res = await runtime.runPromise(
-        Effect.flatMap(HostApi, (host) => host.pruneWorktrees(wsId, opts)),
+        Effect.flatMap(HostApi, (host) => host.pruneWorktrees(wsId, worktreeIds)),
       );
       forgetWorktreeShells(res.removed_ids.map((id) => `worktree:${id}`));
       await refreshWorktrees();

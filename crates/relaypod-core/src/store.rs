@@ -1118,6 +1118,15 @@ impl Store {
 
     /// Deletes a message (and any child thread replies + associated unread items).
     pub fn delete_message(&self, message_id: &str) -> CoreResult<DeletedMessage> {
+        self.delete_message_with_reply_count(message_id, None)
+    }
+
+    /// When a reply count was confirmed, rejects changes to the thread before deleting it.
+    pub fn delete_message_with_reply_count(
+        &self,
+        message_id: &str,
+        expected_reply_count: Option<u64>,
+    ) -> CoreResult<DeletedMessage> {
         let mut conn = self.conn.lock().expect("store lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let meta: Option<(String, Option<String>)> = tx
@@ -1138,6 +1147,19 @@ impl Store {
                 "cannot delete an individual thread reply; delete the top-level message instead"
                     .into(),
             ));
+        }
+
+        if let Some(expected) = expected_reply_count {
+            let actual: u64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE parent_id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )?;
+            if actual != expected {
+                return Err(CoreError::Conflict(
+                    "The thread reply count changed. Close the confirmation and review the thread before deleting.".into(),
+                ));
+            }
         }
 
         let mut stmt = tx.prepare(
@@ -1897,7 +1919,15 @@ mod tests {
         assert!(store.delete_message(&reply.message.id).is_err());
 
         // Deleting parent message cascades to replies and unacked unread items
-        let deleted = store.delete_message(&post.message.id).unwrap();
+        assert!(matches!(
+            store.delete_message_with_reply_count(&post.message.id, Some(2)),
+            Err(CoreError::Conflict(_))
+        ));
+        assert_eq!(store.get_thread(&post.message.id).unwrap().replies.len(), 3);
+        assert_eq!(store.list_unread(&agent.identity.id).unwrap().len(), 1);
+        let deleted = store
+            .delete_message_with_reply_count(&post.message.id, Some(3))
+            .unwrap();
         assert_eq!(deleted.message_id, post.message.id);
         assert_eq!(deleted.affected_unread.len(), 1);
         assert!(store

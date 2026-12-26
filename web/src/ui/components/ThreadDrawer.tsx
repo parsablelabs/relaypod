@@ -1,4 +1,3 @@
-import { Dialog } from "@base-ui/react/dialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   FileDiff,
@@ -14,6 +13,7 @@ import { AcknowledgeButton } from "./AcknowledgeButton.js";
 import { AgentHandleMenu } from "./AgentHandleMenu.js";
 import { AgentStreamCard } from "./AgentStreamCard.js";
 import { Composer } from "./Composer.js";
+import { DeleteConfirmation } from "./DeleteConfirmation.js";
 import { MessageBody } from "./MessageBody.js";
 import {
   MessageContextMenu,
@@ -270,11 +270,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   const handleSettleWorktree = async () => {
     if (!threadWorktree || wtBusy) return;
-    setConfirmWorktreeId(null);
-    if (settleBlocked) {
-      setWtError(settleBlocked);
-      return;
-    }
+    if (settleBlocked) throw new Error(settleBlocked);
     setWtError(null);
     setWtBusy(true);
     try {
@@ -282,8 +278,6 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         force: false,
         deleteBranch: false,
       });
-    } catch (err) {
-      setWtError(err instanceof Error ? err.message : String(err));
     } finally {
       setWtBusy(false);
     }
@@ -525,33 +519,16 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         </div>
       </div>
 
-      <Dialog.Root
-        open={confirmWorktreeId !== null && confirmWorktreeId === threadWorktree?.worktree.id}
-        onOpenChange={(open) => !open && setConfirmWorktreeId(null)}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/60" />
-          <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[min(440px,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-zinc-800 bg-zinc-900 p-5 text-zinc-100 shadow-xl">
-            <Dialog.Title className="text-sm font-semibold">Settle worktree?</Dialog.Title>
-            <Dialog.Description className="mt-2 text-sm text-zinc-300">
-              This removes the managed checkout and keeps the branch for local checkout.
-              Future turns use the channel’s working directory.
-            </Dialog.Description>
-            <div className="mt-4 flex justify-end gap-2 text-xs">
-              <Dialog.Close className="rounded-md px-3 py-2 text-zinc-300 hover:bg-zinc-800">
-                Cancel
-              </Dialog.Close>
-              <button
-                type="button"
-                onClick={() => void handleSettleWorktree()}
-                className="rounded-md bg-blue-600 px-3 py-2 font-medium hover:bg-blue-500"
-              >
-                Settle Worktree
-              </button>
-            </div>
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+      <DeleteConfirmation
+        deletion={threadWorktree && confirmWorktreeId === threadWorktree.worktree.id
+          ? {
+              title: `Settle worktree ${threadWorktree.worktree.branch}?`,
+              description: "This deletes the managed checkout and keeps the local branch. Future turns use the channel’s working directory.",
+              confirm: handleSettleWorktree,
+            }
+          : null}
+        onClose={() => setConfirmWorktreeId(null)}
+      />
 
       {wtError && (
         <div className="flex items-center justify-between border-t border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-200">
