@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileDiff,
   Folder,
@@ -20,7 +20,10 @@ import {
   MessageContextMenu,
   type MessageContextMenuState,
 } from "./MessageContextMenu.js";
+import { ThreadNavigator } from "./ThreadNavigator.js";
 import { WorktreeDiffModal } from "./WorktreeDiffModal.js";
+
+const EMPTY_REPLIES = [] as const;
 
 interface ThreadDrawerProps {
   readonly widthPct: number;
@@ -105,8 +108,8 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       : [];
 
   const replies = activeThreadId
-    ? (state.repliesByParent[activeThreadId] ?? [])
-    : [];
+    ? (state.repliesByParent[activeThreadId] ?? EMPTY_REPLIES)
+    : EMPTY_REPLIES;
 
   const channelMessages = activeChannelId
     ? (state.messagesByChannel[activeChannelId] ?? [])
@@ -116,6 +119,11 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       threadParents[activeThreadId] ??
       null)
     : null;
+
+  const messages = useMemo(
+    () => (parent ? [parent, ...replies] : replies),
+    [parent, replies],
+  );
 
   const unreadIdsByMessageId = useMemo(
     () => new Map(state.unread.map((item) => [item.message_id, item.id])),
@@ -127,16 +135,15 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   // Latest handle that responded in this thread (excluding the current user)
   const latestResponder = useMemo(() => {
-    const all = parent ? [parent, ...replies] : replies;
-    for (let i = all.length - 1; i >= 0; i--) {
-      const m = all[i];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
       if (!m) continue;
       if (!state.me || m.author_id !== state.me.id) {
         return { messageId: m.id, handle: m.author_handle };
       }
     }
     return null;
-  }, [parent, replies, state.me]);
+  }, [messages, state.me]);
 
   // Auto-prefill the latest responding handle into the thread composer when empty
   useEffect(() => {
@@ -178,21 +185,27 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     }
   }, [activeThreadId, replies.length, streamSignature, focusedMessage]);
 
+  const jumpToMessage = useCallback((messageId: string) => {
+    const target = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-message-id="${CSS.escape(messageId)}"]`,
+    );
+    if (!target) return false;
+
+    stickToBottomRef.current = false;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView({ block: "center", behavior: reduceMotion ? "instant" : "smooth" });
+    setHighlightedMessageId(messageId);
+    return true;
+  }, []);
+
   // Scroll to the target message when jumping into this thread from Unread Queue
   useEffect(() => {
     if (!focusedMessage || focusedMessage.threadId !== activeThreadId) return;
     if (handledFocusSeqRef.current === focusedMessage.seq) return;
-    const container = scrollRef.current;
-    if (!container) return;
-    const targetEl = container.querySelector<HTMLElement>(
-      `[data-message-id="${CSS.escape(focusedMessage.messageId)}"]`,
-    );
-    if (!targetEl) return;
-    stickToBottomRef.current = false;
-    handledFocusSeqRef.current = focusedMessage.seq;
-    targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
-    setHighlightedMessageId(focusedMessage.messageId);
-  }, [focusedMessage, activeThreadId, parent?.id, replies.length]);
+    if (jumpToMessage(focusedMessage.messageId)) {
+      handledFocusSeqRef.current = focusedMessage.seq;
+    }
+  }, [focusedMessage, activeThreadId, messages, jumpToMessage]);
 
   useEffect(() => {
     if (!highlightedMessageId) return;
@@ -414,10 +427,11 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         </button>
       </div>
 
-      <div
-        ref={scrollRef}
+      <ThreadNavigator
+        messages={messages}
+        scrollRef={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto p-4 space-y-4"
+        onNavigate={jumpToMessage}
       >
         {parent && (
           <div
@@ -544,7 +558,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
             );
           })}
         </div>
-      </div>
+      </ThreadNavigator>
 
       <Dialog.Root
         open={confirmWorktreeId !== null && confirmWorktreeId === threadWorktree?.worktree.id}
