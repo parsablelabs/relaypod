@@ -224,11 +224,12 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
     stickToBottomRef.current = false;
     waitForJumpToSettle();
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const behavior = reduceMotion ? "instant" : "smooth";
     if (messageId === firstMessageId) {
-      viewport.scrollTo({ top: 0, behavior });
+      // An edge jump should reach the top even if smooth scrolling is interrupted.
+      viewport.scrollTo({ top: 0, behavior: "instant" });
     } else {
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const behavior = reduceMotion ? "instant" : "smooth";
       target.scrollIntoView({ block: "center", behavior });
     }
     setHighlightedMessageId(messageId);
@@ -494,11 +495,11 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
                 ? undefined
                 : (e) => openMessageContextMenu(e, parent.id)
             }
-            className={`border-b border-zinc-800/80 pb-4 transition-colors ${
+            className={`border-b border-zinc-800/80 pb-4 transition-colors ${parentUnreadId ? "p-3" : ""} ${
               highlightedMessageId === parent.id
-                ? "rounded-lg bg-blue-500/15 p-3 ring-2 ring-blue-400/70"
+                ? "rounded-lg bg-blue-500/15 ring-2 ring-blue-400/70"
                 : parentUnreadId
-                  ? "rounded-lg bg-blue-500/5 p-3 ring-1 ring-blue-500/20"
+                  ? "rounded-lg bg-blue-500/5 ring-1 ring-blue-500/20"
                   : ""
             }`}
           >
