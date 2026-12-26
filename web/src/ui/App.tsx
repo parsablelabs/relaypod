@@ -13,6 +13,7 @@ import {
 import { channelDraftKey, type Channel, type Identity } from "../api/index.js";
 import { agentHandleAction, appendMention } from "./agentHandle.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
+import { hasTextSelection } from "./textSelection.js";
 import { AcknowledgeButton } from "./components/AcknowledgeButton.js";
 import { AgentHandleMenu } from "./components/AgentHandleMenu.js";
 import { AgentModal } from "./components/AgentModal.js";
@@ -485,7 +486,8 @@ function RelayPodShell() {
                   key={item.id}
                   role="button"
                   tabIndex={0}
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.detail !== 0 && hasTextSelection(e.currentTarget)) return;
                     setShowUnread(false);
                     void jumpToMessage(
                       item.channel_id,
@@ -535,6 +537,7 @@ function RelayPodShell() {
                 key={msg.id}
                 data-message-id={msg.id}
                 onContextMenu={(e) => {
+                  if (hasTextSelection(e.currentTarget)) return;
                   e.preventDefault();
                   setContextMenu({
                     x: e.clientX,

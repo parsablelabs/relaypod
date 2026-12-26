@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { threadDraftKey, type WorktreeDiff } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
+import { hasTextSelection } from "../textSelection.js";
 import { AcknowledgeButton } from "./AcknowledgeButton.js";
 import { AgentHandleMenu } from "./AgentHandleMenu.js";
 import { AgentStreamCard } from "./AgentStreamCard.js";
@@ -231,6 +232,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     e: React.MouseEvent,
     messageId: string,
   ) => {
+    if (hasTextSelection(e.currentTarget)) return;
     e.preventDefault();
     setContextMenu({ x: e.clientX, y: e.clientY, messageId });
   };
