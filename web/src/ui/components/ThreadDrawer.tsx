@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileDiff,
   Folder,
@@ -20,7 +20,11 @@ import {
   MessageContextMenu,
   type MessageContextMenuState,
 } from "./MessageContextMenu.js";
+import { ThreadNavigator } from "./ThreadNavigator.js";
 import { WorktreeDiffModal } from "./WorktreeDiffModal.js";
+
+const EMPTY_REPLIES = [] as const;
+const JUMP_SCROLL_IDLE_MS = 150;
 
 interface ThreadDrawerProps {
   readonly widthPct: number;
@@ -55,12 +59,14 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const pendingJumpRef = useRef<{ timer: number; finishAtTop: boolean } | undefined>(undefined);
   const handledFocusSeqRef = useRef<number | null>(null);
   const lastTriggerByThreadRef = useRef<Record<string, string>>({});
   const lastAutoPrefillByThreadRef = useRef<Record<string, string>>({});
   const [highlightedMessageId, setHighlightedMessageId] = useState<
     string | null
   >(null);
+  const [navigatedMessageId, setNavigatedMessageId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] =
     useState<MessageContextMenuState | null>(null);
   const [wtMenuOpen, setWtMenuOpen] = useState(false);
@@ -105,8 +111,8 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       : [];
 
   const replies = activeThreadId
-    ? (state.repliesByParent[activeThreadId] ?? [])
-    : [];
+    ? (state.repliesByParent[activeThreadId] ?? EMPTY_REPLIES)
+    : EMPTY_REPLIES;
 
   const channelMessages = activeChannelId
     ? (state.messagesByChannel[activeChannelId] ?? [])
@@ -116,6 +122,12 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       threadParents[activeThreadId] ??
       null)
     : null;
+
+  const messages = useMemo(
+    () => (parent ? [parent, ...replies] : replies),
+    [parent, replies],
+  );
+  const firstMessageId = messages[0]?.id;
 
   const unreadIdsByMessageId = useMemo(
     () => new Map(state.unread.map((item) => [item.message_id, item.id])),
@@ -127,16 +139,15 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   // Latest handle that responded in this thread (excluding the current user)
   const latestResponder = useMemo(() => {
-    const all = parent ? [parent, ...replies] : replies;
-    for (let i = all.length - 1; i >= 0; i--) {
-      const m = all[i];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
       if (!m) continue;
       if (!state.me || m.author_id !== state.me.id) {
         return { messageId: m.id, handle: m.author_handle };
       }
     }
     return null;
-  }, [parent, replies, state.me]);
+  }, [messages, state.me]);
 
   // Auto-prefill the latest responding handle into the thread composer when empty
   useEffect(() => {
@@ -163,6 +174,17 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     )
     .join("|");
 
+  const clearJumpScrollTimer = useCallback(() => {
+    window.clearTimeout(pendingJumpRef.current?.timer);
+    pendingJumpRef.current = undefined;
+  }, []);
+
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setNavigatedMessageId(null);
+    return clearJumpScrollTimer;
+  }, [activeThreadId, clearJumpScrollTimer]);
+
   useEffect(() => {
     const el = scrollRef.current;
     if (
@@ -178,21 +200,58 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     }
   }, [activeThreadId, replies.length, streamSignature, focusedMessage]);
 
+  const waitForJumpToSettle = useCallback((finishAtTop: boolean) => {
+    // Smooth scrolling emits intermediate events near the starting edge.
+    // Wait for scrolling to settle, including jumps that don't move the viewport.
+    clearJumpScrollTimer();
+    const timer = window.setTimeout(() => {
+      pendingJumpRef.current = undefined;
+      const el = scrollRef.current;
+      if (!el) return;
+      if (finishAtTop && el.scrollTop > 0) {
+        // The animation may stop early without another scroll event.
+        el.scrollTo({ top: 0, behavior: "instant" });
+        return;
+      }
+      // A jump to the bottom can resume following. A jump near it stays put.
+      if (el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
+        stickToBottomRef.current = true;
+      }
+    }, JUMP_SCROLL_IDLE_MS);
+    pendingJumpRef.current = { timer, finishAtTop };
+  }, [clearJumpScrollTimer]);
+
+  const jumpToMessage = useCallback((messageId: string) => {
+    const viewport = scrollRef.current;
+    if (!viewport) return false;
+    const target = viewport.querySelector<HTMLElement>(
+      `[data-message-id="${CSS.escape(messageId)}"]`,
+    );
+    if (!target) return false;
+
+    stickToBottomRef.current = false;
+    const jumpToTop = messageId === firstMessageId;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior = reduceMotion ? "instant" : "smooth";
+    waitForJumpToSettle(jumpToTop && !reduceMotion);
+    if (jumpToTop) {
+      viewport.scrollTo({ top: 0, behavior });
+    } else {
+      target.scrollIntoView({ block: "center", behavior });
+    }
+    setHighlightedMessageId(messageId);
+    setNavigatedMessageId(messageId);
+    return true;
+  }, [firstMessageId, waitForJumpToSettle]);
+
   // Scroll to the target message when jumping into this thread from Unread Queue
   useEffect(() => {
     if (!focusedMessage || focusedMessage.threadId !== activeThreadId) return;
     if (handledFocusSeqRef.current === focusedMessage.seq) return;
-    const container = scrollRef.current;
-    if (!container) return;
-    const targetEl = container.querySelector<HTMLElement>(
-      `[data-message-id="${CSS.escape(focusedMessage.messageId)}"]`,
-    );
-    if (!targetEl) return;
-    stickToBottomRef.current = false;
-    handledFocusSeqRef.current = focusedMessage.seq;
-    targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
-    setHighlightedMessageId(focusedMessage.messageId);
-  }, [focusedMessage, activeThreadId, parent?.id, replies.length]);
+    if (jumpToMessage(focusedMessage.messageId)) {
+      handledFocusSeqRef.current = focusedMessage.seq;
+    }
+  }, [focusedMessage, activeThreadId, messages, jumpToMessage]);
 
   useEffect(() => {
     if (!highlightedMessageId) return;
@@ -213,6 +272,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    const pendingJump = pendingJumpRef.current;
+    if (pendingJump) {
+      waitForJumpToSettle(pendingJump.finishAtTop);
+      return;
+    }
+    // Keep the destination selected until the viewport moves after the jump.
+    setNavigatedMessageId(null);
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 120;
   };
@@ -220,6 +286,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const handleSend = async () => {
     if (!draft.trim()) return;
     stickToBottomRef.current = true;
+    setNavigatedMessageId(null);
+    if (pendingJumpRef.current) {
+      clearJumpScrollTimer();
+      // Supersede an in-flight smooth jump before the reply arrives.
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
     await sendMessage(activeChannelId, draft, activeThreadId);
     if (latestResponder) {
       const nextMention = `@${latestResponder.handle} `;
@@ -414,10 +487,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         </button>
       </div>
 
-      <div
-        ref={scrollRef}
+      <ThreadNavigator
+        messages={messages}
+        navigatedMessageId={navigatedMessageId}
+        scrollRef={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto p-4 space-y-4"
+        onScrollInput={clearJumpScrollTimer}
+        onNavigate={jumpToMessage}
       >
         {parent && (
           <div
@@ -427,11 +503,11 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
                 ? undefined
                 : (e) => openMessageContextMenu(e, parent.id)
             }
-            className={`border-b border-zinc-800/80 pb-4 transition-colors ${
+            className={`border-b border-zinc-800/80 pb-4 transition-colors ${parentUnreadId ? "p-3" : ""} ${
               highlightedMessageId === parent.id
-                ? "rounded-lg bg-blue-500/15 p-3 ring-2 ring-blue-400/70"
+                ? "rounded-lg bg-blue-500/15 ring-2 ring-blue-400/70"
                 : parentUnreadId
-                  ? "rounded-lg bg-blue-500/5 p-3 ring-1 ring-blue-500/20"
+                  ? "rounded-lg bg-blue-500/5 ring-1 ring-blue-500/20"
                   : ""
             }`}
           >
@@ -544,7 +620,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
             );
           })}
         </div>
-      </div>
+      </ThreadNavigator>
 
       <Dialog.Root
         open={confirmWorktreeId !== null && confirmWorktreeId === threadWorktree?.worktree.id}
