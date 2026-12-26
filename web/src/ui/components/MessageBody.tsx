@@ -9,13 +9,37 @@ const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
 const BARE_WWW_AUTOLINK_RE = /^www\./i;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
-const TRAILING_URL_PUNCT_RE =
-  /[.,;:!?*_~"'\u201d\u2019\u00bb\u203a\u300d\u300f\u3011\u300b\u3009\uff09\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\u2026]$/;
-const CLOSING_TO_OPENING_BRACKET: Readonly<Record<string, string>> = {
-  ")": "(",
-  "]": "[",
-  "}": "{",
-};
+const TRAILING_URL_PUNCT_CHARS = new Set([
+  ".",
+  ",",
+  ";",
+  ":",
+  "!",
+  "?",
+  "*",
+  "_",
+  "~",
+  "\"",
+  "'",
+  "\u201d",
+  "\u2019",
+  "\u00bb",
+  "\u203a",
+  "\u300d",
+  "\u300f",
+  "\u3011",
+  "\u300b",
+  "\u3009",
+  "\uff09",
+  "\u3002",
+  "\uff0c",
+  "\u3001",
+  "\uff01",
+  "\uff1f",
+  "\uff1b",
+  "\uff1a",
+  "\u2026",
+]);
 
 /**
  * Optional external URL opener provided by the host runtime (e.g. Tauri desktop).
@@ -237,34 +261,80 @@ function isPlainHttpAutolink(node: MdastNode, source: string): boolean {
   return raw === null || HTTP_URL_PREFIX_RE.test(raw);
 }
 
-function countChar(input: string, ch: string): number {
-  let count = 0;
-  for (let i = 0; i < input.length; i++) {
-    if (input[i] === ch) count++;
-  }
-  return count;
-}
-
 export function splitTrailingPlainUrlPunctuation(rawUrl: string): {
   readonly url: string;
   readonly trailing: string;
 } {
   let end = rawUrl.length;
+  if (end === 0) return { url: rawUrl, trailing: "" };
+
+  const tailChar = rawUrl[end - 1]!;
+  if (
+    !TRAILING_URL_PUNCT_CHARS.has(tailChar) &&
+    tailChar !== ")" &&
+    tailChar !== "]" &&
+    tailChar !== "}"
+  ) {
+    return { url: rawUrl, trailing: "" };
+  }
+
+  let bracketExcess: { ")": number; "]": number; "}": number } | null = null;
+  const getBracketExcess = () => {
+    if (bracketExcess === null) {
+      let parens = 0;
+      let squares = 0;
+      let curlies = 0;
+      for (let i = 0; i < end; i++) {
+        switch (rawUrl[i]) {
+          case "(":
+            parens--;
+            break;
+          case ")":
+            parens++;
+            break;
+          case "[":
+            squares--;
+            break;
+          case "]":
+            squares++;
+            break;
+          case "{":
+            curlies--;
+            break;
+          case "}":
+            curlies++;
+            break;
+        }
+      }
+      bracketExcess = { ")": parens, "]": squares, "}": curlies };
+    }
+    return bracketExcess;
+  };
+
   while (end > 0) {
-    const slice = rawUrl.slice(0, end);
-    const lastChar = slice[end - 1]!;
-    const opening = CLOSING_TO_OPENING_BRACKET[lastChar];
-    const shouldStrip =
-      opening !== undefined
-        ? countChar(slice, lastChar) > countChar(slice, opening)
-        : TRAILING_URL_PUNCT_RE.test(lastChar);
-    if (!shouldStrip) break;
-    const candidate = rawUrl.slice(0, end - 1);
-    if (!sanitizeHttpUrl(candidate)) break;
-    end--;
+    const ch = rawUrl[end - 1]!;
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const excess = getBracketExcess();
+      if (excess[ch] <= 0) break;
+      excess[ch]--;
+      end--;
+    } else if (TRAILING_URL_PUNCT_CHARS.has(ch)) {
+      end--;
+    } else {
+      break;
+    }
+  }
+
+  if (end === rawUrl.length) {
+    return { url: rawUrl, trailing: "" };
+  }
+
+  const candidate = rawUrl.slice(0, end);
+  if (!sanitizeHttpUrl(candidate)) {
+    return { url: rawUrl, trailing: "" };
   }
   return {
-    url: rawUrl.slice(0, end),
+    url: candidate,
     trailing: rawUrl.slice(end),
   };
 }

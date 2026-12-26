@@ -6,6 +6,7 @@ import {
   createExternalLinkHandlers,
   MessageBody,
   sanitizeHttpUrl,
+  splitTrailingPlainUrlPunctuation,
 } from "./MessageBody.js";
 
 function render(body: string): string {
@@ -312,6 +313,33 @@ describe("MessageBody Markdown rendering", () => {
     expect(html).toContain(">https://example.com/@martek/post</a>");
     expect(html).not.toContain(">@martek</span>");
     expect(html).toContain("focus-visible:ring-2");
+  });
+
+  it("handles long trailing punctuation and bracket suffixes in linear time", () => {
+    const ellipses = "\u2026".repeat(8000);
+    const parens = ")".repeat(8000);
+
+    const splitEllipses = splitTrailingPlainUrlPunctuation(
+      `https://example.com/path${ellipses}`,
+    );
+    expect(splitEllipses.url).toBe("https://example.com/path");
+    expect(splitEllipses.trailing).toBe(ellipses);
+
+    const splitParens = splitTrailingPlainUrlPunctuation(
+      `https://example.com/a(b)${parens}`,
+    );
+    expect(splitParens.url).toBe("https://example.com/a(b)");
+    expect(splitParens.trailing).toBe(parens);
+
+    const start = performance.now();
+    const html = render(`See https://example.com/path${ellipses}`);
+    const elapsedMs = performance.now() - start;
+
+    expect(html).toContain(
+      "href=\"https://example.com/path\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(`>https://example.com/path</a>${ellipses}`);
+    expect(elapsedMs).toBeLessThan(150);
   });
 
   it("routes link activation to host opener on desktop and preserves native browser tab navigation on web", () => {
