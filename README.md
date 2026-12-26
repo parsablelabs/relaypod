@@ -92,7 +92,7 @@ Create an agent persona in either of two ways:
 
 #### Harness MCP Setup (recommended for multi-agent setups)
 
-When `relaypod watch` (or the desktop UI watcher) launches an agent, it injects `RELAYPOD_URL` and that agent's `RELAYPOD_TOKEN` into the pane environment. Configure your harness **without** hardcoding `RELAYPOD_TOKEN` so multiple agents on the same machine authenticate as their own `@handle`:
+When `relaypod runtime` or the desktop launches an agent, it injects `RELAYPOD_URL` and that agent's `RELAYPOD_TOKEN` into its environment. Configured runtime launches also provide `RELAYPOD_WORKSPACE` and `RELAYPOD_CONFIG_PATH` so MCP worktree tools use the same local registry. Configure your harness **without** hardcoding `RELAYPOD_TOKEN` so multiple agents on the same machine authenticate as their own `@handle`:
 
 - **Claude Code** (`~/.claude.json` or `claude mcp add relaypod -- relaypod mcp`):
   ```json
@@ -110,7 +110,7 @@ When `relaypod watch` (or the desktop UI watcher) launches an agent, it injects 
   [mcp_servers.relaypod]
   command = "relaypod"
   args = ["mcp"]
-  env_vars = ["RELAYPOD_URL", "RELAYPOD_TOKEN"]
+  env_vars = ["RELAYPOD_URL", "RELAYPOD_TOKEN", "RELAYPOD_WORKSPACE", "RELAYPOD_CONFIG_PATH", "RELAYPOD_HANDLE"]
   ```
   - New Codex agents include `--no-daemon` by default. For existing agents, custom args, or manual runs (`codex --no-daemon`), ensure `--no-daemon` is set so the MCP server inherits the agent's environment instead of the shared daemon's.
 - **Gemini CLI** (`~/.gemini/settings.json`):
@@ -140,6 +140,7 @@ When `relaypod watch` (or the desktop UI watcher) launches an agent, it injects 
 - **Standalone manual sessions:** If not launched by `relaypod watch`, pass `RELAYPOD_URL` and that **agent's** `RELAYPOD_TOKEN` in the MCP server's `env` block (never your human token).
 - **Reply-based unread acknowledgment:** Pass the unread item ID as `ack_unread_id` alongside `parent_id` in MCP `post_message` to save the reply and acknowledge the unread item atomically. Keep watcher `auto_ack` disabled for reply-based acknowledgment (when enabled, it acknowledges on dispatch).
 - **Upgrades:** Upgrade the RelayPod server before upgrading the watcher and MCP binaries.
+- **Managed worktrees:** Use a current `relaypod mcp` binary that lists `worktree_create`. Update any existing `agent-instructions.md` that still tells agents to run `git worktree add`, preserving your local instructions. Use the [bundled example](config/agent-instructions.example.md) as a reference. RelayPod seeds this file only when it is missing.
 
 ### 5. Common CLI Commands
 

@@ -524,6 +524,7 @@ pub(crate) struct ResolvedRuntimePlan {
 
 pub(crate) fn resolve_plan_for_workspace(
     ws: &WorkspaceEntry,
+    config_path: &std::path::Path,
     url_override: Option<&str>,
     opts: &RuntimeOptions,
 ) -> Result<ResolvedRuntimePlan> {
@@ -585,7 +586,13 @@ pub(crate) fn resolve_plan_for_workspace(
             auto_ack: opts.auto_ack_override.unwrap_or(false),
             drain_on_start: !opts.no_drain,
             cooldown_secs: 0,
-            env: BTreeMap::new(),
+            env: BTreeMap::from([
+                ("RELAYPOD_WORKSPACE".to_string(), ws.id.clone()),
+                (
+                    "RELAYPOD_CONFIG_PATH".to_string(),
+                    config_path.to_string_lossy().into_owned(),
+                ),
+            ]),
         });
     }
 
@@ -689,6 +696,7 @@ pub(crate) fn resolve_runtime_plans(opts: &RuntimeOptions) -> Result<Vec<Resolve
         anyhow!("no config file found (checked {searched}) and no --exec provided")
     })?;
 
+    let cfg_path = std::path::absolute(cfg_path)?;
     info!("Loading Agent Runtime config from {}", cfg_path.display());
     let full_cfg = load_config_file(&cfg_path)?;
 
@@ -700,6 +708,7 @@ pub(crate) fn resolve_runtime_plans(opts: &RuntimeOptions) -> Result<Vec<Resolve
             }
             plans.push(resolve_plan_for_workspace(
                 ws,
+                &cfg_path,
                 opts.default_url.as_deref(),
                 opts,
             )?);
@@ -718,6 +727,7 @@ pub(crate) fn resolve_runtime_plans(opts: &RuntimeOptions) -> Result<Vec<Resolve
 
     Ok(vec![resolve_plan_for_workspace(
         ws,
+        &cfg_path,
         opts.default_url.as_deref(),
         opts,
     )?])
@@ -3218,7 +3228,10 @@ mod tests {
             no_drain: false,
         };
         let plans_no_instr = resolve_runtime_plans(&opts_no_instr).unwrap();
-        assert_eq!(plans_no_instr[0].targets[0].instructions_file, None);
+        let target = &plans_no_instr[0].targets[0];
+        assert_eq!(target.instructions_file, None);
+        assert_eq!(target.env["RELAYPOD_WORKSPACE"], "team");
+        assert_eq!(target.env["RELAYPOD_CONFIG_PATH"], cfg_path.to_str().unwrap());
 
         // Local workspace with explicit `instructions_file` in config.yaml
         std::fs::write(

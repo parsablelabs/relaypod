@@ -1225,8 +1225,10 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const worktreeRefreshSequence = useRef(0);
   const refreshWorktrees = useCallback(async () => {
     const wsId = activeWorkspace?.id;
+    const sequence = ++worktreeRefreshSequence.current;
     if (!wsId || !capabilities.worktrees) {
       setWorktrees([]);
       return;
@@ -1235,7 +1237,12 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       const list = await runtime.runPromise(
         Effect.flatMap(HostApi, (host) => host.listWorktrees(wsId)),
       );
-      setWorktrees(list);
+      if (
+        currentWorkspaceId.current === wsId &&
+        worktreeRefreshSequence.current === sequence
+      ) {
+        setWorktrees(list);
+      }
     } catch {
       // ignore transient host errors
     }

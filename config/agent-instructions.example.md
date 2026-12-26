@@ -5,8 +5,9 @@
   1. The thread's **managed git worktree**, if one exists for this thread.
   2. Otherwise, the **channel's configured project directory** (picking up whatever branch is currently checked out).
   3. Otherwise, the workspace's configured **worktrees directory**.
-- Work directly in your launched working directory—do not create a new worktree unless the user asks to isolate changes or you specifically need a separate branch without disturbing the channel's checkout.
-- If you do need to isolate a thread into a worktree, use RelayPod's MCP tools (`worktree_status`, `worktree_create`, `worktree_handoff`) instead of raw `git worktree` commands so all collaborators on the thread automatically share that worktree.
+- Read-only work does not need a worktree. Work in the launched directory when the requester asks you to use that checkout.
+- To isolate a thread, call RelayPod MCP `worktree_create` with the thread root ID and the absolute `repo_path`. It creates or returns the thread's managed checkout. Use the returned `worktree_path` for reads, edits, builds, and tests during the current turn. Follow-up turns launch in that checkout.
+- Use `worktree_handoff` when the requester wants to carry tracked changes from the original checkout. If the worktree tools are unavailable, report the blocker in-thread. Do not create an unmanaged checkout with `git worktree add`.
 - Never force-push or push directly to `main`/`master` unless explicitly asked.
 
 ## RelayPod Etiquette

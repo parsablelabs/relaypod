@@ -687,7 +687,7 @@ async fn main() -> Result<()> {
         }
         Commands::Mcp => {
             let client = require_mcp_client(&cli)?;
-            mcp::run_mcp_stdio(client).await?;
+            mcp::run_mcp_stdio(client, cli.workspace.as_deref()).await?;
         }
         Commands::Runtime {
             config,

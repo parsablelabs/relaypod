@@ -1,5 +1,7 @@
 use anyhow::{anyhow, Result};
-use relaypod_client::{ensure_default_local_workspace, expand_tilde, RelayPodClient};
+use relaypod_client::{
+    ensure_default_local_workspace, expand_tilde, load_optional_config, RelayPodClient,
+};
 use relaypod_core::{SearchHit, SearchMessagesQuery, ThreadView, DEFAULT_SEARCH_LIMIT};
 use relaypod_runtime::{
     CreateWorktreeInput, RemoveWorktreeOptions, WorktreeManager,
@@ -9,7 +11,7 @@ use std::path::PathBuf;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Runs a JSON-RPC 2.0 MCP server over stdio.
-pub async fn run_mcp_stdio(client: RelayPodClient) -> Result<()> {
+pub async fn run_mcp_stdio(client: RelayPodClient, workspace: Option<&str>) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -67,7 +69,7 @@ pub async fn run_mcp_stdio(client: RelayPodClient) -> Result<()> {
                     "tools": tool_definitions()
                 }
             }),
-            "tools/call" => handle_tool_call(&client, id, params).await,
+            "tools/call" => handle_tool_call(&client, id, params, workspace).await,
             other => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -251,13 +253,20 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn resolve_mcp_worktree_manager() -> Result<WorktreeManager> {
-    let (_, cfg, _) = ensure_default_local_workspace(None, None, None)?;
-    let ws = std::env::var("RELAYPOD_WORKSPACE")
-        .ok()
-        .and_then(|id| cfg.get_workspace(&id))
-        .or_else(|| cfg.active())
-        .ok_or_else(|| anyhow!("no RelayPod workspace configured"))?;
+fn resolve_mcp_worktree_manager(workspace: Option<&str>) -> Result<WorktreeManager> {
+    let config_path = std::env::var_os("RELAYPOD_CONFIG_PATH").map(PathBuf::from);
+    let cfg = match load_optional_config(config_path.as_deref())? {
+        Some((_, cfg)) => cfg,
+        None => ensure_default_local_workspace(None, None, None)?.1,
+    };
+    let ws = match workspace {
+        Some(id) => cfg
+            .get_workspace(id)
+            .ok_or_else(|| anyhow!("RelayPod workspace '{id}' not found"))?,
+        None => cfg
+            .active()
+            .ok_or_else(|| anyhow!("no RelayPod workspace configured"))?,
+    };
     WorktreeManager::for_workspace(ws)
 }
 
@@ -324,7 +333,12 @@ fn format_search_hits(hits: Vec<SearchHit>) -> Value {
     )
 }
 
-async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> Value {
+async fn handle_tool_call(
+    client: &RelayPodClient,
+    id: Value,
+    params: Value,
+    workspace: Option<&str>,
+) -> Value {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
         .get("arguments")
@@ -497,7 +511,7 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
             .await
             .and_then(|v| Ok(serde_json::to_value(v)?)),
         "worktree_status" => (|| -> Result<Value> {
-            let mgr = resolve_mcp_worktree_manager()?;
+            let mgr = resolve_mcp_worktree_manager(workspace)?;
             if let Some(thread_id) = args
                 .get("thread_id")
                 .and_then(|v| v.as_str())
@@ -516,7 +530,7 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
             };
             let handle = std::env::var("RELAYPOD_HANDLE").unwrap_or_else(|_| "agent".to_string());
             (|| -> Result<Value> {
-                let mgr = resolve_mcp_worktree_manager()?;
+                let mgr = resolve_mcp_worktree_manager(workspace)?;
                 let repo_path = resolve_mcp_repo_path(&args)?;
                 let wt = mgr.create(CreateWorktreeInput {
                     thread_id,
@@ -540,7 +554,7 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
                 .unwrap_or(true);
             let handle = std::env::var("RELAYPOD_HANDLE").unwrap_or_else(|_| "agent".to_string());
             (|| -> Result<Value> {
-                let mgr = resolve_mcp_worktree_manager()?;
+                let mgr = resolve_mcp_worktree_manager(workspace)?;
                 let repo_path = resolve_mcp_repo_path(&args)?;
                 let wt = mgr.handoff(
                     CreateWorktreeInput {
@@ -567,7 +581,7 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             (|| -> Result<Value> {
-                let mgr = resolve_mcp_worktree_manager()?;
+                let mgr = resolve_mcp_worktree_manager(workspace)?;
                 let removed = mgr.remove(
                     &id_or_thread,
                     RemoveWorktreeOptions {
@@ -622,6 +636,7 @@ mod tests {
             &client,
             json!(1),
             json!({ "name": "read_channel", "arguments": {} }),
+            None,
         )
         .await;
         assert_eq!(resp["error"]["code"], json!(-32602));
@@ -630,6 +645,7 @@ mod tests {
             &client,
             json!(2),
             json!({ "name": "post_message", "arguments": { "channel": "general", "body": "   " } }),
+            None,
         )
         .await;
         assert_eq!(resp["error"]["code"], json!(-32602));
@@ -638,6 +654,7 @@ mod tests {
             &client,
             json!(3),
             json!({ "name": "ack_unread", "arguments": { "unread_id": 123 } }),
+            None,
         )
         .await;
         assert_eq!(resp["error"]["code"], json!(-32602));
@@ -679,6 +696,7 @@ mod tests {
                 &client,
                 json!(1),
                 json!({ "name": "search_messages", "arguments": { "query": empty } }),
+                None,
             )
             .await;
             assert!(resp.get("error").is_none());
@@ -701,6 +719,7 @@ mod tests {
                 &client,
                 json!(2),
                 json!({ "name": "search_messages", "arguments": bad_args }),
+                None,
             )
             .await;
             assert_eq!(resp["error"]["code"], json!(-32602));
@@ -767,6 +786,7 @@ mod tests {
                 "name": "search_messages",
                 "arguments": { "query": "concurrent readers" }
             }),
+            None,
         )
         .await;
         assert!(search_resp.get("error").is_none());
@@ -808,6 +828,7 @@ mod tests {
                 "name": "read_thread",
                 "arguments": { "message_id": thread_id }
             }),
+            None,
         )
         .await;
         let thread: Value = serde_json::from_str(
@@ -827,6 +848,7 @@ mod tests {
                 "name": "search_messages",
                 "arguments": { "query": "nonexistent_term_xyz" }
             }),
+            None,
         )
         .await;
         let none_hits: Value =
@@ -853,6 +875,7 @@ mod tests {
                         "ack_unread_id": invalid_id,
                     },
                 }),
+                None,
             )
             .await;
             assert_eq!(resp["error"]["code"], json!(-32602));
@@ -866,6 +889,7 @@ mod tests {
             &client,
             json!(9),
             json!({ "name": "nonexistent", "arguments": {} }),
+            None,
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(true));
@@ -885,6 +909,7 @@ mod tests {
                         "after_message_id": invalid_id,
                     },
                 }),
+                None,
             )
             .await;
             assert_eq!(resp["error"]["code"], json!(-32602));

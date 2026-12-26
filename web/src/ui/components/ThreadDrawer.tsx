@@ -31,6 +31,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     activeWorkspace,
     runtimeSnapshots,
     worktrees,
+    refreshWorktrees,
     channelProjects,
     createWorktree,
     getWorktreeDiff,
@@ -75,6 +76,24 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         : null,
     [activeThreadId, worktrees],
   );
+
+  const hasThreadWorktree = threadWorktree !== null;
+  useEffect(() => {
+    if (!capabilities.worktrees || !activeThreadId || hasThreadWorktree) return;
+
+    // MCP runs outside the desktop process, so it cannot update this snapshot directly.
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      await refreshWorktrees();
+      if (!cancelled) timer = setTimeout(refresh, 3000);
+    };
+    void refresh();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeThreadId, capabilities.worktrees, hasThreadWorktree, refreshWorktrees]);
 
   const threadWorkers =
     activeThreadId && activeChannelId
