@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Archive,
-  Check,
   Hash,
   MessageSquare,
   ShieldAlert,
@@ -14,6 +13,7 @@ import {
 import { channelDraftKey, type Channel, type Identity } from "../api/index.js";
 import { agentHandleAction, appendMention } from "./agentHandle.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
+import { AcknowledgeButton } from "./components/AcknowledgeButton.js";
 import { AgentHandleMenu } from "./components/AgentHandleMenu.js";
 import { AgentModal } from "./components/AgentModal.js";
 import {
@@ -476,6 +476,7 @@ function RelayPodShell() {
                     );
                   }}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       setShowUnread(false);
@@ -500,17 +501,9 @@ function RelayPodShell() {
                         {item.reason}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void ackUnread(item.id);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                    >
-                      <Check className="h-3 w-3 text-emerald-400" />
-                      Ack
-                    </button>
+                    <AcknowledgeButton
+                      onAcknowledge={() => void ackUnread(item.id)}
+                    />
                   </div>
                   <MessageBody body={item.body} />
                 </div>
