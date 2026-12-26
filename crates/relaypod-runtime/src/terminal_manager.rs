@@ -634,11 +634,12 @@ PROMPT='%n@%m %~ %# '
             .unwrap();
 
         let init_dir_path = init_dir_path.expect("zsh should create an init dir");
+        let expected_histfile = home.join(".zsh_history");
         manager
             .write_input_base64(
                 &session.terminal_id,
                 &BASE64.encode(
-                    b"false\nprintf 'STATUS=%d RC=%s ZDOT=%s\\n' \"$?\" \"$RP_USER_RC_LOADED\" \"${ZDOTDIR:-unset}\"; exit\n",
+                    b"false\nprintf 'STATUS=%d RC=%s ZDOT=%s\\nHIST=%s\\n' \"$?\" \"$RP_USER_RC_LOADED\" \"${ZDOTDIR:-unset}\" \"${HISTFILE:-unset}\"; exit\n",
                 ),
             )
             .unwrap();
@@ -656,6 +657,24 @@ PROMPT='%n@%m %~ %# '
             output.contains("STATUS=1 RC=yes ZDOT=unset"),
             "expected exit status preservation, user .zshrc load, and restored ZDOTDIR, got:\n{output}"
         );
+        assert!(
+            !output.contains(&format!("HIST={}", init_dir_path.display())),
+            "HISTFILE must not point into the temporary wrapper dir, got:\n{output}"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                output.contains(&format!("HIST={}", expected_histfile.display())),
+                "expected macOS default HISTFILE to point to user home, got:\n{output}"
+            );
+            assert!(
+                expected_histfile.is_file(),
+                "expected zsh to persist history to {} after wrapper cleanup",
+                expected_histfile.display()
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = expected_histfile;
         assert!(
             !init_dir_path.exists(),
             "zsh init dir should be cleaned up once the shell exits"

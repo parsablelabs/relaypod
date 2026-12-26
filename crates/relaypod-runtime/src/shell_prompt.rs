@@ -30,12 +30,17 @@ ZDOTDIR=$__rp_wrapper_zdotdir
 unset __rp_wrapper_zdotdir
 "#;
 
-const ZSH_RC_WRAPPER: &str = r#"if [[ -n ${RELAYPOD_ORIG_ZDOTDIR+x} ]]; then
+const ZSH_RC_WRAPPER: &str = r#"__rp_wrapper_zdotdir=${ZDOTDIR:-}
+if [[ -n ${RELAYPOD_ORIG_ZDOTDIR+x} ]]; then
   ZDOTDIR=$RELAYPOD_ORIG_ZDOTDIR
 else
   unset ZDOTDIR
 fi
 unset RELAYPOD_ORIG_ZDOTDIR
+if [[ -n $__rp_wrapper_zdotdir && ${HISTFILE:-} == "${__rp_wrapper_zdotdir}/.zsh_history" ]]; then
+  HISTFILE="${ZDOTDIR:-${HOME:-}}/.zsh_history"
+fi
+unset __rp_wrapper_zdotdir
 if [[ -r "${ZDOTDIR:-${HOME:-}}/.zshrc" ]]; then
   source "${ZDOTDIR:-${HOME:-}}/.zshrc"
 fi
