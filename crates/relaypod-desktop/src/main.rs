@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diagnostics;
+mod worktree_shell;
 
 use relaypod_client::{
     add_remote_workspace, create_local_workspace, ensure_default_local_workspace, expand_tilde,
@@ -73,6 +74,15 @@ impl Drop for RunningLocalServer {
 struct DesktopHost {
     local_servers: tokio::sync::Mutex<BTreeMap<String, RunningLocalServer>>,
     runtime_manager: Mutex<MultiWorkspaceRuntimeManager>,
+    worktree_shells: Mutex<worktree_shell::WorktreeShells>,
+}
+
+impl Drop for DesktopHost {
+    fn drop(&mut self) {
+        if let Ok(shells) = self.worktree_shells.get_mut() {
+            shells.kill_all();
+        }
+    }
 }
 
 impl DesktopHost {
@@ -88,6 +98,7 @@ impl DesktopHost {
         Self {
             local_servers: tokio::sync::Mutex::new(BTreeMap::new()),
             runtime_manager: Mutex::new(manager),
+            worktree_shells: Mutex::default(),
         }
     }
 
@@ -550,6 +561,7 @@ async fn host_get_worktree_diff(
 
 #[tauri::command]
 async fn host_remove_worktree(
+    host: State<'_, Arc<DesktopHost>>,
     workspace_id: String,
     id_or_thread: String,
     force: bool,
@@ -557,29 +569,49 @@ async fn host_remove_worktree(
 ) -> Result<ManagedWorktree, String> {
     let ws = load_workspace_entry(&workspace_id)?;
     let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
-    mgr.remove(
-        &id_or_thread,
+    let mut shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;
+    let wt = mgr
+        .find_by_id_or_thread(&id_or_thread)
+        .ok_or_else(|| format!("Worktree '{id_or_thread}' not found"))?;
+    let terminal_id = worktree_shell::terminal_id(&wt.id);
+    if shells.terminals.is_alive(&terminal_id) {
+        return Err("Close the worktree terminal before removing the worktree.".into());
+    }
+    let removed = mgr.remove(
+        &wt.id,
         RemoveWorktreeOptions {
             force,
             delete_branch,
         },
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    shells.close(&terminal_id)?;
+    Ok(removed)
 }
 
 #[tauri::command]
 async fn host_prune_worktrees(
+    host: State<'_, Arc<DesktopHost>>,
     workspace_id: String,
     merged_only: bool,
     older_than_days: u32,
 ) -> Result<PruneWorktreesResult, String> {
     let ws = load_workspace_entry(&workspace_id)?;
     let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
-    mgr.prune(PruneWorktreesOptions {
-        merged_only,
-        older_than_days,
-    })
-    .map_err(|e| e.to_string())
+    let mut shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;
+    let result = mgr
+        .prune_where(
+            PruneWorktreesOptions {
+                merged_only,
+                older_than_days,
+            },
+            |wt| !shells.terminals.is_alive(&worktree_shell::terminal_id(&wt.id)),
+        )
+        .map_err(|e| e.to_string())?;
+    for id in &result.removed_ids {
+        shells.close(&worktree_shell::terminal_id(id))?;
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -750,11 +782,21 @@ fn main() {
             host_remove_worktree,
             host_prune_worktrees,
             host_open_worktree_in,
+            worktree_shell::host_list_worktree_shells,
+            worktree_shell::host_open_worktree_shell,
+            worktree_shell::host_worktree_shell_io,
             host_get_channel_projects,
             host_set_channel_project,
             host_inspect_directory_git,
             host_pick_directory,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RelayPod desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building RelayPod desktop application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Ok(mut shells) = app.state::<Arc<DesktopHost>>().worktree_shells.lock() {
+                    shells.kill_all();
+                }
+            }
+        });
 }

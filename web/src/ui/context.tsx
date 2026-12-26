@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
 import {
   type AddRemoteWorkspaceInput,
@@ -62,6 +63,11 @@ function buildAppLayer(): AppLayer {
         typeof window !== "undefined" ? window.localStorage : undefined,
       );
   return Layer.merge(WorkspaceApiLive, hostLayer);
+}
+
+interface WorktreeShell {
+  readonly workspaceId: string;
+  readonly session: TerminalSessionSummary;
 }
 
 export interface FocusedMessageTarget {
@@ -175,6 +181,8 @@ export interface RelayPodContextValue {
     readonly cols?: number;
     readonly rows?: number;
   }) => void;
+  readonly openWorktreeShell: (worktreeId: string, channelId: string) => Promise<void>;
+  readonly closeWorktreeShell: (terminalId: string) => Promise<void>;
   readonly switchTerminalToChat: (terminalId: string) => void;
   readonly openTerminalTab: (terminalId: string) => void;
   readonly setActiveTerminalId: (terminalId: string | null) => void;
@@ -240,9 +248,12 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   const [channelProjects, setChannelProjects] = useState<
     Readonly<Record<string, string>>
   >({});
-  const [terminalSessions, setTerminalSessions] = useState<
+  const [harnessTerminals, setTerminalSessions] = useState<
     ReadonlyArray<TerminalSessionSummary>
   >([]);
+  const [worktreeShells, setWorktreeShells] = useState<
+    Readonly<Record<string, WorktreeShell>>
+  >({});
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
   const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
   const [switchingTerminalIds, setSwitchingTerminalIds] = useState<Set<string>>(
@@ -335,6 +346,74 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [capabilities.agentRuntime, refreshRuntimeSnapshots]);
 
+  const workspaceId = activeWorkspace?.id;
+  const currentWorkspaceId = useRef(workspaceId);
+  currentWorkspaceId.current = workspaceId;
+
+  const terminalSessions = useMemo(
+    () => [
+      ...harnessTerminals,
+      ...Object.values(worktreeShells)
+        .filter((shell) => shell.workspaceId === workspaceId)
+        .map((shell) => shell.session),
+    ],
+    [harnessTerminals, worktreeShells, workspaceId],
+  );
+
+  useEffect(() => {
+    if (terminalSessions.length === 0) setTerminalPanelOpen(false);
+  }, [terminalSessions.length]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let hydrating = true;
+    const latestDuringHydration = new Map<string, TerminalSessionSummary>();
+
+    const output = listen<[string, string, boolean]>(
+      "worktree-shell-output",
+      ({ payload: [id, data, isSnapshot] }) => {
+        terminalOutputListenersRef.current.get(id)?.forEach((cb) => cb(data, isSnapshot));
+      },
+    );
+    const state = listen<TerminalSessionSummary>(
+      "worktree-shell-state",
+      ({ payload: session }) => {
+        if (cancelled) return;
+        const id = session.terminal_id;
+        if (hydrating) latestDuringHydration.set(id, session);
+        setWorktreeShells((prev) => {
+          const shell = prev[id];
+          return shell ? { ...prev, [id]: { ...shell, session } } : prev;
+        });
+      },
+    );
+
+    void Promise.all([output, state])
+      .then(() => invoke<WorktreeShell[]>("host_list_worktree_shells"))
+      .then((shells) => {
+        if (cancelled) return;
+        const restored = Object.fromEntries(shells.map((shell) => {
+          const id = shell.session.terminal_id;
+          return [id, { ...shell, session: latestDuringHydration.get(id) ?? shell.session }];
+        }));
+        setWorktreeShells((prev) => ({ ...restored, ...prev }));
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorBanner(String(err));
+      })
+      .finally(() => {
+        hydrating = false;
+        latestDuringHydration.clear();
+      });
+
+    return () => {
+      cancelled = true;
+      void output.then((unlisten) => unlisten(), () => {});
+      void state.then((unlisten) => unlisten(), () => {});
+    };
+  }, []);
+
   // Connect & hydrate whenever the active workspace endpoint changes
   useEffect(() => {
     setState(emptyWorkspaceStoreState());
@@ -418,7 +497,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
                   case "terminal.sessions_snapshot": {
                     setTerminalSessions(event.data);
                     setActiveTerminalId((prev) =>
-                      prev && event.data.some((t) => t.terminal_id === prev)
+                      prev && (prev.startsWith("worktree:") || event.data.some((t) => t.terminal_id === prev))
                         ? prev
                         : (event.data[0]?.terminal_id ?? null),
                     );
@@ -449,9 +528,6 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
                             ? (remaining[0]?.terminal_id ?? null)
                             : cur,
                         );
-                        if (remaining.length === 0) {
-                          setTerminalPanelOpen(false);
-                        }
                         return remaining;
                       });
                       setSwitchingTerminalIds((prev) => {
@@ -954,6 +1030,44 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [sendWs],
   );
 
+  const openWorktreeShell = useCallback(
+    async (worktreeId: string, channelId: string) => {
+      if (!workspaceId) throw new Error("No active workspace");
+      const session = await invoke<TerminalSessionSummary>("host_open_worktree_shell", {
+        workspaceId, worktreeId, channelId,
+      });
+      setWorktreeShells((prev) => ({
+        ...prev,
+        [session.terminal_id]: { workspaceId, session },
+      }));
+      if (currentWorkspaceId.current === workspaceId) {
+        setActiveTerminalId(session.terminal_id);
+        setTerminalPanelOpen(true);
+      }
+    },
+    [workspaceId],
+  );
+
+  const forgetWorktreeShells = useCallback((terminalIds: readonly string[]) => {
+    if (terminalIds.length === 0) return;
+    setWorktreeShells((prev) => {
+      const next = { ...prev };
+      for (const id of terminalIds) delete next[id];
+      return next;
+    });
+    setActiveTerminalId((prev) => prev && terminalIds.includes(prev) ? null : prev);
+  }, []);
+
+  const closeWorktreeShell = useCallback(async (terminalId: string) => {
+    try {
+      await invoke("host_worktree_shell_io", { terminalId, operation: { type: "close" } });
+    } catch (err) {
+      setErrorBanner(String(err));
+      return;
+    }
+    forgetWorktreeShells([terminalId]);
+  }, [forgetWorktreeShells]);
+
   const switchTerminalToChat = useCallback(
     (terminalId: string) => {
       setSwitchingTerminalIds((prev) => {
@@ -982,7 +1096,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       const existing = terminalSessions.find(
         (t) => t.terminal_id === terminalId,
       );
-      if (existing && !existing.alive) {
+      if (existing && !existing.alive && existing.harness !== "shell") {
         forkSessionToTerminal({
           channelId: existing.channel_id,
           threadId: existing.thread_id,
@@ -1002,6 +1116,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
 
   const attachTerminal = useCallback(
     (terminalId: string) => {
+      if (terminalId.startsWith("worktree:")) {
+        void invoke("host_worktree_shell_io", { terminalId, operation: { type: "buffer" } })
+          .catch((err) => setErrorBanner(String(err)));
+        return;
+      }
       wsSenderRef.current?.({
         type: "terminal_attach",
         terminal_id: terminalId,
@@ -1011,6 +1130,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   const detachTerminal = useCallback((terminalId: string) => {
+    if (terminalId.startsWith("worktree:")) return;
     wsSenderRef.current?.({
       type: "terminal_detach",
       terminal_id: terminalId,
@@ -1019,6 +1139,12 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
 
   const writeTerminal = useCallback(
     (terminalId: string, dataBase64: string) => {
+      if (terminalId.startsWith("worktree:")) {
+        void invoke("host_worktree_shell_io", {
+          terminalId, operation: { type: "input", data_base64: dataBase64 },
+        }).catch((err) => setErrorBanner(String(err)));
+        return;
+      }
       wsSenderRef.current?.({
         type: "terminal_input",
         terminal_id: terminalId,
@@ -1030,6 +1156,12 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
 
   const resizeTerminal = useCallback(
     (terminalId: string, cols: number, rows: number) => {
+      if (terminalId.startsWith("worktree:")) {
+        void invoke("host_worktree_shell_io", {
+          terminalId, operation: { type: "resize", cols, rows },
+        }).catch((err) => setErrorBanner(String(err)));
+        return;
+      }
       wsSenderRef.current?.({
         type: "terminal_resize",
         terminal_id: terminalId,
@@ -1184,10 +1316,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
           host.removeWorktree(wsId, idOrThread, opts),
         ),
       );
+      forgetWorktreeShells([`worktree:${removed.id}`]);
       await refreshWorktrees();
       return removed;
     },
-    [activeWorkspace?.id, refreshWorktrees, runtime],
+    [activeWorkspace?.id, forgetWorktreeShells, refreshWorktrees, runtime],
   );
 
   const pruneWorktrees = useCallback(
@@ -1202,10 +1335,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       const res = await runtime.runPromise(
         Effect.flatMap(HostApi, (host) => host.pruneWorktrees(wsId, opts)),
       );
+      forgetWorktreeShells(res.removed_ids.map((id) => `worktree:${id}`));
       await refreshWorktrees();
       return res;
     },
-    [activeWorkspace?.id, refreshWorktrees, runtime],
+    [activeWorkspace?.id, forgetWorktreeShells, refreshWorktrees, runtime],
   );
 
   const openWorktreeIn = useCallback(
@@ -1316,6 +1450,8 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       inspectDirectoryGit,
       pickDirectory,
       forkSessionToTerminal,
+      openWorktreeShell,
+      closeWorktreeShell,
       switchTerminalToChat,
       openTerminalTab,
       setActiveTerminalId,
@@ -1382,6 +1518,8 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       inspectDirectoryGit,
       pickDirectory,
       forkSessionToTerminal,
+      openWorktreeShell,
+      closeWorktreeShell,
       switchTerminalToChat,
       openTerminalTab,
       closeTerminalPanel,

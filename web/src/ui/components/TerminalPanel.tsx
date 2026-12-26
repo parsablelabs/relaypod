@@ -2,7 +2,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
-import { ChevronDown, Loader2, MessageSquare, Terminal } from "lucide-react";
+import { ChevronDown, Loader2, MessageSquare, Terminal, X } from "lucide-react";
 import { useRelayPod } from "../context.js";
 
 function base64ToUint8Array(b64: string): Uint8Array {
@@ -33,6 +33,7 @@ export function TerminalPanel() {
     openTerminalTab,
     closeTerminalPanel,
     switchTerminalToChat,
+    closeWorktreeShell,
     attachTerminal,
     detachTerminal,
     writeTerminal,
@@ -80,6 +81,9 @@ export function TerminalPanel() {
     [heightPx],
   );
 
+  const shellExitedRef = useRef(false);
+  shellExitedRef.current = activeSession?.harness === "shell" && !activeSession.alive;
+
   // Mount & wire xterm.js whenever the panel is open and activeSession changes
   useEffect(() => {
     if (!terminalPanelOpen || !activeSession || !containerRef.current) {
@@ -111,7 +115,7 @@ export function TerminalPanel() {
 
     let disposed = false;
 
-    // Subscribe to live WS terminal output & buffer snapshot events
+    // Subscribe to live output and buffer snapshots
     const unsubscribe = subscribeTerminalOutput(
       terminalId,
       (dataBase64, isSnapshot) => {
@@ -127,10 +131,11 @@ export function TerminalPanel() {
     attachTerminal(terminalId);
 
     // Notify host of initial dimensions
-    resizeTerminal(terminalId, term.cols, term.rows);
+    if (!shellExitedRef.current) resizeTerminal(terminalId, term.cols, term.rows);
 
-    // Forward keystrokes to PTY over WS
+    // Forward keystrokes to the active PTY
     const dataSub = term.onData((data) => {
+      if (shellExitedRef.current) return;
       writeTerminal(terminalId, stringToBase64(data));
     });
 
@@ -139,7 +144,7 @@ export function TerminalPanel() {
       if (disposed) return;
       try {
         fitAddon.fit();
-        resizeTerminal(terminalId, term.cols, term.rows);
+        if (!shellExitedRef.current) resizeTerminal(terminalId, term.cols, term.rows);
       } catch {
         // Ignore transient layout errors
       }
@@ -214,7 +219,7 @@ export function TerminalPanel() {
                   }`}
                 />
                 <Terminal className="h-3 w-3 text-emerald-400" />
-                <span>@{session.handle}</span>
+                <span>{session.harness === "shell" ? session.handle : `@${session.handle}`}</span>
                 <span className="font-mono text-[10px] text-zinc-500">
                   #{channelNameFor(session.channel_id)}
                 </span>
@@ -224,24 +229,36 @@ export function TerminalPanel() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            disabled={isSwitching}
-            onClick={() => void switchTerminalToChat(activeSession.terminal_id)}
-            title="Fork terminal session back to chat and post a delta summary"
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-500/15 px-2.5 py-1 text-xs font-medium text-blue-300 ring-1 ring-blue-500/30 transition-colors hover:bg-blue-500/25 disabled:opacity-50"
-          >
-            {isSwitching ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <MessageSquare className="h-3 w-3" />
-            )}
+          {activeSession.harness === "shell" ? (
+            <button
+              type="button"
+              title="Close worktree terminal"
+              aria-label="Close worktree terminal"
+              onClick={() => void closeWorktreeShell(activeSession.terminal_id)}
+              className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isSwitching}
+              onClick={() => void switchTerminalToChat(activeSession.terminal_id)}
+              title="Fork terminal session back to chat and post a delta summary"
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-500/15 px-2.5 py-1 text-xs font-medium text-blue-300 ring-1 ring-blue-500/30 transition-colors hover:bg-blue-500/25 disabled:opacity-50"
+            >
+              {isSwitching ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <MessageSquare className="h-3 w-3" />
+              )}
             <span>{isSwitching ? "Switching…" : "Switch to Chat"}</span>
-          </button>
+            </button>
+          )}
           <button
             type="button"
             onClick={closeTerminalPanel}
-            title="Hide terminal panel (keeps TUI session running)"
+            title="Hide terminal panel"
             className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
           >
             <ChevronDown className="h-4 w-4" />

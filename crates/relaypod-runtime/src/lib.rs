@@ -1249,13 +1249,12 @@ pub(crate) async fn watch_single_target(
             };
 
             let mut dispatch_target = current_target.clone();
-            let (resolved_wt, effective_cwd) = resolve_thread_cwd(
+            let (resolved_wt, mut effective_cwd) = resolve_thread_cwd(
                 &worker_worktrees,
                 &worker_channel_projects,
                 &item.channel_id,
                 item_thread_id,
             );
-            dispatch_target.cwd = Some(effective_cwd.to_string_lossy().into_owned());
             let _worktree_turn_lock = if let Some(ref wt) = resolved_wt {
                 if let Some(ref rep) = worker_reporter {
                     rep.push_log(format!(
@@ -1265,10 +1264,21 @@ pub(crate) async fn watch_single_target(
                         wt.worktree_path.display()
                     ));
                 }
-                Some(worker_worktrees.acquire_turn_lock(&wt.id).await)
+                let guard = worker_worktrees.acquire_turn_lock(&wt.id).await;
+                if wt.worktree_path.is_dir() {
+                    Some(guard)
+                } else {
+                    // A settle operation won the lock after this turn resolved its cwd.
+                    effective_cwd = worker_channel_projects
+                        .get(&item.channel_id)
+                        .cloned()
+                        .unwrap_or_else(|| worker_worktrees.worktrees_root().to_path_buf());
+                    None
+                }
             } else {
                 None
             };
+            dispatch_target.cwd = Some(effective_cwd.to_string_lossy().into_owned());
 
             let dispatch_env = DispatchEnv {
                 adapter,

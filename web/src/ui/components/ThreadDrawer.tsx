@@ -1,3 +1,4 @@
+import { Dialog } from "@base-ui/react/dialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   FileDiff,
@@ -5,7 +6,6 @@ import {
   GitBranch,
   MessageSquare,
   Terminal,
-  Trash2,
   X,
 } from "lucide-react";
 import { threadDraftKey, type WorktreeDiff } from "../../api/index.js";
@@ -35,6 +35,8 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     getWorktreeDiff,
     removeWorktree,
     openWorktreeIn,
+    openWorktreeShell,
+    terminalSessions,
     pickDirectory,
     state,
     activeChannelId,
@@ -59,6 +61,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     useState<MessageContextMenuState | null>(null);
   const [wtMenuOpen, setWtMenuOpen] = useState(false);
   const [wtDiff, setWtDiff] = useState<WorktreeDiff | null>(null);
+  const [confirmWorktreeId, setConfirmWorktreeId] = useState<string | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
   const [wtError, setWtError] = useState<string | null>(null);
 
@@ -243,19 +246,41 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     }
   };
 
-  const handleRemoveWt = async () => {
-    if (!threadWorktree) return;
-    const isDirty =
-      threadWorktree.dirty_files > 0 || threadWorktree.untracked_files > 0;
-    setWtError(null);
+  const handleOpenWorktreeShell = async () => {
+    if (!threadWorktree || !activeChannelId) return;
     setWtMenuOpen(false);
+    setWtError(null);
+    try {
+      await openWorktreeShell(threadWorktree.worktree.id, activeChannelId);
+    } catch (err) {
+      setWtError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const settleBlocked = threadWorkers.length > 0
+    ? "Wait for the active agent turn to finish before settling."
+    : terminalSessions.some((session) => session.thread_id === activeThreadId && session.alive)
+      ? "Close the active terminal session before settling."
+      : null;
+
+  const handleSettleWorktree = async () => {
+    if (!threadWorktree || wtBusy) return;
+    setConfirmWorktreeId(null);
+    if (settleBlocked) {
+      setWtError(settleBlocked);
+      return;
+    }
+    setWtError(null);
+    setWtBusy(true);
     try {
       await removeWorktree(threadWorktree.worktree.id, {
-        force: isDirty,
+        force: false,
         deleteBranch: false,
       });
     } catch (err) {
       setWtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWtBusy(false);
     }
   };
 
@@ -307,13 +332,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setWtMenuOpen(false);
-                        void openWorktreeIn(
-                          threadWorktree.worktree.worktree_path,
-                          "terminal",
-                        );
-                      }}
+                      onClick={() => void handleOpenWorktreeShell()}
                       className="flex items-center gap-2 rounded px-2 py-1 text-left text-zinc-200 hover:bg-zinc-800"
                     >
                       <Terminal className="h-3.5 w-3.5 text-zinc-400" />
@@ -333,28 +352,30 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
                       <Folder className="h-3.5 w-3.5 text-zinc-400" />
                       Open Folder
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveWt()}
-                      className="flex items-center gap-2 rounded px-2 py-1 text-left text-red-300 hover:bg-red-500/10"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Remove Worktree
-                    </button>
                   </div>
                 </div>
               )}
             </div>
           )}
-          {capabilities.worktrees && !threadWorktree && (
+          {capabilities.worktrees && (
             <button
               type="button"
               disabled={wtBusy}
-              onClick={() => void handleIsolateWorktree()}
+              onClick={() => {
+                if (!threadWorktree) {
+                  void handleIsolateWorktree();
+                  return;
+                }
+                setWtMenuOpen(false);
+                setWtError(settleBlocked);
+                if (!settleBlocked) setConfirmWorktreeId(threadWorktree.worktree.id);
+              }}
               className="flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-600 hover:text-zinc-100 disabled:opacity-50"
             >
               <GitBranch className="h-3 w-3 text-zinc-400" />
-              {wtBusy ? "Creating…" : "Isolate in Worktree"}
+              {threadWorktree
+                ? (wtBusy ? "Settling…" : "Settle Worktree")
+                : (wtBusy ? "Creating…" : "Isolate in Worktree")}
             </button>
           )}
         </div>
@@ -489,9 +510,37 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         </div>
       </div>
 
+      <Dialog.Root
+        open={confirmWorktreeId !== null && confirmWorktreeId === threadWorktree?.worktree.id}
+        onOpenChange={(open) => !open && setConfirmWorktreeId(null)}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/60" />
+          <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[min(440px,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-zinc-800 bg-zinc-900 p-5 text-zinc-100 shadow-xl">
+            <Dialog.Title className="text-sm font-semibold">Settle worktree?</Dialog.Title>
+            <Dialog.Description className="mt-2 text-sm text-zinc-300">
+              This removes the managed checkout and keeps the branch for local checkout.
+              Future turns use the channel’s working directory.
+            </Dialog.Description>
+            <div className="mt-4 flex justify-end gap-2 text-xs">
+              <Dialog.Close className="rounded-md px-3 py-2 text-zinc-300 hover:bg-zinc-800">
+                Cancel
+              </Dialog.Close>
+              <button
+                type="button"
+                onClick={() => void handleSettleWorktree()}
+                className="rounded-md bg-blue-600 px-3 py-2 font-medium hover:bg-blue-500"
+              >
+                Settle Worktree
+              </button>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       {wtError && (
         <div className="flex items-center justify-between border-t border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-200">
-          <span className="truncate">{wtError}</span>
+          <span className="break-words" role="alert">{wtError}</span>
           <button
             type="button"
             onClick={() => setWtError(null)}

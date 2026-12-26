@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{info, warn};
@@ -112,7 +112,6 @@ pub struct WorktreeManager {
     worktrees_root: PathBuf,
     branch_prefix: String,
     registry_lock: Arc<Mutex<()>>,
-    turn_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl WorktreeManager {
@@ -131,12 +130,12 @@ impl WorktreeManager {
             format!("{trimmed}/")
         };
 
+        let registry_lock = Self::registry_lock_for(&registry_path);
         Self {
             registry_path,
             worktrees_root,
             branch_prefix: normalized_prefix,
-            registry_lock: Arc::new(Mutex::new(())),
-            turn_locks: Arc::new(Mutex::new(HashMap::new())),
+            registry_lock,
         }
     }
 
@@ -158,16 +157,39 @@ impl WorktreeManager {
     /// Acquires an exclusive async turn lock for a given `worktree_id` so multiple agents
     /// collaborating in the same thread's worktree serialize their turns cleanly.
     pub async fn acquire_turn_lock(&self, worktree_id: &str) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut map = self
-                .turn_locks
-                .lock()
-                .expect("worktree turn locks poisoned");
-            map.entry(worktree_id.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
-        lock.lock_owned().await
+        Self::turn_lock(worktree_id).lock_owned().await
+    }
+
+    // Desktop commands and the in-process agent runtime load independent managers.
+    // Share turn locks by worktree ID so cleanup can detect an active turn.
+    fn turn_lock(worktree_id: &str) -> Arc<AsyncMutex<()>> {
+        static LOCKS: OnceLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("worktree turn locks poisoned");
+        if let Some(lock) = locks.get(worktree_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(worktree_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn registry_lock_for(path: &Path) -> Arc<Mutex<()>> {
+        static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("worktree registries lock poisoned");
+        if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+        lock
     }
 
     fn load_registry_unlocked(&self) -> RegistryFile {
@@ -477,11 +499,18 @@ impl WorktreeManager {
             .find_by_id_or_thread(id_or_thread)
             .ok_or_else(|| anyhow!("worktree '{id_or_thread}' not found"))?;
 
+        let _turn_guard = Self::turn_lock(&wt.id).try_lock_owned().map_err(|_| {
+            anyhow!(
+                "An agent is using worktree '{}'. Wait for the turn to finish.",
+                wt.branch
+            )
+        })?;
+
         if wt.worktree_path.exists() {
             let (dirty, untracked) = count_dirty_and_untracked(&wt.worktree_path);
             if !opts.force && (dirty > 0 || untracked > 0) {
                 return Err(anyhow!(
-                    "worktree '{}' has uncommitted changes ({dirty} modified, {untracked} untracked); pass force=true to remove anyway",
+                    "worktree '{}' has uncommitted changes ({dirty} modified, {untracked} untracked)",
                     wt.branch
                 ));
             }
@@ -523,6 +552,15 @@ impl WorktreeManager {
 
     /// Prunes orphaned registry entries and clean worktrees matching `opts`.
     pub fn prune(&self, opts: PruneWorktreesOptions) -> Result<PruneWorktreesResult> {
+        self.prune_where(opts, |_| true)
+    }
+
+    /// Prunes matching worktrees whose local resources are clear to remove.
+    pub fn prune_where(
+        &self,
+        opts: PruneWorktreesOptions,
+        can_remove: impl Fn(&ManagedWorktree) -> bool,
+    ) -> Result<PruneWorktreesResult> {
         let pruned_orphans = self.reconcile();
         let cutoff_ms = if opts.older_than_days > 0 {
             now_ms().saturating_sub(i64::from(opts.older_than_days) * 86_400_000)
@@ -537,7 +575,7 @@ impl WorktreeManager {
         };
 
         for status in statuses {
-            if status.worktree.last_used_at > cutoff_ms {
+            if status.worktree.last_used_at > cutoff_ms || !can_remove(&status.worktree) {
                 continue;
             }
             if opts.merged_only && !status.merged {
@@ -956,4 +994,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[tokio::test]
+    async fn settling_waits_for_active_turn_and_preserves_branch_for_checkout() {
+        let base = std::env::temp_dir().join(format!("rp-settle-test-{}", Uuid::new_v4()));
+        let repo = base.join("repo");
+        init_temp_git_repo(&repo);
+        let registry = base.join("worktrees.json");
+        let root = base.join("worktrees");
+        let runtime = WorktreeManager::new(registry.clone(), root.clone(), "rp/");
+        let desktop = WorktreeManager::new(registry, root, "rp/");
+        let wt = runtime
+            .create(CreateWorktreeInput {
+                thread_id: "settle-thread".into(),
+                repo_path: repo.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let turn = runtime.acquire_turn_lock(&wt.id).await;
+        let blocked = desktop
+            .remove(&wt.id, RemoveWorktreeOptions::default())
+            .unwrap_err();
+        assert!(blocked.to_string().contains("Wait for the turn"));
+        assert!(wt.worktree_path.is_dir());
+        drop(turn);
+
+        desktop
+            .remove(&wt.id, RemoveWorktreeOptions::default())
+            .unwrap();
+        assert!(!wt.worktree_path.exists());
+        assert!(runtime.attach_for_thread(&wt.thread_id, &repo).is_none());
+        run_git(&repo, &["checkout", &wt.branch]).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn prune_keeps_worktrees_excluded_by_the_caller() {
+        let base = std::env::temp_dir().join(format!("rp-prune-test-{}", Uuid::new_v4()));
+        let repo = base.join("repo");
+        init_temp_git_repo(&repo);
+        let mgr = WorktreeManager::new(base.join("worktrees.json"), base.join("worktrees"), "rp/");
+        let first = mgr
+            .create(CreateWorktreeInput {
+                thread_id: "active-shell".into(),
+                repo_path: repo.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let second = mgr
+            .create(CreateWorktreeInput {
+                thread_id: "inactive-shell".into(),
+                repo_path: repo,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let result = mgr
+            .prune_where(PruneWorktreesOptions::default(), |wt| wt.id != first.id)
+            .unwrap();
+
+        assert_eq!(result.removed_ids, vec![second.id]);
+        assert!(first.worktree_path.is_dir());
+        assert!(!second.worktree_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
