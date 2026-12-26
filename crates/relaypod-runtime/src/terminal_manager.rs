@@ -432,7 +432,7 @@ impl TerminalManager {
                 .remove(terminal_id)
                 .ok_or_else(|| format!("terminal session '{terminal_id}' not found"))?
         };
-        let _ = removed.child.kill();
+        terminate(&mut *removed.child);
         Ok((removed.meta, removed.spawned_at))
     }
 
@@ -445,7 +445,19 @@ impl TerminalManager {
             std::mem::take(&mut *guard).into_values().collect()
         };
         for mut term in all {
-            let _ = term.child.kill();
+            terminate(&mut *term.child);
+        }
+    }
+}
+
+fn terminate(child: &mut dyn portable_pty::Child) {
+    match child.kill() {
+        Ok(()) => {
+            let _ = child.wait();
+        }
+        Err(_) => {
+            // A child that already exited may no longer accept signals.
+            let _ = child.try_wait();
         }
     }
 }

@@ -74,7 +74,7 @@ impl Drop for RunningLocalServer {
 struct DesktopHost {
     local_servers: tokio::sync::Mutex<BTreeMap<String, RunningLocalServer>>,
     runtime_manager: Mutex<MultiWorkspaceRuntimeManager>,
-    worktree_shells: Mutex<relaypod_runtime::terminal_manager::TerminalManager>,
+    worktree_shells: Mutex<worktree_shell::WorktreeShells>,
 }
 
 impl Drop for DesktopHost {
@@ -569,12 +569,12 @@ async fn host_remove_worktree(
 ) -> Result<ManagedWorktree, String> {
     let ws = load_workspace_entry(&workspace_id)?;
     let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
-    let shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;
+    let mut shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;
     let wt = mgr
         .find_by_id_or_thread(&id_or_thread)
         .ok_or_else(|| format!("Worktree '{id_or_thread}' not found"))?;
     let terminal_id = worktree_shell::terminal_id(&wt.id);
-    if shells.is_alive(&terminal_id) {
+    if shells.terminals.is_alive(&terminal_id) {
         return Err("Close the worktree terminal before removing the worktree.".into());
     }
     let removed = mgr.remove(
@@ -585,23 +585,33 @@ async fn host_remove_worktree(
         },
     )
     .map_err(|e| e.to_string())?;
-    let _ = shells.take_for_switch_to_chat(&terminal_id);
+    shells.close(&terminal_id)?;
     Ok(removed)
 }
 
 #[tauri::command]
 async fn host_prune_worktrees(
+    host: State<'_, Arc<DesktopHost>>,
     workspace_id: String,
     merged_only: bool,
     older_than_days: u32,
 ) -> Result<PruneWorktreesResult, String> {
     let ws = load_workspace_entry(&workspace_id)?;
     let mgr = WorktreeManager::for_workspace(&ws).map_err(|e| e.to_string())?;
-    mgr.prune(PruneWorktreesOptions {
-        merged_only,
-        older_than_days,
-    })
-    .map_err(|e| e.to_string())
+    let mut shells = host.worktree_shells.lock().map_err(|e| e.to_string())?;
+    let result = mgr
+        .prune_where(
+            PruneWorktreesOptions {
+                merged_only,
+                older_than_days,
+            },
+            |wt| !shells.terminals.is_alive(&worktree_shell::terminal_id(&wt.id)),
+        )
+        .map_err(|e| e.to_string())?;
+    for id in &result.removed_ids {
+        shells.close(&worktree_shell::terminal_id(id))?;
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -772,6 +782,7 @@ fn main() {
             host_remove_worktree,
             host_prune_worktrees,
             host_open_worktree_in,
+            worktree_shell::host_list_worktree_shells,
             worktree_shell::host_open_worktree_shell,
             worktree_shell::host_worktree_shell_io,
             host_get_channel_projects,
@@ -779,6 +790,13 @@ fn main() {
             host_inspect_directory_git,
             host_pick_directory,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RelayPod desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building RelayPod desktop application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Ok(mut shells) = app.state::<Arc<DesktopHost>>().worktree_shells.lock() {
+                    shells.kill_all();
+                }
+            }
+        });
 }

@@ -81,7 +81,8 @@ export function TerminalPanel() {
     [heightPx],
   );
 
-  const shellExited = activeSession?.harness === "shell" && !activeSession.alive;
+  const shellExitedRef = useRef(false);
+  shellExitedRef.current = activeSession?.harness === "shell" && !activeSession.alive;
 
   // Mount & wire xterm.js whenever the panel is open and activeSession changes
   useEffect(() => {
@@ -130,11 +131,11 @@ export function TerminalPanel() {
     attachTerminal(terminalId);
 
     // Notify host of initial dimensions
-    resizeTerminal(terminalId, term.cols, term.rows);
+    if (!shellExitedRef.current) resizeTerminal(terminalId, term.cols, term.rows);
 
     // Forward keystrokes to the active PTY
     const dataSub = term.onData((data) => {
-      if (shellExited) return;
+      if (shellExitedRef.current) return;
       writeTerminal(terminalId, stringToBase64(data));
     });
 
@@ -143,7 +144,7 @@ export function TerminalPanel() {
       if (disposed) return;
       try {
         fitAddon.fit();
-        resizeTerminal(terminalId, term.cols, term.rows);
+        if (!shellExitedRef.current) resizeTerminal(terminalId, term.cols, term.rows);
       } catch {
         // Ignore transient layout errors
       }
@@ -163,7 +164,6 @@ export function TerminalPanel() {
   }, [
     terminalPanelOpen,
     activeSession?.terminal_id,
-    shellExited,
     attachTerminal,
     detachTerminal,
     resizeTerminal,

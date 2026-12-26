@@ -65,6 +65,11 @@ function buildAppLayer(): AppLayer {
   return Layer.merge(WorkspaceApiLive, hostLayer);
 }
 
+interface WorktreeShell {
+  readonly workspaceId: string;
+  readonly session: TerminalSessionSummary;
+}
+
 export interface FocusedMessageTarget {
   readonly channelId: string;
   readonly threadId: string;
@@ -247,7 +252,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     ReadonlyArray<TerminalSessionSummary>
   >([]);
   const [worktreeShells, setWorktreeShells] = useState<
-    Readonly<Record<string, { workspaceId: string; session: TerminalSessionSummary }>>
+    Readonly<Record<string, WorktreeShell>>
   >({});
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
   const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
@@ -356,20 +361,56 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   useEffect(() => {
+    if (terminalSessions.length === 0) setTerminalPanelOpen(false);
+  }, [terminalSessions.length]);
+
+  useEffect(() => {
     if (!isTauriRuntime()) return;
-    const output = listen<[string, string, boolean]>("worktree-shell-output", ({ payload }) => {
-      const [id, data, isSnapshot] = payload;
-      terminalOutputListenersRef.current.get(id)?.forEach((cb) => cb(data, isSnapshot));
-    });
-    const state = listen<TerminalSessionSummary>("worktree-shell-state", ({ payload: session }) => {
-      setWorktreeShells((prev) => {
-        const shell = prev[session.terminal_id];
-        return shell ? { ...prev, [session.terminal_id]: { ...shell, session } } : prev;
+    let cancelled = false;
+    let hydrating = true;
+    const latestDuringHydration = new Map<string, TerminalSessionSummary>();
+
+    const output = listen<[string, string, boolean]>(
+      "worktree-shell-output",
+      ({ payload: [id, data, isSnapshot] }) => {
+        terminalOutputListenersRef.current.get(id)?.forEach((cb) => cb(data, isSnapshot));
+      },
+    );
+    const state = listen<TerminalSessionSummary>(
+      "worktree-shell-state",
+      ({ payload: session }) => {
+        if (cancelled) return;
+        const id = session.terminal_id;
+        if (hydrating) latestDuringHydration.set(id, session);
+        setWorktreeShells((prev) => {
+          const shell = prev[id];
+          return shell ? { ...prev, [id]: { ...shell, session } } : prev;
+        });
+      },
+    );
+
+    void Promise.all([output, state])
+      .then(() => invoke<WorktreeShell[]>("host_list_worktree_shells"))
+      .then((shells) => {
+        if (cancelled) return;
+        const restored = Object.fromEntries(shells.map((shell) => {
+          const id = shell.session.terminal_id;
+          return [id, { ...shell, session: latestDuringHydration.get(id) ?? shell.session }];
+        }));
+        setWorktreeShells((prev) => ({ ...restored, ...prev }));
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorBanner(String(err));
+      })
+      .finally(() => {
+        hydrating = false;
+        latestDuringHydration.clear();
       });
-    });
+
     return () => {
-      void output.then((unlisten) => unlisten());
-      void state.then((unlisten) => unlisten());
+      cancelled = true;
+      void output.then((unlisten) => unlisten(), () => {});
+      void state.then((unlisten) => unlisten(), () => {});
     };
   }, []);
 
@@ -1007,6 +1048,16 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [workspaceId],
   );
 
+  const forgetWorktreeShells = useCallback((terminalIds: readonly string[]) => {
+    if (terminalIds.length === 0) return;
+    setWorktreeShells((prev) => {
+      const next = { ...prev };
+      for (const id of terminalIds) delete next[id];
+      return next;
+    });
+    setActiveTerminalId((prev) => prev && terminalIds.includes(prev) ? null : prev);
+  }, []);
+
   const closeWorktreeShell = useCallback(async (terminalId: string) => {
     try {
       await invoke("host_worktree_shell_io", { terminalId, operation: { type: "close" } });
@@ -1014,13 +1065,8 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       setErrorBanner(String(err));
       return;
     }
-    setWorktreeShells((prev) => {
-      const next = { ...prev };
-      delete next[terminalId];
-      return next;
-    });
-    setActiveTerminalId((prev) => prev === terminalId ? null : prev);
-  }, []);
+    forgetWorktreeShells([terminalId]);
+  }, [forgetWorktreeShells]);
 
   const switchTerminalToChat = useCallback(
     (terminalId: string) => {
@@ -1270,17 +1316,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
           host.removeWorktree(wsId, idOrThread, opts),
         ),
       );
-      const terminalId = `worktree:${removed.id}`;
-      setWorktreeShells((prev) => {
-        if (!prev[terminalId]) return prev;
-        const next = { ...prev };
-        delete next[terminalId];
-        return next;
-      });
+      forgetWorktreeShells([`worktree:${removed.id}`]);
       await refreshWorktrees();
       return removed;
     },
-    [activeWorkspace?.id, refreshWorktrees, runtime],
+    [activeWorkspace?.id, forgetWorktreeShells, refreshWorktrees, runtime],
   );
 
   const pruneWorktrees = useCallback(
@@ -1295,10 +1335,11 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       const res = await runtime.runPromise(
         Effect.flatMap(HostApi, (host) => host.pruneWorktrees(wsId, opts)),
       );
+      forgetWorktreeShells(res.removed_ids.map((id) => `worktree:${id}`));
       await refreshWorktrees();
       return res;
     },
-    [activeWorkspace?.id, refreshWorktrees, runtime],
+    [activeWorkspace?.id, forgetWorktreeShells, refreshWorktrees, runtime],
   );
 
   const openWorktreeIn = useCallback(

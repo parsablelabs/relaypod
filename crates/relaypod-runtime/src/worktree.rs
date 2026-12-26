@@ -552,6 +552,15 @@ impl WorktreeManager {
 
     /// Prunes orphaned registry entries and clean worktrees matching `opts`.
     pub fn prune(&self, opts: PruneWorktreesOptions) -> Result<PruneWorktreesResult> {
+        self.prune_where(opts, |_| true)
+    }
+
+    /// Prunes matching worktrees whose local resources are clear to remove.
+    pub fn prune_where(
+        &self,
+        opts: PruneWorktreesOptions,
+        can_remove: impl Fn(&ManagedWorktree) -> bool,
+    ) -> Result<PruneWorktreesResult> {
         let pruned_orphans = self.reconcile();
         let cutoff_ms = if opts.older_than_days > 0 {
             now_ms().saturating_sub(i64::from(opts.older_than_days) * 86_400_000)
@@ -566,7 +575,7 @@ impl WorktreeManager {
         };
 
         for status in statuses {
-            if status.worktree.last_used_at > cutoff_ms {
+            if status.worktree.last_used_at > cutoff_ms || !can_remove(&status.worktree) {
                 continue;
             }
             if opts.merged_only && !status.merged {
@@ -1019,4 +1028,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn prune_keeps_worktrees_excluded_by_the_caller() {
+        let base = std::env::temp_dir().join(format!("rp-prune-test-{}", Uuid::new_v4()));
+        let repo = base.join("repo");
+        init_temp_git_repo(&repo);
+        let mgr = WorktreeManager::new(base.join("worktrees.json"), base.join("worktrees"), "rp/");
+        let first = mgr
+            .create(CreateWorktreeInput {
+                thread_id: "active-shell".into(),
+                repo_path: repo.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let second = mgr
+            .create(CreateWorktreeInput {
+                thread_id: "inactive-shell".into(),
+                repo_path: repo,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let result = mgr
+            .prune_where(PruneWorktreesOptions::default(), |wt| wt.id != first.id)
+            .unwrap();
+
+        assert_eq!(result.removed_ids, vec![second.id]);
+        assert!(first.worktree_path.is_dir());
+        assert!(!second.worktree_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
