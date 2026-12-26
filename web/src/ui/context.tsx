@@ -127,6 +127,7 @@ export interface RelayPodContextValue {
   ) => Promise<void>;
   readonly deleteMessage: (messageId: string) => Promise<void>;
   readonly ackUnread: (unreadId: string) => Promise<void>;
+  readonly ackUnreadBatch: (unreadIds: ReadonlyArray<string>) => Promise<void>;
   readonly unackMessage: (messageId: string) => Promise<void>;
   readonly resolveApproval: (
     requestId: string,
@@ -836,6 +837,25 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [activeEndpoint, runEffect],
   );
 
+  const ackUnreadBatch = useCallback(
+    async (unreadIds: ReadonlyArray<string>) => {
+      if (!activeEndpoint) return;
+      const failures = await runEffect(
+        Effect.flatMap(WorkspaceApi, (api) =>
+          api.ackUnreadBatch(activeEndpoint, unreadIds),
+        ),
+      );
+      const [firstFailure] = failures;
+      if (firstFailure) {
+        const noun = failures.length === 1 ? "message" : "messages";
+        setErrorBanner(
+          `Could not acknowledge ${failures.length} ${noun}. ${firstFailure.message}`,
+        );
+      }
+    },
+    [activeEndpoint, runEffect],
+  );
+
   const unackMessage = useCallback(
     async (messageId: string) => {
       if (!activeEndpoint) return;
@@ -1276,6 +1296,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       sendMessage,
       deleteMessage,
       ackUnread,
+      ackUnreadBatch,
       unackMessage,
       resolveApproval,
       updateDraft,
@@ -1341,6 +1362,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       sendMessage,
       deleteMessage,
       ackUnread,
+      ackUnreadBatch,
       unackMessage,
       resolveApproval,
       updateDraft,

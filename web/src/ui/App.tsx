@@ -55,12 +55,14 @@ function RelayPodShell() {
     sendMessage,
     deleteMessage,
     ackUnread,
+    ackUnreadBatch,
     resolveApproval,
     updateDraft,
     stopRuntimeAgent,
   } = useRelayPod();
 
   const [showUnread, setShowUnread] = useState(false);
+  const [isAcknowledgingAll, setIsAcknowledgingAll] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
   const [showAgentModal, setShowAgentModal] = useState(false);
@@ -119,8 +121,8 @@ function RelayPodShell() {
   const messages = activeChannelId
     ? (state.messagesByChannel[activeChannelId] ?? [])
     : [];
-  const unreadMessageIds = useMemo(
-    () => new Set(state.unread.map((u) => u.message_id)),
+  const unreadThreadIds = useMemo(
+    () => new Set(state.unread.map((item) => item.parent_id ?? item.message_id)),
     [state.unread],
   );
   const draftKey = activeChannelId ? channelDraftKey(activeChannelId) : "";
@@ -207,6 +209,15 @@ function RelayPodShell() {
     setShowUnread(false);
   };
 
+  const handleAckAll = async () => {
+    setIsAcknowledgingAll(true);
+    try {
+      await ackUnreadBatch(state.unread.map((item) => item.id));
+    } finally {
+      setIsAcknowledgingAll(false);
+    }
+  };
+
   const handleConfirmDeleteChannel = async () => {
     if (!deletingChannel || isDeletingChannel) return;
     setIsDeletingChannel(true);
@@ -278,6 +289,16 @@ function RelayPodShell() {
               </h1>
             )}
           </div>
+          {showUnread && (
+            <button
+              type="button"
+              onClick={() => void handleAckAll()}
+              disabled={isAcknowledgingAll || state.unread.length === 0}
+              className="rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+            >
+              {isAcknowledgingAll ? "Acknowledging…" : "Ack All"}
+            </button>
+          )}
         </header>
 
         {/* Error Banner */}
@@ -463,7 +484,7 @@ function RelayPodShell() {
             )
           ) : (
             messages.map((msg) => {
-              const isUnread = unreadMessageIds.has(msg.id);
+              const isUnread = unreadThreadIds.has(msg.id);
               return (
               <article
                 key={msg.id}
@@ -501,7 +522,10 @@ function RelayPodShell() {
                       })}
                     </span>
                     {isUnread && (
-                      <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
+                      <span
+                        title="Thread has unacknowledged messages"
+                        className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-300"
+                      >
                         Un-acked
                       </span>
                     )}

@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Schedule, Schema, Stream } from "effect";
+import { Context, Effect, Either, Layer, Schedule, Schema, Stream } from "effect";
 import {
   ApiError,
   AuthError,
@@ -148,6 +148,10 @@ export interface WorkspaceApiService {
     endpoint: WorkspaceEndpoint,
     unreadId: string,
   ) => Effect.Effect<void, WorkspaceApiError>;
+  readonly ackUnreadBatch: (
+    endpoint: WorkspaceEndpoint,
+    unreadIds: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<WorkspaceApiError>>;
   readonly resolveApproval: (
     endpoint: WorkspaceEndpoint,
     requestId: string,
@@ -440,6 +444,9 @@ export function makeWorkspaceApi(
       });
     });
 
+  const ackUnread = (ep: WorkspaceEndpoint, unreadId: string) =>
+    requestVoid(ep, "POST", ["api", "unread", unreadId, "ack"]);
+
   return {
     me: (ep) => requestJson(ep, "GET", ["api", "me"], IdentitySchema),
     getInstructions: (ep) =>
@@ -528,8 +535,22 @@ export function makeWorkspaceApi(
       }),
     listUnread: (ep) =>
       requestJson(ep, "GET", ["api", "unread"], Schema.Array(UnreadItemSchema)),
-    ackUnread: (ep, unreadId) =>
-      requestVoid(ep, "POST", ["api", "unread", unreadId, "ack"]),
+    ackUnread,
+    ackUnreadBatch: (ep, unreadIds) =>
+      Effect.forEach(unreadIds, (id) => Effect.either(ackUnread(ep, id)), {
+        concurrency: 4,
+      }).pipe(
+        Effect.map((results) =>
+          results.flatMap((result) => {
+            if (Either.isRight(result)) return [];
+            const error = result.left;
+            // The item may have been acknowledged or deleted since the click.
+            return error._tag === "ApiError" && error.status === 404
+              ? []
+              : [error];
+          }),
+        ),
+      ),
     resolveApproval: (ep, requestId, decision) =>
       requestVoid(ep, "POST", ["api", "approvals", requestId, "resolve"], {
         decision,

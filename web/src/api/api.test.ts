@@ -116,6 +116,38 @@ describe("WorkspaceApi (Effect HTTP client)", () => {
     expect(buildWsUrl("https://relay.example.com")).toBe("wss://relay.example.com/api/ws");
   });
 
+  it("acknowledges only the selected queue items and continues after failures", async () => {
+    const requestedIds: string[] = [];
+    const pendingIds = new Set(["failed", "already-acked", "other-channel"]);
+    const api = makeWorkspaceApi(async (input, init) => {
+      expect(init?.method).toBe("POST");
+      const match = new URL(String(input)).pathname.match(/^\/api\/unread\/([^/]+)\/ack$/);
+      expect(match).not.toBeNull();
+      const id = match![1]!;
+      requestedIds.push(id);
+      if (id === "failed") {
+        pendingIds.add("new-arrival");
+        return new Response("Server unavailable", { status: 503 });
+      }
+      if (id === "already-acked") {
+        pendingIds.delete(id);
+        return new Response(null, { status: 404 });
+      }
+      pendingIds.delete(id);
+      return new Response(null, { status: 204 });
+    });
+    const failures = await Effect.runPromise(
+      api.ackUnreadBatch(
+        { url: "https://relay.example.com", token: "rp_test" },
+        [...pendingIds],
+      ),
+    );
+
+    expect(requestedIds.sort()).toEqual(["already-acked", "failed", "other-channel"]);
+    expect([...pendingIds]).toEqual(["failed", "new-arrival"]);
+    expect(failures).toMatchObject([{ status: 503, message: "Server unavailable" }]);
+  });
+
   it("decodes valid responses and maps 401 to typed AuthError", async () => {
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
