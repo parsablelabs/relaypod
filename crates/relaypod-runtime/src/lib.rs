@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod exec_adapter;
 pub mod rpc_client;
+mod shell_prompt;
 pub mod supervisor;
 pub mod terminal_fork;
 pub mod terminal_manager;

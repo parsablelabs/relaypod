@@ -8,10 +8,21 @@ use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::shell_prompt::{
+    build_worktree_shell_launch, resolve_default_shell, EnvOp, ShellInitDir, ShellLaunch,
+};
 use crate::supervisor::resolved_subprocess_path;
-use crate::terminal_fork::{build_terminal_fork_command, TerminalForkSpec};
+use crate::terminal_fork::build_terminal_fork_command;
 
 const MAX_BUFFER_BYTES: usize = 128 * 1024;
+
+struct PtyCommandSpec {
+    program: String,
+    args: Vec<String>,
+    env_ops: Vec<EnvOp>,
+    terminal_session_id: Option<String>,
+    init_dir: Option<ShellInitDir>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeTerminalMeta {
@@ -30,6 +41,7 @@ struct RunningTerminal {
     buffer: Arc<Mutex<Vec<u8>>>,
     spawned_at: SystemTime,
     output: mpsc::UnboundedSender<WsClientMessage>,
+    init_dir: Option<ShellInitDir>,
 }
 
 /// Manages live PTY terminal sessions hosted by `relaypod-runtime` and streamed
@@ -92,7 +104,7 @@ impl TerminalManager {
             rows,
             ws_out_tx,
             |source_session_id, cwd| {
-                build_terminal_fork_command(
+                let spec = build_terminal_fork_command(
                     &harness,
                     source_session_id,
                     cwd,
@@ -100,7 +112,14 @@ impl TerminalManager {
                     effort,
                     extra_args.as_deref(),
                 )
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string())?;
+                Ok(PtyCommandSpec {
+                    program: spec.program,
+                    args: spec.args,
+                    env_ops: Vec::new(),
+                    terminal_session_id: spec.terminal_session_id,
+                    init_dir: None,
+                })
             },
         )
     }
@@ -112,6 +131,22 @@ impl TerminalManager {
         thread_id: String,
         cwd: String,
         output: mpsc::UnboundedSender<WsClientMessage>,
+    ) -> Result<TerminalSessionSummary, String> {
+        let program = resolve_default_shell();
+        let orig_zdotdir = std::env::var("ZDOTDIR").ok();
+        self.open_shell_with_launch(terminal_id, channel_id, thread_id, cwd, output, move || {
+            build_worktree_shell_launch(program, orig_zdotdir.as_deref())
+        })
+    }
+
+    fn open_shell_with_launch(
+        &self,
+        terminal_id: String,
+        channel_id: String,
+        thread_id: String,
+        cwd: String,
+        output: mpsc::UnboundedSender<WsClientMessage>,
+        build_launch: impl FnOnce() -> Result<ShellLaunch, String>,
     ) -> Result<TerminalSessionSummary, String> {
         let (session, _) = self.open(
             terminal_id,
@@ -127,18 +162,13 @@ impl TerminalManager {
             28,
             output,
             |_, _| {
-                let (variable, fallback) = if cfg!(windows) {
-                    ("COMSPEC", "cmd.exe")
-                } else {
-                    ("SHELL", "/bin/sh")
-                };
-                Ok(TerminalForkSpec {
-                    program: std::env::var(variable)
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| fallback.to_string()),
-                    args: Vec::new(),
+                let launch = build_launch()?;
+                Ok(PtyCommandSpec {
+                    program: launch.program,
+                    args: launch.args,
+                    env_ops: launch.env_ops,
                     terminal_session_id: None,
+                    init_dir: launch.init_dir,
                 })
             },
         )?;
@@ -168,7 +198,7 @@ impl TerminalManager {
         cols: u16,
         rows: u16,
         ws_out_tx: mpsc::UnboundedSender<WsClientMessage>,
-        build_command: impl FnOnce(Option<&str>, &str) -> Result<TerminalForkSpec, String>,
+        build_command: impl FnOnce(Option<&str>, &str) -> Result<PtyCommandSpec, String>,
     ) -> Result<(TerminalSessionSummary, Option<String>), String> {
         // If a live terminal already exists for this terminal_id, return it + current buffer.
         // If an exited terminal exists for this terminal_id, carry forward its latest session ID
@@ -232,6 +262,12 @@ impl TerminalManager {
         if let Some(path) = resolved_subprocess_path() {
             cmd.env("PATH", path);
         }
+        for op in &spec.env_ops {
+            match op {
+                EnvOp::Set { key, value } => cmd.env(key, value),
+                EnvOp::Remove { key } => cmd.env_remove(key),
+            }
+        }
 
         let spawned_at = SystemTime::now();
         let child = pair
@@ -276,6 +312,7 @@ impl TerminalManager {
             buffer: Arc::clone(&buffer),
             spawned_at,
             output: ws_out_tx.clone(),
+            init_dir: spec.init_dir,
         };
 
         {
@@ -334,6 +371,7 @@ impl TerminalManager {
                 {
                     let _ = term.child.try_wait();
                     term.meta.summary.alive = false;
+                    term.init_dir = None;
                     Some(term.meta.summary.clone())
                 } else {
                     None
@@ -465,7 +503,62 @@ fn terminate(child: &mut dyn portable_pty::Child) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::time::Duration;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init_git_branch(dir: &Path, branch: &str) {
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init should run");
+        assert!(status.success(), "git init failed");
+        let status = Command::new("git")
+            .args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+            .current_dir(dir)
+            .status()
+            .expect("git symbolic-ref should run");
+        assert!(status.success(), "git symbolic-ref failed");
+    }
+
+    async fn wait_for_shell_output(
+        manager: &TerminalManager,
+        terminal_id: &str,
+        rx: &mut mpsc::UnboundedReceiver<WsClientMessage>,
+    ) -> String {
+        let output = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, WsClientMessage::TerminalState { .. }) {
+                    return manager.read_buffer_base64(terminal_id).unwrap();
+                }
+            }
+            panic!("shell disconnected without an exit event");
+        })
+        .await;
+        let decoded = BASE64.decode(output.expect("shell did not exit")).unwrap();
+        String::from_utf8_lossy(&decoded).into_owned()
+    }
 
     #[tokio::test]
     async fn worktree_shell_starts_in_requested_directory_and_replays_output() {
@@ -485,17 +578,162 @@ mod tests {
             .write_input_base64(&session.terminal_id, &BASE64.encode(b"pwd; exit\n"))
             .unwrap();
 
-        let output = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(event) = rx.recv().await {
-                if matches!(event, WsClientMessage::TerminalState { .. }) {
-                    return manager.read_buffer_base64(&session.terminal_id).unwrap();
-                }
-            }
-            panic!("shell disconnected without an exit event");
-        })
-        .await;
+        let output = wait_for_shell_output(&manager, &session.terminal_id, &mut rx).await;
         manager.kill_all();
-        let decoded = BASE64.decode(output.expect("shell did not exit")).unwrap();
-        assert!(String::from_utf8_lossy(&decoded).contains(cwd.to_str().unwrap()));
+        assert!(output.contains(cwd.to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn zsh_worktree_shell_omits_path_keeps_branch_and_loads_user_rc() {
+        if !Path::new("/bin/zsh").is_file() {
+            return;
+        }
+        let root = TestDir::new("rp-zsh-prompt");
+        let home = root.path().join("home");
+        let worktree = root
+            .path()
+            .join("worktrees")
+            .join("relaypod")
+            .join("01maqjma-very-long-worktree-slug");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        init_git_branch(&worktree, "rp/01maqjma/short-prompt-test");
+
+        std::fs::write(
+            home.join(".zshrc"),
+            "\
+export RP_USER_RC_LOADED=yes
+__user_precmd() { PROMPT='%n@%m %~ %# '; RPROMPT='%~'; }
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __user_precmd
+PROMPT='%n@%m %~ %# '
+",
+        )
+        .unwrap();
+
+        let manager = TerminalManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut init_dir_path = None;
+        let session = manager
+            .open_shell_with_launch(
+                "worktree:zsh-test".into(),
+                "channel".into(),
+                "thread".into(),
+                worktree.to_string_lossy().into_owned(),
+                tx,
+                || {
+                    let mut launch = build_worktree_shell_launch("/bin/zsh".into(), None)?;
+                    init_dir_path = launch.init_dir.as_ref().map(|d| d.path().to_path_buf());
+                    launch.env_ops.push(EnvOp::Set {
+                        key: "HOME".into(),
+                        value: home.to_string_lossy().into_owned(),
+                    });
+                    Ok(launch)
+                },
+            )
+            .unwrap();
+
+        let init_dir_path = init_dir_path.expect("zsh should create an init dir");
+        manager
+            .write_input_base64(
+                &session.terminal_id,
+                &BASE64.encode(
+                    b"false\nprintf 'STATUS=%d RC=%s ZDOT=%s\\n' \"$?\" \"$RP_USER_RC_LOADED\" \"${ZDOTDIR:-unset}\"; exit\n",
+                ),
+            )
+            .unwrap();
+
+        let output = wait_for_shell_output(&manager, &session.terminal_id, &mut rx).await;
+        assert!(
+            output.contains("(rp/01maqjma/short-prompt-test)"),
+            "expected branch in zsh prompt, got:\n{output}"
+        );
+        assert!(
+            !output.contains("01maqjma-very-long-worktree-slug"),
+            "zsh prompt must omit the worktree path, got:\n{output}"
+        );
+        assert!(
+            output.contains("STATUS=1 RC=yes ZDOT=unset"),
+            "expected exit status preservation, user .zshrc load, and restored ZDOTDIR, got:\n{output}"
+        );
+        assert!(
+            !init_dir_path.exists(),
+            "zsh init dir should be cleaned up once the shell exits"
+        );
+        manager.kill_all();
+    }
+
+    #[tokio::test]
+    async fn bash_worktree_shell_omits_path_keeps_branch_and_loads_user_rc() {
+        if !Path::new("/bin/bash").is_file() {
+            return;
+        }
+        let root = TestDir::new("rp-bash-prompt");
+        let home = root.path().join("home");
+        let worktree = root
+            .path()
+            .join("worktrees")
+            .join("relaypod")
+            .join("01maqjma-very-long-bash-slug");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        init_git_branch(&worktree, "rp/01maqjma/bash-prompt-test");
+
+        std::fs::write(
+            home.join(".bashrc"),
+            "export RP_BASH_RC_LOADED=yes\nPROMPT_COMMAND='true;'\nPS1='\\u@\\h \\w \\$ '\n",
+        )
+        .unwrap();
+
+        let manager = TerminalManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut init_dir_path = None;
+        let session = manager
+            .open_shell_with_launch(
+                "worktree:bash-test".into(),
+                "channel".into(),
+                "thread".into(),
+                worktree.to_string_lossy().into_owned(),
+                tx,
+                || {
+                    let mut launch = build_worktree_shell_launch("/bin/bash".into(), None)?;
+                    init_dir_path = launch.init_dir.as_ref().map(|d| d.path().to_path_buf());
+                    launch.env_ops.push(EnvOp::Set {
+                        key: "HOME".into(),
+                        value: home.to_string_lossy().into_owned(),
+                    });
+                    Ok(launch)
+                },
+            )
+            .unwrap();
+
+        let init_dir_path = init_dir_path.expect("bash should create an init dir");
+        manager
+            .write_input_base64(
+                &session.terminal_id,
+                &BASE64.encode(
+                    b"false\nprintf 'STATUS=%d RC=%s\\n' \"$?\" \"$RP_BASH_RC_LOADED\"; exit\n",
+                ),
+            )
+            .unwrap();
+
+        let output = wait_for_shell_output(&manager, &session.terminal_id, &mut rx).await;
+        assert!(
+            output.contains("(rp/01maqjma/bash-prompt-test)"),
+            "expected branch in bash prompt, got:\n{output}"
+        );
+        assert!(
+            !output.contains("01maqjma-very-long-bash-slug"),
+            "bash prompt must omit the worktree path, got:\n{output}"
+        );
+        assert!(
+            output.contains("STATUS=1 RC=yes"),
+            "expected exit status preservation and user .bashrc load, got:\n{output}"
+        );
+        assert!(
+            !init_dir_path.exists(),
+            "bash init dir should be cleaned up once the shell exits"
+        );
+        manager.kill_all();
     }
 }
