@@ -7,8 +7,8 @@ import { Check, Copy } from "lucide-react";
 const MENTION_SCAN_RE = /@[a-zA-Z0-9_-]+/g;
 const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
-const BARE_WWW_AUTOLINK_RE = /^www\./i;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+const WWW_URL_PREFIX_RE = /^www\./i;
 const TRAILING_URL_PUNCT_CHARS = new Set(
   ".,;:!?*_~\"'\u201d\u2019\u00bb\u203a\u300d\u300f\u3011\u300b\u3009\uff09\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\u2026",
 );
@@ -215,30 +215,19 @@ function getSingleTextChild(node: MdastNode): MdastNode | null {
   return only;
 }
 
-function isGeneratedBareWwwLink(node: MdastNode, source: string): boolean {
-  if (node.type !== "link") return false;
-  const raw = getNodeRawSource(node, source);
-  if (raw !== null) {
-    return BARE_WWW_AUTOLINK_RE.test(raw);
-  }
-  // Synthesized GFM autolink-literal fallback nodes (e.g. `[www.example.com]`)
-  // omit source positions; explicit Markdown links always have positions.
-  const label = getSingleTextChild(node)?.value;
-  return (
-    typeof label === "string" &&
-    BARE_WWW_AUTOLINK_RE.test(label) &&
-    typeof node.url === "string" &&
-    /^http:\/\/www\./i.test(node.url)
-  );
-}
-
-function isPlainHttpAutolink(node: MdastNode, source: string): boolean {
-  if (node.type !== "link" || typeof node.url !== "string") return false;
-  if (!HTTP_URL_PREFIX_RE.test(node.url)) return false;
+function getPlainAutolinkPrefix(node: MdastNode, source: string): string | null {
+  if (node.type !== "link" || typeof node.url !== "string") return null;
+  if (!HTTP_URL_PREFIX_RE.test(node.url)) return null;
   const textChild = getSingleTextChild(node);
-  if (!textChild || textChild.value !== node.url) return false;
+  if (!textChild?.value) return null;
   const raw = getNodeRawSource(node, source);
-  return raw === null || HTTP_URL_PREFIX_RE.test(raw);
+  if (textChild.value === node.url) {
+    return raw === null || HTTP_URL_PREFIX_RE.test(raw) ? "" : null;
+  }
+  if (`http://${textChild.value}` === node.url) {
+    return raw === null || WWW_URL_PREFIX_RE.test(raw) ? "http://" : null;
+  }
+  return null;
 }
 
 export function splitTrailingPlainUrlPunctuation(rawUrl: string): {
@@ -293,25 +282,15 @@ function normalizeGfmAutolinks(node: MdastNode, source: string): void {
   let changed = false;
 
   for (const child of node.children) {
-    if (isGeneratedBareWwwLink(child, source)) {
-      if (child.children && child.children.length > 0) {
-        nextChildren.push(...child.children);
-      } else {
-        const raw = getNodeRawSource(child, source);
-        if (raw) nextChildren.push({ type: "text", value: raw });
-      }
-      changed = true;
-      continue;
-    }
-
-    if (isPlainHttpAutolink(child, source)) {
+    const prefix = getPlainAutolinkPrefix(child, source);
+    if (prefix !== null) {
       const { url, trailing } = splitTrailingPlainUrlPunctuation(child.url!);
       if (trailing.length > 0) {
         const textChild = getSingleTextChild(child)!;
         nextChildren.push({
           ...child,
           url,
-          children: [{ ...textChild, value: url }],
+          children: [{ ...textChild, value: url.slice(prefix.length) }],
         });
         nextChildren.push({ type: "text", value: trailing });
         changed = true;

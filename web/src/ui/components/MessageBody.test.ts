@@ -253,13 +253,13 @@ describe("MessageBody Markdown rendering", () => {
     expect(partialTable).toContain("| Col A | Col B |");
   });
 
-  it("autolinks plain http/https URLs while keeping trailing punctuation outside and leaving bare www. as plain text", () => {
+  it("autolinks plain http/https and www. URLs while keeping trailing punctuation outside", () => {
     const md = [
       "Visit https://github.com/parsablelabs/relaypod/issues/26.",
       "Also check (http://example.com/a(b)), https://example.com/q?x=1&y=2; and https://example.com/done!",
       "Read \u201chttps://example.com/path\u201d. Also \u201chttps://example.com/period.\u201d and \u2018https://example.com/single\u2019.",
       "Wrapped {https://example.com/curly}, \u00abhttps://example.com/guillemet\u00bb, https://example.com/cjk\u3002 and https://example.com/api/{id}.",
-      "Bare www.example.com and See [www.example.com] stay plain text, while [www.example.com](http://www.example.com) and [www.example.com](https://www.example.com) stay clickable links.",
+      "Bare www.example.com, [www.example.com], and \u201cwww.example.com/docs\u201d. are clickable, as is [www.example.com](https://www.example.com).",
       "Profile https://example.com/@martek/post stays a clean link.",
     ].join("\n");
 
@@ -297,15 +297,18 @@ describe("MessageBody Markdown rendering", () => {
     expect(html).toContain(">https://example.com/cjk</a>\u3002");
     expect(html).toContain(">https://example.com/api/{id}</a>.");
 
-    // Both plain and bracketed bare www. stay plain text; explicit Markdown links stay clickable
-    expect(html).toContain("Bare www.example.com and See [www.example.com] stay plain text");
+    // GFM www. autolinks and explicit Markdown links are clickable with punctuation outside
     expect(html).toContain(
       "href=\"http://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
     );
     expect(html).toContain(
+      "href=\"http://www.example.com/docs\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">www.example.com/docs</a>\u201d.");
+    expect(html).toContain(
       "href=\"https://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
     );
-    expect(html.match(/>www\.example\.com<\/a>/g)).toHaveLength(2);
+    expect(html.match(/>www\.example\.com<\/a>/g)).toHaveLength(3);
 
     expect(html).toContain(
       "href=\"https://example.com/@martek/post\" target=\"_blank\" rel=\"noopener noreferrer\"",
