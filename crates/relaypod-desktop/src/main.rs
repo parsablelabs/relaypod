@@ -759,9 +759,12 @@ fn main() {
                         return true;
                     }
                     if matches!(url.scheme(), "http" | "https") {
-                        if let Err(err) = external_url::open_external_url(url.as_str()) {
-                            warn!(url = %url, error = %err, "failed to open intercepted external URL");
-                        }
+                        let target = url.as_str().to_owned();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = external_url::open_external_url_blocking(&target) {
+                                warn!(url = %target, error = %err, "failed to open intercepted external URL");
+                            }
+                        });
                     }
                     false
                 })

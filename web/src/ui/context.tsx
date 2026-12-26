@@ -996,8 +996,17 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   const openExternalUrl = useCallback(
-    (url: string) =>
-      runEffect(Effect.flatMap(HostApi, (h) => h.openExternalUrl(url))),
+    async (url: string) => {
+      try {
+        await runEffect(Effect.flatMap(HostApi, (h) => h.openExternalUrl(url)));
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : `Failed to open external link: ${String(err)}`,
+        );
+      }
+    },
     [runEffect],
   );
 

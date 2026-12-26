@@ -256,7 +256,9 @@ describe("MessageBody Markdown rendering", () => {
     const md = [
       "Visit https://github.com/parsablelabs/relaypod/issues/26.",
       "Also check (http://example.com/a(b)), https://example.com/q?x=1&y=2; and https://example.com/done!",
-      "Bare www.example.com should stay plain text, while [www.example.com](https://www.example.com) stays a link.",
+      "Read \u201chttps://example.com/path\u201d. Also \u201chttps://example.com/period.\u201d and \u2018https://example.com/single\u2019.",
+      "Wrapped {https://example.com/curly}, \u00abhttps://example.com/guillemet\u00bb, https://example.com/cjk\u3002 and https://example.com/api/{id}.",
+      "Bare www.example.com and See [www.example.com] stay plain text, while [www.example.com](http://www.example.com) and [www.example.com](https://www.example.com) stay clickable links.",
       "Profile https://example.com/@martek/post stays a clean link.",
     ].join("\n");
 
@@ -274,12 +276,36 @@ describe("MessageBody Markdown rendering", () => {
     );
     expect(html).toContain(">https://example.com/q?x=1&amp;y=2</a>;");
     expect(html).toContain(">https://example.com/done</a>!");
-    expect(html).not.toContain("href=\"http://www.example.com\"");
-    expect(html).toContain("Bare www.example.com should stay plain text");
+
+    // Typographic & adjacent non-ASCII punctuation stays outside plain URL links
+    expect(html).toContain(
+      "href=\"https://example.com/path\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/path</a>\u201d.");
+    expect(html).not.toContain("%E2%80%9D");
+    expect(html).toContain(
+      "href=\"https://example.com/period\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/period</a>.\u201d");
+    expect(html).toContain(
+      "href=\"https://example.com/single\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/single</a>\u2019.");
+    expect(html).toContain(">https://example.com/curly</a>},");
+    expect(html).toContain(">https://example.com/guillemet</a>\u00bb,");
+    expect(html).toContain(">https://example.com/cjk</a>\u3002");
+    expect(html).toContain(">https://example.com/api/{id}</a>.");
+
+    // Both plain and bracketed bare www. stay plain text; explicit Markdown links stay clickable
+    expect(html).toContain("Bare www.example.com and See [www.example.com] stay plain text");
+    expect(html).toContain(
+      "href=\"http://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
     expect(html).toContain(
       "href=\"https://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
     );
-    expect(html).toContain(">www.example.com</a>");
+    expect(html.match(/>www\.example\.com<\/a>/g)).toHaveLength(2);
+
     expect(html).toContain(
       "href=\"https://example.com/@martek/post\" target=\"_blank\" rel=\"noopener noreferrer\"",
     );

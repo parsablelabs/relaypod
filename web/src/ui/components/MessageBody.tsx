@@ -8,6 +8,14 @@ const MENTION_SCAN_RE = /@[a-zA-Z0-9_-]+/g;
 const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
 const BARE_WWW_AUTOLINK_RE = /^www\./i;
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+const TRAILING_URL_PUNCT_RE =
+  /[.,;:!?*_~"'\u201d\u2019\u00bb\u203a\u300d\u300f\u3011\u300b\u3009\uff09\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\u2026]$/;
+const CLOSING_TO_OPENING_BRACKET: Readonly<Record<string, string>> = {
+  ")": "(",
+  "]": "[",
+  "}": "{",
+};
 
 /**
  * Optional external URL opener provided by the host runtime (e.g. Tauri desktop).
@@ -42,6 +50,7 @@ interface MdastPosition {
 
 interface MdastNode {
   type: string;
+  url?: string;
   value?: string;
   lang?: string | null;
   children?: MdastNode[];
@@ -184,23 +193,121 @@ function transformMdastContainer(node: MdastNode, source: string): void {
   node.children = nextChildren;
 }
 
-function unwrapBareWwwAutolinks(node: MdastNode, source: string): void {
+function getNodeRawSource(node: MdastNode, source: string): string | null {
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end <= start) {
+    return null;
+  }
+  return source.slice(start, end);
+}
+
+function getSingleTextChild(node: MdastNode): MdastNode | null {
+  if (node.children?.length !== 1) return null;
+  const only = node.children[0];
+  if (!only || only.type !== "text" || typeof only.value !== "string") {
+    return null;
+  }
+  return only;
+}
+
+function isGeneratedBareWwwLink(node: MdastNode, source: string): boolean {
+  if (node.type !== "link") return false;
+  const raw = getNodeRawSource(node, source);
+  if (raw !== null) {
+    return BARE_WWW_AUTOLINK_RE.test(raw);
+  }
+  // Synthesized GFM autolink-literal fallback nodes (e.g. `[www.example.com]`)
+  // omit source positions; explicit Markdown links always have positions.
+  const label = getSingleTextChild(node)?.value;
+  return (
+    typeof label === "string" &&
+    BARE_WWW_AUTOLINK_RE.test(label) &&
+    typeof node.url === "string" &&
+    /^http:\/\/www\./i.test(node.url)
+  );
+}
+
+function isPlainHttpAutolink(node: MdastNode, source: string): boolean {
+  if (node.type !== "link" || typeof node.url !== "string") return false;
+  if (!HTTP_URL_PREFIX_RE.test(node.url)) return false;
+  const textChild = getSingleTextChild(node);
+  if (!textChild || textChild.value !== node.url) return false;
+  const raw = getNodeRawSource(node, source);
+  return raw === null || HTTP_URL_PREFIX_RE.test(raw);
+}
+
+function countChar(input: string, ch: string): number {
+  let count = 0;
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === ch) count++;
+  }
+  return count;
+}
+
+export function splitTrailingPlainUrlPunctuation(rawUrl: string): {
+  readonly url: string;
+  readonly trailing: string;
+} {
+  let end = rawUrl.length;
+  while (end > 0) {
+    const slice = rawUrl.slice(0, end);
+    const lastChar = slice[end - 1]!;
+    const opening = CLOSING_TO_OPENING_BRACKET[lastChar];
+    const shouldStrip =
+      opening !== undefined
+        ? countChar(slice, lastChar) > countChar(slice, opening)
+        : TRAILING_URL_PUNCT_RE.test(lastChar);
+    if (!shouldStrip) break;
+    const candidate = rawUrl.slice(0, end - 1);
+    if (!sanitizeHttpUrl(candidate)) break;
+    end--;
+  }
+  return {
+    url: rawUrl.slice(0, end),
+    trailing: rawUrl.slice(end),
+  };
+}
+
+function normalizeGfmAutolinks(node: MdastNode, source: string): void {
   if (!node.children || node.children.length === 0) return;
 
-  for (let i = 0; i < node.children.length; i++) {
-    const child = node.children[i]!;
-    if (child.type === "link") {
-      const start = child.position?.start?.offset;
-      const end = child.position?.end?.offset;
-      if (typeof start === "number" && typeof end === "number" && end > start) {
-        const raw = source.slice(start, end);
-        if (BARE_WWW_AUTOLINK_RE.test(raw)) {
-          node.children[i] = { type: "text", value: raw };
-          continue;
-        }
+  const nextChildren: MdastNode[] = [];
+  let changed = false;
+
+  for (const child of node.children) {
+    if (isGeneratedBareWwwLink(child, source)) {
+      if (child.children && child.children.length > 0) {
+        nextChildren.push(...child.children);
+      } else {
+        const raw = getNodeRawSource(child, source);
+        if (raw) nextChildren.push({ type: "text", value: raw });
+      }
+      changed = true;
+      continue;
+    }
+
+    if (isPlainHttpAutolink(child, source)) {
+      const { url, trailing } = splitTrailingPlainUrlPunctuation(child.url!);
+      if (trailing.length > 0) {
+        const textChild = getSingleTextChild(child)!;
+        nextChildren.push({
+          ...child,
+          url,
+          children: [{ ...textChild, value: url }],
+        });
+        nextChildren.push({ type: "text", value: trailing });
+        changed = true;
+        continue;
       }
     }
-    unwrapBareWwwAutolinks(child, source);
+
+    normalizeGfmAutolinks(child, source);
+    nextChildren.push(child);
+  }
+
+  if (changed) {
+    node.children = nextChildren;
   }
 }
 
@@ -208,7 +315,7 @@ function remarkRelayPodCompat() {
   return (tree: MdastNode, file: { value?: unknown }) => {
     const source = typeof file.value === "string" ? file.value : String(file);
     transformMdastContainer(tree, source);
-    unwrapBareWwwAutolinks(tree, source);
+    normalizeGfmAutolinks(tree, source);
   };
 }
 
