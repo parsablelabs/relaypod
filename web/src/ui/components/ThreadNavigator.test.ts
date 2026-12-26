@@ -47,7 +47,7 @@ describe("railScrollOffset", () => {
 });
 
 describe("ThreadNavigator", () => {
-  it("renders distinct human and agent markers with accessible labels in thread order", () => {
+  it("renders human and agent markers in thread order and marks the jump target current", () => {
     const human: Message = {
       id: "root",
       channel_id: "channel",
@@ -70,6 +70,7 @@ describe("ThreadNavigator", () => {
     };
     const html = renderToStaticMarkup(createElement(ThreadNavigator, {
       messages: [human, agent],
+      navigatedMessageId: agent.id,
       scrollRef: createRef<HTMLDivElement>(),
       onScroll: () => {},
       onNavigate: () => {},
@@ -80,7 +81,9 @@ describe("ThreadNavigator", () => {
     expect(markers).toHaveLength(2);
     expect(markers?.[0]).toContain('aria-label="Message 1 of 2 by @reader (human)"');
     expect(markers?.[0]).toContain("bg-teal-300");
+    expect(markers?.[0]).not.toContain("aria-current");
     expect(markers?.[1]).toContain('aria-label="Message 2 of 2 by @worker (agent)"');
     expect(markers?.[1]).toContain("bg-violet-400");
+    expect(markers?.[1]).toContain('aria-current="location"');
   });
 });

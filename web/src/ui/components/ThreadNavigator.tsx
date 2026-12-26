@@ -10,6 +10,7 @@ import { activeMessageIndex, railScrollOffset } from "./threadNavigatorPosition.
 
 interface ThreadNavigatorProps {
   readonly messages: readonly Message[];
+  readonly navigatedMessageId: string | null;
   readonly scrollRef: RefObject<HTMLDivElement | null>;
   readonly onScroll: () => void;
   readonly onNavigate: (messageId: string) => void;
@@ -18,6 +19,7 @@ interface ThreadNavigatorProps {
 
 export function ThreadNavigator({
   messages,
+  navigatedMessageId,
   scrollRef,
   onScroll,
   onNavigate,
@@ -26,7 +28,10 @@ export function ThreadNavigator({
   const contentRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const currentMarkerRef = useRef<HTMLButtonElement>(null);
-  const [currentMessageId, setCurrentMessageId] = useState<string | null>(null);
+  const [scrollMessageId, setScrollMessageId] = useState<string | null>(null);
+  const currentMessageId = messages.some((message) => message.id === navigatedMessageId)
+    ? navigatedMessageId
+    : scrollMessageId;
 
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
@@ -45,7 +50,7 @@ export function ThreadNavigator({
           scrollTop: viewport.scrollTop,
         },
       );
-      setCurrentMessageId(targets[index]?.dataset.messageId ?? null);
+      setScrollMessageId(targets[index]?.dataset.messageId ?? null);
     };
 
     updatePosition();

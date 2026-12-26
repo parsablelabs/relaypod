@@ -66,6 +66,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const [highlightedMessageId, setHighlightedMessageId] = useState<
     string | null
   >(null);
+  const [navigatedMessageId, setNavigatedMessageId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] =
     useState<MessageContextMenuState | null>(null);
   const [wtMenuOpen, setWtMenuOpen] = useState(false);
@@ -174,6 +175,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   useEffect(() => {
     stickToBottomRef.current = true;
+    setNavigatedMessageId(null);
     return () => {
       window.clearTimeout(jumpScrollTimerRef.current);
       jumpScrollTimerRef.current = undefined;
@@ -220,6 +222,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     target.scrollIntoView({ block: "center", behavior: reduceMotion ? "instant" : "smooth" });
     setHighlightedMessageId(messageId);
+    setNavigatedMessageId(messageId);
     return true;
   }, [waitForJumpToSettle]);
 
@@ -255,6 +258,8 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
       waitForJumpToSettle();
       return;
     }
+    // Keep the destination selected until the viewport moves after the jump.
+    setNavigatedMessageId(null);
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 120;
   };
@@ -458,6 +463,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
       <ThreadNavigator
         messages={messages}
+        navigatedMessageId={navigatedMessageId}
         scrollRef={scrollRef}
         onScroll={handleScroll}
         onNavigate={jumpToMessage}
