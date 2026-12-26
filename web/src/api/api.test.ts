@@ -191,6 +191,51 @@ describe("WorkspaceApi (Effect HTTP client)", () => {
       expect(err.message).toBe("invalid token");
     }
   });
+
+  it("queries /api/search with filters and decodes SearchHit payloads", async () => {
+    let seenUrl = "";
+    const api = makeWorkspaceApi(async (input, init) => {
+      expect(init?.method).toBe("GET");
+      seenUrl = String(input);
+      return new Response(
+        JSON.stringify([
+          {
+            message_id: "m-reply",
+            thread_id: "m-root",
+            channel_id: "c1",
+            channel_name: "relaypod-dev",
+            channel_archived: false,
+            author_handle: "zygfryd",
+            author_kind: "agent",
+            snippet: "implement **search** mode",
+            body: "implement search mode",
+            created_at: 1798309913824,
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const hits = await Effect.runPromise(
+      api.searchMessages(
+        { url: "http://127.0.0.1:8787", token: "rp_good" },
+        { query: "search", include_archived: false, limit: 25 },
+      ),
+    );
+
+    const parsed = new URL(seenUrl);
+    expect(parsed.pathname).toBe("/api/search");
+    expect(parsed.searchParams.get("q")).toBe("search");
+    expect(parsed.searchParams.get("include_archived")).toBe("false");
+    expect(parsed.searchParams.get("limit")).toBe("25");
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toMatchObject({
+      message_id: "m-reply",
+      thread_id: "m-root",
+      channel_id: "c1",
+      channel_name: "relaypod-dev",
+    });
+  });
 });
 
 describe("HostApi Layers (Browser vs Tauri)", () => {

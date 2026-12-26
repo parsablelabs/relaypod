@@ -32,6 +32,8 @@ import {
   mergeHarnessAvailability,
   type PruneWorktreesResult,
   type RuntimeSnapshot,
+  type SearchHit,
+  type SearchMessagesInput,
   setDraft,
   type TerminalSessionSummary,
   threadDraftKey,
@@ -114,6 +116,9 @@ export interface RelayPodContextValue {
     messageId: string,
     parentId?: string | null,
   ) => Promise<void>;
+  readonly searchMessages: (
+    input: SearchMessagesInput,
+  ) => Promise<ReadonlyArray<SearchHit>>;
   readonly clearFocusedMessage: () => void;
   readonly closeThread: () => void;
   readonly createChannel: (input: CreateChannelInput) => Promise<void>;
@@ -732,6 +737,18 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : String(err));
       }
+    },
+    [activeEndpoint, runEffect],
+  );
+
+  const searchMessages = useCallback(
+    async (input: SearchMessagesInput): Promise<ReadonlyArray<SearchHit>> => {
+      if (!activeEndpoint) return [];
+      return runEffect(
+        Effect.flatMap(WorkspaceApi, (api) =>
+          api.searchMessages(activeEndpoint, input),
+        ),
+      );
     },
     [activeEndpoint, runEffect],
   );
@@ -1456,6 +1473,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       selectChannel,
       openThread,
       jumpToMessage,
+      searchMessages,
       clearFocusedMessage,
       closeThread,
       createChannel,
@@ -1524,6 +1542,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       selectChannel,
       openThread,
       jumpToMessage,
+      searchMessages,
       clearFocusedMessage,
       closeThread,
       createChannel,

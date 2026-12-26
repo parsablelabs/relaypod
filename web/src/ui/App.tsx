@@ -10,10 +10,17 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { channelDraftKey, type Channel, type Identity } from "../api/index.js";
+import {
+  channelDraftKey,
+  type Channel,
+  type Identity,
+  type SearchHit,
+} from "../api/index.js";
 import { agentHandleAction, appendMention } from "./agentHandle.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
+import { searchHitToJumpTarget } from "./search.js";
 import { hasTextSelection } from "./textSelection.js";
+import { useMessageSearch } from "./useMessageSearch.js";
 import { AcknowledgeButton } from "./components/AcknowledgeButton.js";
 import { AgentHandleMenu } from "./components/AgentHandleMenu.js";
 import { AgentModal } from "./components/AgentModal.js";
@@ -29,10 +36,12 @@ import {
   MessageContextMenu,
   type MessageContextMenuState,
 } from "./components/MessageContextMenu.js";
+import { SearchResultsView } from "./components/SearchResultsView.js";
 import { SettingsPage } from "./components/SettingsPage.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { TerminalPanel } from "./components/TerminalPanel.js";
 import { ThreadDrawer } from "./components/ThreadDrawer.js";
+import { TopBarSearch } from "./components/TopBarSearch.js";
 import { WorkspaceModal } from "./components/WorkspaceModal.js";
 import { WorkspaceRail } from "./components/WorkspaceRail.js";
 
@@ -53,6 +62,7 @@ function RelayPodShell() {
     selectChannel,
     openThread,
     jumpToMessage,
+    searchMessages,
     createChannel,
     deleteChannel,
     sendMessage,
@@ -80,6 +90,9 @@ function RelayPodShell() {
   const [deletingChannel, setDeletingChannel] = useState<Channel | null>(null);
   const [isDeletingChannel, setIsDeletingChannel] = useState(false);
   const [messageToDeleteId, setMessageToDeleteId] = useState<string | null>(null);
+  const [highlightedFeedMessageId, setHighlightedFeedMessageId] = useState<
+    string | null
+  >(null);
   const [threadWidthPct, setThreadWidthPct] = useState(50);
   const [isResizingThread, setIsResizingThread] = useState(false);
   const [contextMenu, setContextMenu] =
@@ -132,6 +145,10 @@ function RelayPodShell() {
     ? messages.find((msg) => msg.id === messageToDeleteId)
     : undefined;
   const workspaceId = activeWorkspace?.id;
+  const search = useMessageSearch({
+    workspaceId,
+    searchMessages,
+  });
 
   useEffect(() => {
     setMessageToDeleteId(null);
@@ -166,6 +183,7 @@ function RelayPodShell() {
       el &&
       feedStickToBottomRef.current &&
       !showUnread &&
+      !search.isOpen &&
       !(focusedMessage && focusedMessage.channelId === activeChannelId)
     ) {
       el.scrollTop = el.scrollHeight;
@@ -175,13 +193,15 @@ function RelayPodShell() {
     messages.length,
     channelStreamSignature,
     showUnread,
+    search.isOpen,
     focusedMessage,
   ]);
 
-  // Scroll the main channel feed to the thread root when jumping from Unread Queue
+  // Scroll the main channel feed to the thread root when jumping from Unread Queue or Search
   useEffect(() => {
     if (
       showUnread ||
+      search.isOpen ||
       !focusedMessage ||
       focusedMessage.channelId !== activeChannelId
     ) {
@@ -197,7 +217,16 @@ function RelayPodShell() {
     feedStickToBottomRef.current = false;
     handledFeedFocusSeqRef.current = focusedMessage.seq;
     targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
-  }, [focusedMessage, activeChannelId, messages.length, showUnread]);
+    setHighlightedFeedMessageId(focusedMessage.threadId);
+  }, [focusedMessage, activeChannelId, messages, showUnread, search.isOpen]);
+
+  useEffect(() => {
+    if (!highlightedFeedMessageId) return;
+    const timer = window.setTimeout(() => {
+      setHighlightedFeedMessageId(null);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [highlightedFeedMessageId]);
 
   const handleFeedScroll = () => {
     const el = feedScrollRef.current;
@@ -206,11 +235,24 @@ function RelayPodShell() {
     feedStickToBottomRef.current = distanceFromBottom < 120;
   };
 
+  const handleOpenSearch = () => {
+    setShowUnread(false);
+    search.open();
+  };
+
+  const handleSelectSearchHit = (hit: SearchHit) => {
+    const target = searchHitToJumpTarget(hit);
+    search.close();
+    setShowUnread(false);
+    void jumpToMessage(target.channelId, target.messageId, target.parentId);
+  };
+
   const handleAgentClick = (agent: Identity) => {
     const action = agentHandleAction(agent, state.activeWorkers);
     if (!action) return;
 
     if (action.kind === "activity") {
+      search.close();
       setShowUnread(false);
       const { channel_id, thread_id } = action.worker;
       if (thread_id) {
@@ -226,6 +268,7 @@ function RelayPodShell() {
     }
 
     if (!draftKey) return;
+    search.close();
     setShowUnread(false);
     updateDraft(draftKey, (current) => appendMention(current, agent.handle));
     requestAnimationFrame(() => {
@@ -253,6 +296,7 @@ function RelayPodShell() {
     setNewChannelName("");
     setNewChannelDesc("");
     setShowCreateChannel(false);
+    search.close();
     setShowUnread(false);
   };
 
@@ -304,10 +348,14 @@ function RelayPodShell() {
           setShowAgentModal(true);
         }}
         onSelectChannel={(channelId) => {
+          search.close();
           setShowUnread(false);
           void selectChannel(channelId);
         }}
-        onToggleUnread={() => setShowUnread((v) => !v)}
+        onToggleUnread={() => {
+          search.close();
+          setShowUnread((v) => !v);
+        }}
         showUnread={showUnread}
       />
 
@@ -318,7 +366,7 @@ function RelayPodShell() {
       {/* Main Column */}
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Top Bar */}
-        <header className="flex items-center justify-between border-b border-zinc-800/90 bg-zinc-950/90 px-4 py-2.5">
+        <header className="flex items-center justify-between gap-3 border-b border-zinc-800/90 bg-zinc-950/90 px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             {showUnread ? (
               <h1 className="text-sm font-semibold text-zinc-100">
@@ -330,7 +378,7 @@ function RelayPodShell() {
                 <h1 className="truncate text-sm font-semibold text-zinc-100">
                   {activeChannel.name}
                 </h1>
-                {activeChannel.description && (
+                {activeChannel.description && !search.isOpen && (
                   <span className="hidden truncate text-xs text-zinc-500 sm:inline">
                     — {activeChannel.description}
                   </span>
@@ -342,16 +390,28 @@ function RelayPodShell() {
               </h1>
             )}
           </div>
-          {showUnread && (
-            <button
-              type="button"
-              onClick={() => void handleAckAll()}
-              disabled={isAcknowledgingAll || state.unread.length === 0}
-              className="rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-            >
-              {isAcknowledgingAll ? "Acknowledging…" : "Ack All"}
-            </button>
-          )}
+          <div className="flex min-w-0 items-center justify-end gap-2">
+            {showUnread && (
+              <button
+                type="button"
+                onClick={() => void handleAckAll()}
+                disabled={isAcknowledgingAll || state.unread.length === 0}
+                className="shrink-0 rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+              >
+                {isAcknowledgingAll ? "Acknowledging…" : "Ack All"}
+              </button>
+            )}
+            <TopBarSearch
+              isOpen={search.isOpen}
+              query={search.query}
+              isLoading={search.isLoading}
+              disabled={!activeWorkspace}
+              onOpen={handleOpenSearch}
+              onClose={search.close}
+              onQueryChange={search.setQuery}
+              onSubmit={search.submitNow}
+            />
+          </div>
         </header>
 
         {/* Error Banner */}
@@ -455,7 +515,18 @@ function RelayPodShell() {
           </form>
         )}
 
-        {/* Feed or Unread Queue */}
+        {/* Feed, Search Results, or Unread Queue */}
+        {activeWorkspace && search.isOpen ? (
+          <SearchResultsView
+            query={search.query}
+            executedQuery={search.executedQuery}
+            hits={search.hits}
+            isLoading={search.isLoading}
+            error={search.error}
+            onSelectHit={handleSelectSearchHit}
+            onRetry={search.submitNow}
+          />
+        ) : (
         <div
           ref={feedScrollRef}
           onScroll={handleFeedScroll}
@@ -532,6 +603,7 @@ function RelayPodShell() {
           ) : (
             messages.map((msg) => {
               const isUnread = unreadThreadIds.has(msg.id);
+              const isHighlighted = highlightedFeedMessageId === msg.id;
               return (
               <article
                 key={msg.id}
@@ -546,7 +618,11 @@ function RelayPodShell() {
                   });
                 }}
                 className={`group rounded-xl px-3 py-2 transition-colors hover:bg-zinc-900/60 ${
-                  isUnread ? "bg-blue-500/5 ring-1 ring-blue-500/20" : ""
+                  isHighlighted
+                    ? "bg-blue-500/15 ring-2 ring-blue-400/70"
+                    : isUnread
+                      ? "bg-blue-500/5 ring-1 ring-blue-500/20"
+                      : ""
                 }`}
               >
                 <div className="mb-1 flex items-center justify-between">
@@ -668,6 +744,7 @@ function RelayPodShell() {
               );
             })}
         </div>
+        )}
 
         {/* Active Workers Strip */}
         {state.activeWorkers.length > 0 && (
@@ -722,7 +799,7 @@ function RelayPodShell() {
         )}
 
         {/* Composer */}
-        {!showUnread && activeChannel && (
+        {!showUnread && !search.isOpen && activeChannel && (
           <Composer
             textareaRef={channelComposerRef}
             value={draft}
