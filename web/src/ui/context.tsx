@@ -482,7 +482,8 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
             : {},
         }));
         if (hydrated.initialChannel) {
-          setActiveChannelId(hydrated.initialChannel.id);
+          const initialChannelId = hydrated.initialChannel.id;
+          setActiveChannelId((prev) => prev ?? initialChannelId);
         }
 
         // Start supervised Effect WebSocket stream fiber
@@ -800,8 +801,10 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
   );
 
   // If the active channel disappears (deleted or archived), switch to the next available channel.
+  // Wait until initial workspace hydration completes (`state.me !== null`) so a channel selected
+  // during startup is never cleared while the channel list is still loading.
   useEffect(() => {
-    if (!activeChannelId) return;
+    if (!activeChannelId || state.me === null) return;
     if (state.channels.some((c) => c.id === activeChannelId)) return;
     const nextChannel = state.channels[0] ?? null;
     setActiveThreadId(null);
@@ -811,7 +814,7 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     } else {
       setActiveChannelId(null);
     }
-  }, [activeChannelId, state.channels, selectChannel]);
+  }, [activeChannelId, state.channels, state.me, selectChannel]);
 
   const createAgent = useCallback(
     async (input: CreateIdentityInput, runLocally: boolean) => {

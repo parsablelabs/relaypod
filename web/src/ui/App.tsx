@@ -1,4 +1,11 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertCircle,
   Archive,
@@ -101,6 +108,9 @@ function RelayPodShell() {
   const channelComposerRef = useRef<HTMLTextAreaElement | null>(null);
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
   const feedStickToBottomRef = useRef(true);
+  const feedScrollTopRef = useRef(0);
+  const savedFeedChannelIdRef = useRef<string | null>(null);
+  const prevSearchOpenRef = useRef(false);
   const handledFeedFocusSeqRef = useRef<number | null>(null);
   const prevThreadOpenRef = useRef(false);
 
@@ -145,6 +155,7 @@ function RelayPodShell() {
     ? messages.find((msg) => msg.id === messageToDeleteId)
     : undefined;
   const workspaceId = activeWorkspace?.id;
+  const isWorkspaceHydrated = activeWorkspace !== null && state.me !== null;
   const search = useMessageSearch({
     workspaceId,
     searchMessages,
@@ -152,6 +163,8 @@ function RelayPodShell() {
 
   useEffect(() => {
     setMessageToDeleteId(null);
+    feedStickToBottomRef.current = true;
+    feedScrollTopRef.current = 0;
   }, [workspaceId, activeChannelId]);
 
   const unreadThreadIds = useMemo(
@@ -228,14 +241,44 @@ function RelayPodShell() {
     return () => window.clearTimeout(timer);
   }, [highlightedFeedMessageId]);
 
-  const handleFeedScroll = () => {
+  // Preserve the channel feed's reading position when dismissing search mode
+  // without jumping to a result.
+  useLayoutEffect(() => {
+    const wasSearchOpen = prevSearchOpenRef.current;
+    prevSearchOpenRef.current = search.isOpen;
+    if (!wasSearchOpen || search.isOpen || showUnread) return;
+    const hasPendingFocus =
+      focusedMessage !== null &&
+      focusedMessage.channelId === activeChannelId &&
+      handledFeedFocusSeqRef.current !== focusedMessage.seq;
+    if (hasPendingFocus) return;
     const el = feedScrollRef.current;
     if (!el) return;
+    if (savedFeedChannelIdRef.current !== activeChannelId) {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    el.scrollTop = feedStickToBottomRef.current
+      ? el.scrollHeight
+      : feedScrollTopRef.current;
+  }, [search.isOpen, showUnread, focusedMessage, activeChannelId]);
+
+  const handleFeedScroll = () => {
+    if (showUnread) return;
+    const el = feedScrollRef.current;
+    if (!el) return;
+    feedScrollTopRef.current = el.scrollTop;
+    savedFeedChannelIdRef.current = activeChannelId;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     feedStickToBottomRef.current = distanceFromBottom < 120;
   };
 
   const handleOpenSearch = () => {
+    if (!isWorkspaceHydrated) return;
+    if (!showUnread && feedScrollRef.current) {
+      feedScrollTopRef.current = feedScrollRef.current.scrollTop;
+      savedFeedChannelIdRef.current = activeChannelId;
+    }
     setShowUnread(false);
     search.open();
   };
@@ -405,7 +448,7 @@ function RelayPodShell() {
               isOpen={search.isOpen}
               query={search.query}
               isLoading={search.isLoading}
-              disabled={!activeWorkspace}
+              disabled={!isWorkspaceHydrated}
               onOpen={handleOpenSearch}
               onClose={search.close}
               onQueryChange={search.setQuery}
@@ -516,7 +559,7 @@ function RelayPodShell() {
         )}
 
         {/* Feed, Search Results, or Unread Queue */}
-        {activeWorkspace && search.isOpen ? (
+        {isWorkspaceHydrated && search.isOpen ? (
           <SearchResultsView
             query={search.query}
             executedQuery={search.executedQuery}
