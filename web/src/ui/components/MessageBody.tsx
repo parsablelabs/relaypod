@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { createContext, useContext, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -7,6 +7,27 @@ import { Check, Copy } from "lucide-react";
 const MENTION_SCAN_RE = /@[a-zA-Z0-9_-]+/g;
 const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+const WWW_URL_PREFIX_RE = /^www\./i;
+const TRAILING_URL_PUNCT_CHARS = new Set(
+  ".,;:!?*_~\"'\u201d\u2019\u00bb\u203a\u300d\u300f\u3011\u300b\u3009\uff09\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\u2026",
+);
+const BRACKET_DELTAS: Readonly<Record<string, readonly [")" | "]" | "}", number]>> = {
+  "(": [")", -1],
+  ")": [")", 1],
+  "[": ["]", -1],
+  "]": ["]", 1],
+  "{": ["}", -1],
+  "}": ["}", 1],
+};
+
+/**
+ * Optional external URL opener provided by the host runtime (e.g. Tauri desktop).
+ * When `null` (web client), links use native `<a target="_blank" rel="noopener noreferrer">`.
+ */
+export const ExternalLinkOpenerContext = createContext<
+  ((url: string) => void) | null
+>(null);
 
 export function sanitizeHttpUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -33,6 +54,7 @@ interface MdastPosition {
 
 interface MdastNode {
   type: string;
+  url?: string;
   value?: string;
   lang?: string | null;
   children?: MdastNode[];
@@ -175,10 +197,121 @@ function transformMdastContainer(node: MdastNode, source: string): void {
   node.children = nextChildren;
 }
 
+function getNodeRawSource(node: MdastNode, source: string): string | null {
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end <= start) {
+    return null;
+  }
+  return source.slice(start, end);
+}
+
+function getSingleTextChild(node: MdastNode): MdastNode | null {
+  if (node.children?.length !== 1) return null;
+  const only = node.children[0];
+  if (!only || only.type !== "text" || typeof only.value !== "string") {
+    return null;
+  }
+  return only;
+}
+
+function getPlainAutolinkPrefix(node: MdastNode, source: string): string | null {
+  if (node.type !== "link" || typeof node.url !== "string") return null;
+  if (!HTTP_URL_PREFIX_RE.test(node.url)) return null;
+  const textChild = getSingleTextChild(node);
+  if (!textChild?.value) return null;
+  const raw = getNodeRawSource(node, source);
+  if (textChild.value === node.url) {
+    return raw === null || HTTP_URL_PREFIX_RE.test(raw) ? "" : null;
+  }
+  if (`http://${textChild.value}` === node.url) {
+    return raw === null || WWW_URL_PREFIX_RE.test(raw) ? "http://" : null;
+  }
+  return null;
+}
+
+export function splitTrailingPlainUrlPunctuation(rawUrl: string): {
+  readonly url: string;
+  readonly trailing: string;
+} {
+  let end = rawUrl.length;
+  if (end === 0) return { url: rawUrl, trailing: "" };
+
+  const tail = rawUrl[end - 1]!;
+  if (!TRAILING_URL_PUNCT_CHARS.has(tail) && tail !== ")" && tail !== "]" && tail !== "}") {
+    return { url: rawUrl, trailing: "" };
+  }
+
+  let excess: { ")": number; "]": number; "}": number } | null = null;
+  const getExcess = () => {
+    if (excess === null) {
+      excess = { ")": 0, "]": 0, "}": 0 };
+      for (let i = 0; i < end; i++) {
+        const entry = BRACKET_DELTAS[rawUrl[i]!];
+        if (entry) excess[entry[0]] += entry[1];
+      }
+    }
+    return excess;
+  };
+
+  while (end > 0) {
+    const ch = rawUrl[end - 1]!;
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const counts = getExcess();
+      if (counts[ch] <= 0) break;
+      counts[ch]--;
+      end--;
+    } else if (TRAILING_URL_PUNCT_CHARS.has(ch)) {
+      end--;
+    } else {
+      break;
+    }
+  }
+
+  if (end === rawUrl.length) return { url: rawUrl, trailing: "" };
+  const candidate = rawUrl.slice(0, end);
+  return sanitizeHttpUrl(candidate)
+    ? { url: candidate, trailing: rawUrl.slice(end) }
+    : { url: rawUrl, trailing: "" };
+}
+
+function normalizeGfmAutolinks(node: MdastNode, source: string): void {
+  if (!node.children || node.children.length === 0) return;
+
+  const nextChildren: MdastNode[] = [];
+  let changed = false;
+
+  for (const child of node.children) {
+    const prefix = getPlainAutolinkPrefix(child, source);
+    if (prefix !== null) {
+      const { url, trailing } = splitTrailingPlainUrlPunctuation(child.url!);
+      if (trailing.length > 0) {
+        const textChild = getSingleTextChild(child)!;
+        nextChildren.push({
+          ...child,
+          url,
+          children: [{ ...textChild, value: url.slice(prefix.length) }],
+        });
+        nextChildren.push({ type: "text", value: trailing });
+        changed = true;
+        continue;
+      }
+    }
+
+    normalizeGfmAutolinks(child, source);
+    nextChildren.push(child);
+  }
+
+  if (changed) {
+    node.children = nextChildren;
+  }
+}
+
 function remarkRelayPodCompat() {
   return (tree: MdastNode, file: { value?: unknown }) => {
     const source = typeof file.value === "string" ? file.value : String(file);
     transformMdastContainer(tree, source);
+    normalizeGfmAutolinks(tree, source);
   };
 }
 
@@ -266,7 +399,10 @@ function splitMentionsInText(value: string): HastNode[] | null {
 
 function walkHastForMentions(node: HastNode): void {
   if (!node.children) return;
-  if (node.type === "element" && (node.tagName === "code" || node.tagName === "pre")) {
+  if (
+    node.type === "element" &&
+    (node.tagName === "code" || node.tagName === "pre" || node.tagName === "a")
+  ) {
     return;
   }
   const nextChildren: HastNode[] = [];
@@ -341,6 +477,65 @@ function CodeBlock({ lang, code }: CodeBlockProps) {
         <code>{code}</code>
       </pre>
     </div>
+  );
+}
+
+export function createExternalLinkHandlers(
+  safeHref: string,
+  openExternalUrl: ((url: string) => void) | null,
+) {
+  return {
+    onClick(e: { preventDefault(): void; stopPropagation(): void }) {
+      e.stopPropagation();
+      if (openExternalUrl) {
+        e.preventDefault();
+        openExternalUrl(safeHref);
+      }
+    },
+    onAuxClick(e: {
+      button: number;
+      preventDefault(): void;
+      stopPropagation(): void;
+    }) {
+      if (e.button !== 1) return;
+      e.stopPropagation();
+      if (openExternalUrl) {
+        e.preventDefault();
+        openExternalUrl(safeHref);
+      }
+    },
+  };
+}
+
+function ExternalLink({
+  href,
+  children,
+}: {
+  readonly href?: string;
+  readonly children?: React.ReactNode;
+}) {
+  const openExternalUrl = useContext(ExternalLinkOpenerContext);
+  const safeHref = href ? sanitizeHttpUrl(href) : null;
+  if (!safeHref) {
+    return <>{children}</>;
+  }
+
+  const { onClick, onAuxClick } = createExternalLinkHandlers(
+    safeHref,
+    openExternalUrl,
+  );
+
+  return (
+    <a
+      href={safeHref}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={onClick}
+      onAuxClick={onAuxClick}
+      className="rounded-sm text-blue-400 underline decoration-blue-400/40 underline-offset-2 hover:text-blue-300 hover:decoration-blue-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/70"
+    >
+      {children}
+    </a>
   );
 }
 
@@ -445,21 +640,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
   a({ href, children }) {
-    const safeHref = href ? sanitizeHttpUrl(href) : null;
-    if (!safeHref) {
-      return <>{children}</>;
-    }
-    return (
-      <a
-        href={safeHref}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => e.stopPropagation()}
-        className="text-blue-400 underline decoration-blue-400/40 underline-offset-2 hover:text-blue-300 hover:decoration-blue-300"
-      >
-        {children}
-      </a>
-    );
+    return <ExternalLink href={href}>{children}</ExternalLink>;
   },
   pre({ children }) {
     const child = React.Children.toArray(children)[0];

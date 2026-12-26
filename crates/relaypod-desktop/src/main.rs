@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diagnostics;
+mod external_url;
 mod worktree_shell;
 
 use relaypod_client::{
@@ -772,6 +773,7 @@ fn main() {
             host_get_runtime_snapshots,
             host_start_or_reload_runtime,
             host_open_logs_folder,
+            external_url::host_open_external_url,
             host_stop_runtime_agent,
             host_detect_installed_harnesses,
             host_get_worktree_settings,

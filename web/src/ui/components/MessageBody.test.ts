@@ -1,7 +1,13 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyCodeText, MessageBody, sanitizeHttpUrl } from "./MessageBody.js";
+import {
+  copyCodeText,
+  createExternalLinkHandlers,
+  MessageBody,
+  sanitizeHttpUrl,
+  splitTrailingPlainUrlPunctuation,
+} from "./MessageBody.js";
 
 function render(body: string): string {
   return renderToStaticMarkup(React.createElement(MessageBody, { body }));
@@ -245,5 +251,128 @@ describe("MessageBody Markdown rendering", () => {
     const partialTable = render("| Col A | Col B |");
     expect(partialTable).not.toContain("<table");
     expect(partialTable).toContain("| Col A | Col B |");
+  });
+
+  it("autolinks plain http/https and www. URLs while keeping trailing punctuation outside", () => {
+    const md = [
+      "Visit https://github.com/parsablelabs/relaypod/issues/26.",
+      "Also check (http://example.com/a(b)), https://example.com/q?x=1&y=2; and https://example.com/done!",
+      "Read \u201chttps://example.com/path\u201d. Also \u201chttps://example.com/period.\u201d and \u2018https://example.com/single\u2019.",
+      "Wrapped {https://example.com/curly}, \u00abhttps://example.com/guillemet\u00bb, https://example.com/cjk\u3002 and https://example.com/api/{id}.",
+      "Bare www.example.com, [www.example.com], and \u201cwww.example.com/docs\u201d. are clickable, as is [www.example.com](https://www.example.com).",
+      "Profile https://example.com/@martek/post stays a clean link.",
+    ].join("\n");
+
+    const html = render(md);
+    expect(html).toContain(
+      "href=\"https://github.com/parsablelabs/relaypod/issues/26\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://github.com/parsablelabs/relaypod/issues/26</a>.");
+    expect(html).toContain(
+      "href=\"http://example.com/a(b)\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">http://example.com/a(b)</a>),");
+    expect(html).toContain(
+      "href=\"https://example.com/q?x=1&amp;y=2\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/q?x=1&amp;y=2</a>;");
+    expect(html).toContain(">https://example.com/done</a>!");
+
+    // Typographic & adjacent non-ASCII punctuation stays outside plain URL links
+    expect(html).toContain(
+      "href=\"https://example.com/path\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/path</a>\u201d.");
+    expect(html).not.toContain("%E2%80%9D");
+    expect(html).toContain(
+      "href=\"https://example.com/period\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/period</a>.\u201d");
+    expect(html).toContain(
+      "href=\"https://example.com/single\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/single</a>\u2019.");
+    expect(html).toContain(">https://example.com/curly</a>},");
+    expect(html).toContain(">https://example.com/guillemet</a>\u00bb,");
+    expect(html).toContain(">https://example.com/cjk</a>\u3002");
+    expect(html).toContain(">https://example.com/api/{id}</a>.");
+
+    // GFM www. autolinks and explicit Markdown links are clickable with punctuation outside
+    expect(html).toContain(
+      "href=\"http://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(
+      "href=\"http://www.example.com/docs\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">www.example.com/docs</a>\u201d.");
+    expect(html).toContain(
+      "href=\"https://www.example.com/\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html.match(/>www\.example\.com<\/a>/g)).toHaveLength(3);
+
+    expect(html).toContain(
+      "href=\"https://example.com/@martek/post\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(">https://example.com/@martek/post</a>");
+    expect(html).not.toContain(">@martek</span>");
+    expect(html).toContain("focus-visible:ring-2");
+  });
+
+  it("handles long trailing punctuation and bracket suffixes in linear time", () => {
+    const ellipses = "\u2026".repeat(8000);
+    const parens = ")".repeat(8000);
+
+    const splitEllipses = splitTrailingPlainUrlPunctuation(
+      `https://example.com/path${ellipses}`,
+    );
+    expect(splitEllipses.url).toBe("https://example.com/path");
+    expect(splitEllipses.trailing).toBe(ellipses);
+
+    const splitParens = splitTrailingPlainUrlPunctuation(
+      `https://example.com/a(b)${parens}`,
+    );
+    expect(splitParens.url).toBe("https://example.com/a(b)");
+    expect(splitParens.trailing).toBe(parens);
+
+    const start = performance.now();
+    const html = render(`See https://example.com/path${ellipses}`);
+    const elapsedMs = performance.now() - start;
+
+    expect(html).toContain(
+      "href=\"https://example.com/path\" target=\"_blank\" rel=\"noopener noreferrer\"",
+    );
+    expect(html).toContain(`>https://example.com/path</a>${ellipses}`);
+    expect(elapsedMs).toBeLessThan(150);
+  });
+
+  it("routes link activation to host opener on desktop and preserves native browser tab navigation on web", () => {
+    const url = "https://github.com/parsablelabs/relaypod/issues/26";
+
+    // Desktop: preventDefault + stopPropagation + invoke opener
+    const opener = vi.fn();
+    const desktopHandlers = createExternalLinkHandlers(url, opener);
+    const clickEvent = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    desktopHandlers.onClick(clickEvent);
+    expect(clickEvent.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(clickEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(opener).toHaveBeenCalledWith(url);
+
+    // Desktop middle-click opens via host opener; right-click (button 2) is ignored
+    const middleClick = { button: 1, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    desktopHandlers.onAuxClick(middleClick);
+    expect(middleClick.preventDefault).toHaveBeenCalledTimes(1);
+    expect(opener).toHaveBeenCalledTimes(2);
+
+    const rightClick = { button: 2, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    desktopHandlers.onAuxClick(rightClick);
+    expect(rightClick.preventDefault).not.toHaveBeenCalled();
+    expect(opener).toHaveBeenCalledTimes(2);
+
+    // Web (opener === null): stopPropagation only, let native <a target="_blank"> handle it
+    const webHandlers = createExternalLinkHandlers(url, null);
+    const webClick = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    webHandlers.onClick(webClick);
+    expect(webClick.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(webClick.preventDefault).not.toHaveBeenCalled();
   });
 });
