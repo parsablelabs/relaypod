@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { channelDraftKey, type Channel, type Identity } from "../api/index.js";
+import { agentHandleAction, appendMention } from "./agentHandle.js";
 import { RelayPodProvider, useRelayPod } from "./context.js";
 import { AgentHandleMenu } from "./components/AgentHandleMenu.js";
 import { AgentModal } from "./components/AgentModal.js";
@@ -79,6 +80,7 @@ function RelayPodShell() {
   const [contextMenu, setContextMenu] =
     useState<MessageContextMenuState | null>(null);
   const contentSplitRef = useRef<HTMLDivElement | null>(null);
+  const channelComposerRef = useRef<HTMLTextAreaElement | null>(null);
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
   const feedStickToBottomRef = useRef(true);
   const handledFeedFocusSeqRef = useRef<number | null>(null);
@@ -190,6 +192,37 @@ function RelayPodShell() {
     feedStickToBottomRef.current = distanceFromBottom < 120;
   };
 
+  const handleAgentClick = (agent: Identity) => {
+    const action = agentHandleAction(agent, state.activeWorkers);
+    if (!action) return;
+
+    if (action.kind === "activity") {
+      setShowUnread(false);
+      const { channel_id, thread_id } = action.worker;
+      if (thread_id) {
+        if (channel_id === activeChannelId) {
+          void openThread(thread_id);
+        } else {
+          void jumpToMessage(channel_id, thread_id);
+        }
+      } else {
+        void selectChannel(channel_id);
+      }
+      return;
+    }
+
+    if (!draftKey) return;
+    setShowUnread(false);
+    updateDraft(draftKey, (current) => appendMention(current, agent.handle));
+    requestAnimationFrame(() => {
+      const textarea = channelComposerRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      const end = textarea.value.length;
+      textarea.setSelectionRange(end, end);
+    });
+  };
+
   const handleSend = async () => {
     if (!activeChannelId || !draft.trim()) return;
     feedStickToBottomRef.current = true;
@@ -246,6 +279,7 @@ function RelayPodShell() {
           setEditingAgent(null);
           setShowAgentModal(true);
         }}
+        onAgentClick={handleAgentClick}
         onEditAgent={(agent) => {
           setEditingAgent(agent);
           setShowAgentModal(true);
@@ -676,6 +710,7 @@ function RelayPodShell() {
         {/* Composer */}
         {!showUnread && activeChannel && (
           <Composer
+            textareaRef={channelComposerRef}
             value={draft}
             onChange={(next) => updateDraft(draftKey, next)}
             onSubmit={handleSend}

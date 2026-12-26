@@ -139,7 +139,10 @@ export interface RelayPodContextValue {
     requestId: string,
     decision: ApprovalDecision,
   ) => Promise<void>;
-  readonly updateDraft: (key: string, value: string) => void;
+  readonly updateDraft: (
+    key: string,
+    value: string | ((draft: string) => string),
+  ) => void;
   readonly startOrReloadRuntime: (workspaceId: string) => Promise<void>;
   readonly openLogsFolder: () => Promise<void>;
   readonly stopRuntimeAgent: (
@@ -964,9 +967,16 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [activeEndpoint, runEffect],
   );
 
-  const updateDraft = useCallback((key: string, value: string) => {
-    setState((prev) => setDraft(prev, key, value));
-  }, []);
+  const updateDraft = useCallback<RelayPodContextValue["updateDraft"]>(
+    (key, value) => {
+      setState((prev) => {
+        const current = prev.drafts[key] ?? "";
+        const next = typeof value === "function" ? value(current) : value;
+        return next === current ? prev : setDraft(prev, key, next);
+      });
+    },
+    [],
+  );
 
   const startOrReloadRuntime = useCallback(
     async (workspaceId: string) => {
