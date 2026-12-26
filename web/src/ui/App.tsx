@@ -22,6 +22,7 @@ import {
 } from "./components/AgentStreamCard.js";
 import { ChannelSettingsModal } from "./components/ChannelSettingsModal.js";
 import { Composer } from "./components/Composer.js";
+import { DeleteMessageDialog } from "./components/DeleteMessageDialog.js";
 import { MessageBody } from "./components/MessageBody.js";
 import {
   MessageContextMenu,
@@ -77,6 +78,7 @@ function RelayPodShell() {
   const [newChannelDesc, setNewChannelDesc] = useState("");
   const [deletingChannel, setDeletingChannel] = useState<Channel | null>(null);
   const [isDeletingChannel, setIsDeletingChannel] = useState(false);
+  const [messageToDeleteId, setMessageToDeleteId] = useState<string | null>(null);
   const [threadWidthPct, setThreadWidthPct] = useState(50);
   const [isResizingThread, setIsResizingThread] = useState(false);
   const [contextMenu, setContextMenu] =
@@ -125,6 +127,15 @@ function RelayPodShell() {
   const messages = activeChannelId
     ? (state.messagesByChannel[activeChannelId] ?? [])
     : [];
+  const messageToDelete = messageToDeleteId
+    ? messages.find((msg) => msg.id === messageToDeleteId)
+    : undefined;
+  const workspaceId = activeWorkspace?.id;
+
+  useEffect(() => {
+    setMessageToDeleteId(null);
+  }, [workspaceId, activeChannelId]);
+
   const unreadThreadIds = useMemo(
     () => new Set(state.unread.map((item) => item.parent_id ?? item.message_id)),
     [state.unread],
@@ -575,7 +586,7 @@ function RelayPodShell() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void deleteMessage(msg.id)}
+                      onClick={() => setMessageToDeleteId(msg.id)}
                       className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
                       title="Delete message"
                     >
@@ -800,6 +811,15 @@ function RelayPodShell() {
           setEditingAgent(null);
         }}
       />
+
+      {messageToDelete && (
+        <DeleteMessageDialog
+          key={messageToDelete.id}
+          message={messageToDelete}
+          onDelete={deleteMessage}
+          onClose={() => setMessageToDeleteId((id) => id === messageToDelete.id ? null : id)}
+        />
+      )}
 
       {deletingChannel && (
         <div
