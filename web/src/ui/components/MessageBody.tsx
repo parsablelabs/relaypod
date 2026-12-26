@@ -9,37 +9,17 @@ const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
 const UNCLOSED_MD_LINK_PREFIX_RE = /\[[^\]\n]*\]\(\s*$/;
 const BARE_WWW_AUTOLINK_RE = /^www\./i;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
-const TRAILING_URL_PUNCT_CHARS = new Set([
-  ".",
-  ",",
-  ";",
-  ":",
-  "!",
-  "?",
-  "*",
-  "_",
-  "~",
-  "\"",
-  "'",
-  "\u201d",
-  "\u2019",
-  "\u00bb",
-  "\u203a",
-  "\u300d",
-  "\u300f",
-  "\u3011",
-  "\u300b",
-  "\u3009",
-  "\uff09",
-  "\u3002",
-  "\uff0c",
-  "\u3001",
-  "\uff01",
-  "\uff1f",
-  "\uff1b",
-  "\uff1a",
-  "\u2026",
-]);
+const TRAILING_URL_PUNCT_CHARS = new Set(
+  ".,;:!?*_~\"'\u201d\u2019\u00bb\u203a\u300d\u300f\u3011\u300b\u3009\uff09\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\u2026",
+);
+const BRACKET_DELTAS: Readonly<Record<string, readonly [")" | "]" | "}", number]>> = {
+  "(": [")", -1],
+  ")": [")", 1],
+  "[": ["]", -1],
+  "]": ["]", 1],
+  "{": ["}", -1],
+  "}": ["}", 1],
+};
 
 /**
  * Optional external URL opener provided by the host runtime (e.g. Tauri desktop).
@@ -268,55 +248,29 @@ export function splitTrailingPlainUrlPunctuation(rawUrl: string): {
   let end = rawUrl.length;
   if (end === 0) return { url: rawUrl, trailing: "" };
 
-  const tailChar = rawUrl[end - 1]!;
-  if (
-    !TRAILING_URL_PUNCT_CHARS.has(tailChar) &&
-    tailChar !== ")" &&
-    tailChar !== "]" &&
-    tailChar !== "}"
-  ) {
+  const tail = rawUrl[end - 1]!;
+  if (!TRAILING_URL_PUNCT_CHARS.has(tail) && tail !== ")" && tail !== "]" && tail !== "}") {
     return { url: rawUrl, trailing: "" };
   }
 
-  let bracketExcess: { ")": number; "]": number; "}": number } | null = null;
-  const getBracketExcess = () => {
-    if (bracketExcess === null) {
-      let parens = 0;
-      let squares = 0;
-      let curlies = 0;
+  let excess: { ")": number; "]": number; "}": number } | null = null;
+  const getExcess = () => {
+    if (excess === null) {
+      excess = { ")": 0, "]": 0, "}": 0 };
       for (let i = 0; i < end; i++) {
-        switch (rawUrl[i]) {
-          case "(":
-            parens--;
-            break;
-          case ")":
-            parens++;
-            break;
-          case "[":
-            squares--;
-            break;
-          case "]":
-            squares++;
-            break;
-          case "{":
-            curlies--;
-            break;
-          case "}":
-            curlies++;
-            break;
-        }
+        const entry = BRACKET_DELTAS[rawUrl[i]!];
+        if (entry) excess[entry[0]] += entry[1];
       }
-      bracketExcess = { ")": parens, "]": squares, "}": curlies };
     }
-    return bracketExcess;
+    return excess;
   };
 
   while (end > 0) {
     const ch = rawUrl[end - 1]!;
     if (ch === ")" || ch === "]" || ch === "}") {
-      const excess = getBracketExcess();
-      if (excess[ch] <= 0) break;
-      excess[ch]--;
+      const counts = getExcess();
+      if (counts[ch] <= 0) break;
+      counts[ch]--;
       end--;
     } else if (TRAILING_URL_PUNCT_CHARS.has(ch)) {
       end--;
@@ -325,18 +279,11 @@ export function splitTrailingPlainUrlPunctuation(rawUrl: string): {
     }
   }
 
-  if (end === rawUrl.length) {
-    return { url: rawUrl, trailing: "" };
-  }
-
+  if (end === rawUrl.length) return { url: rawUrl, trailing: "" };
   const candidate = rawUrl.slice(0, end);
-  if (!sanitizeHttpUrl(candidate)) {
-    return { url: rawUrl, trailing: "" };
-  }
-  return {
-    url: candidate,
-    trailing: rawUrl.slice(end),
-  };
+  return sanitizeHttpUrl(candidate)
+    ? { url: candidate, trailing: rawUrl.slice(end) }
+    : { url: rawUrl, trailing: "" };
 }
 
 function normalizeGfmAutolinks(node: MdastNode, source: string): void {
@@ -765,14 +712,8 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export function MessageBody({
-  body,
-  onOpenExternalUrl,
-}: {
-  readonly body: string;
-  readonly onOpenExternalUrl?: (url: string) => void;
-}) {
-  const content = (
+export function MessageBody({ body }: { readonly body: string }) {
+  return (
     <div className="space-y-1.5 text-[13.5px] leading-relaxed text-zinc-200 break-words">
       <Markdown
         remarkPlugins={REMARK_PLUGINS}
@@ -784,13 +725,4 @@ export function MessageBody({
       </Markdown>
     </div>
   );
-
-  if (onOpenExternalUrl) {
-    return (
-      <ExternalLinkOpenerContext.Provider value={onOpenExternalUrl}>
-        {content}
-      </ExternalLinkOpenerContext.Provider>
-    );
-  }
-  return content;
 }

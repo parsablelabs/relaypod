@@ -146,7 +146,6 @@ export interface RelayPodContextValue {
   ) => void;
   readonly startOrReloadRuntime: (workspaceId: string) => Promise<void>;
   readonly openLogsFolder: () => Promise<void>;
-  readonly openExternalUrl: (url: string) => Promise<void>;
   readonly stopRuntimeAgent: (
     workspaceId: string,
     tokenName: string,
@@ -995,29 +994,22 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
     [runEffect],
   );
 
-  const openExternalUrl = useCallback(
-    async (url: string) => {
-      try {
-        await runEffect(Effect.flatMap(HostApi, (h) => h.openExternalUrl(url)));
-      } catch (err) {
-        setErrorBanner(
-          err instanceof Error
-            ? err.message
-            : `Failed to open external link: ${String(err)}`,
-        );
-      }
-    },
-    [runEffect],
-  );
-
   const desktopExternalLinkOpener = useMemo(
     () =>
       isTauriRuntime()
         ? (url: string) => {
-            void openExternalUrl(url);
+            void runEffect(
+              Effect.flatMap(HostApi, (h) => h.openExternalUrl(url)),
+            ).catch((err: unknown) => {
+              setErrorBanner(
+                err instanceof Error
+                  ? err.message
+                  : `Failed to open external link: ${String(err)}`,
+              );
+            });
           }
         : null,
-    [openExternalUrl],
+    [runEffect],
   );
 
   const stopRuntimeAgent = useCallback(
@@ -1473,7 +1465,6 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       updateDraft,
       startOrReloadRuntime,
       openLogsFolder,
-      openExternalUrl,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
       refreshWorktrees,
@@ -1542,7 +1533,6 @@ export function RelayPodProvider({ children }: { children: React.ReactNode }) {
       updateDraft,
       startOrReloadRuntime,
       openLogsFolder,
-      openExternalUrl,
       stopRuntimeAgent,
       refreshRuntimeSnapshots,
       refreshWorktrees,

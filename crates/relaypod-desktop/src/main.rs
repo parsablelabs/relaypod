@@ -752,24 +752,6 @@ fn main() {
 
     tauri::Builder::default()
         .manage(host)
-        .plugin(
-            tauri::plugin::Builder::<tauri::Wry, ()>::new("external-nav-guard")
-                .on_navigation(|_webview, url| {
-                    if external_url::is_internal_webview_url(url) {
-                        return true;
-                    }
-                    if matches!(url.scheme(), "http" | "https") {
-                        let target = url.as_str().to_owned();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            if let Err(err) = external_url::open_external_url_blocking(&target) {
-                                warn!(url = %target, error = %err, "failed to open intercepted external URL");
-                            }
-                        });
-                    }
-                    false
-                })
-                .build(),
-        )
         .setup(move |app| {
             let log_dir = app.path().app_log_dir().map_err(|err| err.to_string());
             diagnostics::init(log_dir.as_deref().map_err(String::as_str));
