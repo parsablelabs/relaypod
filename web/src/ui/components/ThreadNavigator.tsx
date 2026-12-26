@@ -13,6 +13,7 @@ interface ThreadNavigatorProps {
   readonly navigatedMessageId: string | null;
   readonly scrollRef: RefObject<HTMLDivElement | null>;
   readonly onScroll: () => void;
+  readonly onScrollInput: () => void;
   readonly onNavigate: (messageId: string) => void;
   readonly children: ReactNode;
 }
@@ -22,6 +23,7 @@ export function ThreadNavigator({
   navigatedMessageId,
   scrollRef,
   onScroll,
+  onScrollInput,
   onNavigate,
   children,
 }: ThreadNavigatorProps) {
@@ -81,7 +83,13 @@ export function ThreadNavigator({
 
   return (
     <div className="flex min-h-0 flex-1">
-      <div ref={scrollRef} onScroll={onScroll} className="min-w-0 flex-1 overflow-y-auto p-4">
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        onWheel={onScrollInput}
+        onTouchMove={onScrollInput}
+        className="min-w-0 flex-1 overflow-y-auto p-4"
+      >
         <div ref={contentRef} className="space-y-4">
           {children}
         </div>

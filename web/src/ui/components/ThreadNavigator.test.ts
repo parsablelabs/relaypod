@@ -73,6 +73,7 @@ describe("ThreadNavigator", () => {
       navigatedMessageId: agent.id,
       scrollRef: createRef<HTMLDivElement>(),
       onScroll: () => {},
+      onScrollInput: () => {},
       onNavigate: () => {},
       children: null,
     }));

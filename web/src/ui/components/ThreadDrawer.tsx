@@ -173,14 +173,16 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     )
     .join("|");
 
+  const clearJumpScrollTimer = useCallback(() => {
+    window.clearTimeout(jumpScrollTimerRef.current);
+    jumpScrollTimerRef.current = undefined;
+  }, []);
+
   useEffect(() => {
     stickToBottomRef.current = true;
     setNavigatedMessageId(null);
-    return () => {
-      window.clearTimeout(jumpScrollTimerRef.current);
-      jumpScrollTimerRef.current = undefined;
-    };
-  }, [activeThreadId]);
+    return clearJumpScrollTimer;
+  }, [activeThreadId, clearJumpScrollTimer]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -200,7 +202,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const waitForJumpToSettle = useCallback(() => {
     // Smooth scrolling emits intermediate events near the starting edge.
     // Wait for scrolling to settle, including jumps that don't move the viewport.
-    window.clearTimeout(jumpScrollTimerRef.current);
+    clearJumpScrollTimer();
     jumpScrollTimerRef.current = window.setTimeout(() => {
       jumpScrollTimerRef.current = undefined;
       const el = scrollRef.current;
@@ -209,7 +211,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         stickToBottomRef.current = true;
       }
     }, JUMP_SCROLL_IDLE_MS);
-  }, []);
+  }, [clearJumpScrollTimer]);
 
   const jumpToMessage = useCallback((messageId: string) => {
     const target = scrollRef.current?.querySelector<HTMLElement>(
@@ -267,6 +269,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const handleSend = async () => {
     if (!draft.trim()) return;
     stickToBottomRef.current = true;
+    setNavigatedMessageId(null);
+    if (jumpScrollTimerRef.current !== undefined) {
+      clearJumpScrollTimer();
+      // Supersede an in-flight smooth jump before the reply arrives.
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
     await sendMessage(activeChannelId, draft, activeThreadId);
     if (latestResponder) {
       const nextMention = `@${latestResponder.handle} `;
@@ -466,6 +475,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
         navigatedMessageId={navigatedMessageId}
         scrollRef={scrollRef}
         onScroll={handleScroll}
+        onScrollInput={clearJumpScrollTimer}
         onNavigate={jumpToMessage}
       >
         {parent && (
