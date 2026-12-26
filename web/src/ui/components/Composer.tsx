@@ -3,6 +3,7 @@ import { Bot, Send, User } from "lucide-react";
 import type { Identity } from "../../api/index.js";
 
 interface ComposerProps {
+  readonly textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   readonly value: string;
   readonly onChange: (next: string) => void;
   readonly onSubmit: () => Promise<void> | void;
@@ -26,13 +27,15 @@ function findMentionAtCursor(text: string, cursor: number): MentionMatch | null 
 }
 
 export function Composer({
+  textareaRef: passedTextareaRef,
   value,
   onChange,
   onSubmit,
   identities,
   placeholder,
 }: ComposerProps) {
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaRef = passedTextareaRef ?? localTextareaRef;
   const [cursorPos, setCursorPos] = useState(value.length);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);

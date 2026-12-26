@@ -6,6 +6,7 @@ interface SidebarProps {
   readonly onOpenCreateChannel: () => void;
   readonly onOpenChannelSettings: (channel: Channel) => void;
   readonly onOpenCreateAgent: () => void;
+  readonly onAgentClick: (identity: Identity) => void;
   readonly onEditAgent: (identity: Identity) => void;
   readonly onSelectChannel: (channelId: string) => void;
   readonly onToggleUnread: () => void;
@@ -16,6 +17,7 @@ export function Sidebar({
   onOpenCreateChannel,
   onOpenChannelSettings,
   onOpenCreateAgent,
+  onAgentClick,
   onEditAgent,
   onSelectChannel,
   onToggleUnread,
@@ -158,7 +160,11 @@ export function Sidebar({
                   key={agent.id}
                   className="group flex items-center rounded-lg transition-colors hover:bg-zinc-800/60"
                 >
-                  <div className="flex min-w-0 flex-1 items-start gap-2 px-2 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onAgentClick(agent)}
+                    className="flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-1.5 text-left"
+                  >
                     <span className="relative mt-0.5 shrink-0">
                       <Bot className="h-3.5 w-3.5 text-violet-400" />
                       <span
@@ -171,20 +177,20 @@ export function Sidebar({
                         }`}
                       />
                     </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex gap-1 text-xs font-medium text-zinc-200">
+                    <span className="min-w-0 flex-1">
+                      <span className="flex gap-1 text-xs font-medium text-zinc-200">
                         <span className="truncate">@{agent.handle}</span>
                         <span className="shrink-0 tabular-nums text-zinc-400">
                           ({agent.pending_unread_count ?? agent.unread_count})
                         </span>
-                      </div>
+                      </span>
                       {meta && (
-                        <div className="truncate font-mono text-[10px] text-zinc-500">
+                        <span className="block truncate font-mono text-[10px] text-zinc-500">
                           {meta}
-                        </div>
+                        </span>
                       )}
-                    </div>
-                  </div>
+                    </span>
+                  </button>
                   <button
                     type="button"
                     title={`@${agent.handle} settings`}
