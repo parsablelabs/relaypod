@@ -2235,12 +2235,8 @@ where
     FI: FnOnce() -> FIFut,
     FIFut: std::future::Future<Output = bool>,
 {
-    let needs_channel = (!is_resume && target.prompt.is_none())
-        || target
-            .prompt
-            .as_deref()
-            .is_some_and(|p| p.contains("{{channel_description}}"));
-    let needs_prior_thread = !is_resume && target.prompt.is_none() && item.parent_id.is_some();
+    let needs_channel = !is_resume;
+    let needs_prior_thread = !is_resume && item.parent_id.is_some();
     let needs_server_instructions = !is_resume;
 
     let resolve_channel = |res: Result<Vec<Channel>>| match res {
@@ -2357,16 +2353,7 @@ pub(crate) fn build_agent_prompt(
 
     let reply = format_reply_instructions(channel_name, thread_id, &item.id);
     let mention_guidance = "Other agents only wake up when explicitly @mentioned by their exact @handle. If asked to talk to, involve, or check on another person or agent by name (even without `@` or possibly misspelled), call RelayPod MCP `list_identities` to find the closest matching `@handle` and check their `online`/`busy` status, then `@mention` that exact handle in your message (and note if they are offline).";
-    let base = if let Some(ref custom) = target.prompt {
-        render_exec_template(
-            custom,
-            handle,
-            item,
-            thread_id,
-            channel_name,
-            channel_description,
-        )
-    } else if is_resume {
+    let base = if is_resume {
         format!(
             "Follow-up reply for @{} in RelayPod channel #{} (thread {}, unread {}) from @{}:\n\n{}\n\n{reply} Use RelayPod MCP tools. {mention_guidance}",
             handle, channel_name, thread_id, item.id, item.author_handle, item.body
@@ -2387,12 +2374,35 @@ pub(crate) fn build_agent_prompt(
     };
 
     if !is_resume {
+        let mut sections = Vec::new();
         let directive = format_turn1_instructions_directive(
             has_server_instructions,
             target.instructions_file.as_deref(),
         );
         if !directive.is_empty() {
-            return format!("{}\n\n{}", directive.trim_end(), base);
+            sections.push(directive.trim_end().to_string());
+        }
+        if let Some(custom) = target
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rendered = render_exec_template(
+                custom,
+                handle,
+                item,
+                thread_id,
+                channel_name,
+                channel_description,
+            );
+            sections.push(format!(
+                "Custom agent instructions (additive to team norms and agent-instructions.md):\n{rendered}"
+            ));
+        }
+        if !sections.is_empty() {
+            sections.push(base);
+            return sections.join("\n\n");
         }
     }
 
@@ -2976,7 +2986,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_prompt_skips_channel_context_block_and_custom_prompt_supports_placeholder() {
+    fn resume_prompt_skips_channel_context_block_and_custom_instructions_are_additive() {
         let target = sample_target(None);
         let item = sample_unread_item(Some("m1"));
         let channel = sample_channel("backend", "API & auth service");
@@ -2996,10 +3006,32 @@ mod tests {
         );
         assert!(!resume_prompt.contains("Channel description:"));
 
-        let custom_target =
-            sample_target(Some("In #{{channel}} ({{channel_description}}): {{body}}"));
+        let mut custom_target = sample_target(Some(
+            "Focus on critical gaps and modularity in #{{channel}} ({{channel_description}}).",
+        ));
+        custom_target.instructions_file = Some(PathBuf::from("/home/user/agent-instructions.md"));
         let custom_prompt = build_agent_prompt(
             &custom_target,
+            "codex",
+            &item,
+            "m1",
+            false,
+            Some(&channel),
+            Some("@alice (thread root): Let's audit auth"),
+            true,
+        );
+        assert!(custom_prompt.starts_with(
+            "First call RelayPod MCP get_instructions to read the server team instructions, then also read your agent instructions file at /home/user/agent-instructions.md (both apply additively).\n\nCustom agent instructions (additive to team norms and agent-instructions.md):\nFocus on critical gaps and modularity in #backend (API & auth service).\n\nYou are @codex."
+        ));
+        assert!(custom_prompt.contains("Channel: #backend\nChannel description: API & auth service"));
+        assert!(custom_prompt.contains("@alice (thread root): Let's audit auth"));
+        assert!(custom_prompt.contains("@codex please review the auth flow"));
+        assert!(custom_prompt.contains("Include ack_unread_id=\"u1\""));
+
+        // Blank custom instructions are ignored
+        let blank_target = sample_target(Some("   \n\t  "));
+        let blank_prompt = build_agent_prompt(
+            &blank_target,
             "codex",
             &item,
             "m1",
@@ -3008,10 +3040,26 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(
-            custom_prompt,
-            "In #backend (API & auth service): @codex please review the auth flow"
+        assert!(!blank_prompt.contains("Custom agent instructions"));
+        assert!(blank_prompt.starts_with("You are @codex."));
+
+        // Resume omits custom agent instructions (already present from turn 1) and keeps the message
+        let custom_resume = build_agent_prompt(
+            &custom_target,
+            "codex",
+            &item,
+            "m1",
+            true,
+            Some(&channel),
+            None,
+            true,
         );
+        assert!(!custom_resume.contains("Custom agent instructions"));
+        assert!(!custom_resume.contains("get_instructions"));
+        assert!(
+            custom_resume.starts_with("Follow-up reply for @codex in RelayPod channel #backend")
+        );
+        assert!(custom_resume.contains("@codex please review the auth flow"));
     }
 
     #[tokio::test]

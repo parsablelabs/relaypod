@@ -1,0 +1,109 @@
+{
+  "hash": "eb8685a3",
+  "configHash": "9955d400",
+  "lockfileHash": "64e8edc5",
+  "browserHash": "7fb0081a",
+  "optimized": {
+    "react/jsx-dev-runtime": {
+      "src": "../../node_modules/.pnpm/react@19.3.1/node_modules/react/jsx-dev-runtime.js",
+      "file": "react_jsx-dev-runtime.js",
+      "fileHash": "de082896",
+      "needsInterop": true
+    },
+    "react": {
+      "src": "../../node_modules/.pnpm/react@19.3.1/node_modules/react/index.js",
+      "file": "react.js",
+      "fileHash": "0d763af8",
+      "needsInterop": true
+    },
+    "react-dom/client": {
+      "src": "../../node_modules/.pnpm/react-dom@19.3.1_react@19.3.1/node_modules/react-dom/client.js",
+      "file": "react-dom_client.js",
+      "fileHash": "d0d132e1",
+      "needsInterop": true
+    },
+    "lucide-react": {
+      "src": "../../node_modules/.pnpm/lucide-react@0.511.0_react@19.3.1/node_modules/lucide-react/dist/esm/lucide-react.js",
+      "file": "lucide-react.js",
+      "fileHash": "a88aa1b2",
+      "needsInterop": false
+    },
+    "react-dom": {
+      "src": "../../node_modules/.pnpm/react-dom@19.3.1_react@19.3.1/node_modules/react-dom/index.js",
+      "file": "react-dom.js",
+      "fileHash": "07335a4e",
+      "needsInterop": true
+    },
+    "@base-ui/react/dialog": {
+      "src": "../../node_modules/.pnpm/@base-ui+react@1.10.0_@types+react@19.3.4_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@base-ui/react/dialog/index.mjs",
+      "file": "@base-ui_react_dialog.js",
+      "fileHash": "eb70d9ef",
+      "needsInterop": false
+    },
+    "@xterm/addon-fit": {
+      "src": "../../node_modules/.pnpm/@xterm+addon-fit@0.11.0/node_modules/@xterm/addon-fit/lib/addon-fit.mjs",
+      "file": "@xterm_addon-fit.js",
+      "fileHash": "e7e44f9b",
+      "needsInterop": false
+    },
+    "@xterm/xterm": {
+      "src": "../../node_modules/.pnpm/@xterm+xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs",
+      "file": "@xterm_xterm.js",
+      "fileHash": "3844c8f9",
+      "needsInterop": false
+    },
+    "react-markdown": {
+      "src": "../../node_modules/.pnpm/react-markdown@10.1.0_@types+react@19.3.4_react@19.3.1/node_modules/react-markdown/index.js",
+      "file": "react-markdown.js",
+      "fileHash": "3eaeab9d",
+      "needsInterop": false
+    },
+    "remark-breaks": {
+      "src": "../../node_modules/.pnpm/remark-breaks@4.0.0/node_modules/remark-breaks/index.js",
+      "file": "remark-breaks.js",
+      "fileHash": "bec40cce",
+      "needsInterop": false
+    },
+    "remark-gfm": {
+      "src": "../../node_modules/.pnpm/remark-gfm@4.0.1/node_modules/remark-gfm/index.js",
+      "file": "remark-gfm.js",
+      "fileHash": "c44001ec",
+      "needsInterop": false
+    },
+    "@tauri-apps/api/core": {
+      "src": "../../node_modules/.pnpm/@tauri-apps+api@2.13.0/node_modules/@tauri-apps/api/core.js",
+      "file": "@tauri-apps_api_core.js",
+      "fileHash": "909f59ba",
+      "needsInterop": false
+    },
+    "effect": {
+      "src": "../../node_modules/.pnpm/effect@3.22.6/node_modules/effect/dist/esm/index.js",
+      "file": "effect.js",
+      "fileHash": "815ce83f",
+      "needsInterop": false
+    }
+  },
+  "chunks": {
+    "chunk-7Y6Y2PPQ": {
+      "file": "chunk-7Y6Y2PPQ.js"
+    },
+    "chunk-5Y7STAEC": {
+      "file": "chunk-5Y7STAEC.js"
+    },
+    "chunk-3DAHO4OH": {
+      "file": "chunk-3DAHO4OH.js"
+    },
+    "chunk-RIZGZYXW": {
+      "file": "chunk-RIZGZYXW.js"
+    },
+    "chunk-DW2F4TLB": {
+      "file": "chunk-DW2F4TLB.js"
+    },
+    "chunk-IM2B77FX": {
+      "file": "chunk-IM2B77FX.js"
+    },
+    "chunk-DP4XHQAG": {
+      "file": "chunk-DP4XHQAG.js"
+    }
+  }
+}
