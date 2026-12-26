@@ -59,7 +59,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
-  const jumpScrollTimerRef = useRef<number | undefined>(undefined);
+  const pendingJumpRef = useRef<{ timer: number; finishAtTop: boolean } | undefined>(undefined);
   const handledFocusSeqRef = useRef<number | null>(null);
   const lastTriggerByThreadRef = useRef<Record<string, string>>({});
   const lastAutoPrefillByThreadRef = useRef<Record<string, string>>({});
@@ -175,8 +175,8 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     .join("|");
 
   const clearJumpScrollTimer = useCallback(() => {
-    window.clearTimeout(jumpScrollTimerRef.current);
-    jumpScrollTimerRef.current = undefined;
+    window.clearTimeout(pendingJumpRef.current?.timer);
+    pendingJumpRef.current = undefined;
   }, []);
 
   useEffect(() => {
@@ -200,18 +200,25 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     }
   }, [activeThreadId, replies.length, streamSignature, focusedMessage]);
 
-  const waitForJumpToSettle = useCallback(() => {
+  const waitForJumpToSettle = useCallback((finishAtTop: boolean) => {
     // Smooth scrolling emits intermediate events near the starting edge.
     // Wait for scrolling to settle, including jumps that don't move the viewport.
     clearJumpScrollTimer();
-    jumpScrollTimerRef.current = window.setTimeout(() => {
-      jumpScrollTimerRef.current = undefined;
+    const timer = window.setTimeout(() => {
+      pendingJumpRef.current = undefined;
       const el = scrollRef.current;
+      if (!el) return;
+      if (finishAtTop && el.scrollTop > 0) {
+        // The animation may stop early without another scroll event.
+        el.scrollTo({ top: 0, behavior: "instant" });
+        return;
+      }
       // A jump to the bottom can resume following. A jump near it stays put.
-      if (el && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
         stickToBottomRef.current = true;
       }
     }, JUMP_SCROLL_IDLE_MS);
+    pendingJumpRef.current = { timer, finishAtTop };
   }, [clearJumpScrollTimer]);
 
   const jumpToMessage = useCallback((messageId: string) => {
@@ -223,13 +230,13 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     if (!target) return false;
 
     stickToBottomRef.current = false;
-    waitForJumpToSettle();
-    if (messageId === firstMessageId) {
-      // An edge jump should reach the top even if smooth scrolling is interrupted.
-      viewport.scrollTo({ top: 0, behavior: "instant" });
+    const jumpToTop = messageId === firstMessageId;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior = reduceMotion ? "instant" : "smooth";
+    waitForJumpToSettle(jumpToTop && !reduceMotion);
+    if (jumpToTop) {
+      viewport.scrollTo({ top: 0, behavior });
     } else {
-      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const behavior = reduceMotion ? "instant" : "smooth";
       target.scrollIntoView({ block: "center", behavior });
     }
     setHighlightedMessageId(messageId);
@@ -265,8 +272,9 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    if (jumpScrollTimerRef.current !== undefined) {
-      waitForJumpToSettle();
+    const pendingJump = pendingJumpRef.current;
+    if (pendingJump) {
+      waitForJumpToSettle(pendingJump.finishAtTop);
       return;
     }
     // Keep the destination selected until the viewport moves after the jump.
@@ -279,7 +287,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     if (!draft.trim()) return;
     stickToBottomRef.current = true;
     setNavigatedMessageId(null);
-    if (jumpScrollTimerRef.current !== undefined) {
+    if (pendingJumpRef.current) {
       clearJumpScrollTimer();
       // Supersede an in-flight smooth jump before the reply arrives.
       const el = scrollRef.current;
