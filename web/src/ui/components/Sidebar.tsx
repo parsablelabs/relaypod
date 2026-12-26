@@ -3,6 +3,8 @@ import type { Channel, Identity } from "../../api/index.js";
 import { useRelayPod } from "../context.js";
 
 interface SidebarProps {
+  readonly id: string;
+  readonly open: boolean;
   readonly onOpenCreateChannel: () => void;
   readonly onOpenChannelSettings: (channel: Channel) => void;
   readonly onOpenCreateAgent: () => void;
@@ -14,6 +16,8 @@ interface SidebarProps {
 }
 
 export function Sidebar({
+  id,
+  open,
   onOpenCreateChannel,
   onOpenChannelSettings,
   onOpenCreateAgent,
@@ -30,7 +34,10 @@ export function Sidebar({
   const agents = state.identities.filter((i) => i.kind === "agent");
 
   return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-900/60">
+    <aside
+      id={id}
+      className={`${open ? "flex" : "hidden"} w-60 shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-900/60`}
+    >
       {/* Workspace Header */}
       <div className="flex items-center justify-between border-b border-zinc-800/90 px-3.5 py-3">
         <div className="min-w-0">
