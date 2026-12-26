@@ -250,7 +250,7 @@ struct IdentityCreateArgs {
     /// Extra CLI flags forwarded to the agent (stored in DB and applied on new sessions)
     #[arg(long)]
     args: Option<String>,
-    /// Optional per-handle custom prompt template
+    /// Optional per-handle custom agent instructions (additive to team norms and agent-instructions.md)
     #[arg(long)]
     prompt: Option<String>,
     /// Optional per-handle instructions file path
@@ -301,7 +301,7 @@ struct IdentityUpdateArgs {
     /// Working directory for the agent; pass "" to clear
     #[arg(long)]
     cwd: Option<String>,
-    /// Custom prompt template; pass "" to clear
+    /// Custom agent instructions (additive to team norms and agent-instructions.md); pass "" to clear
     #[arg(long)]
     prompt: Option<String>,
     /// Instructions file path; pass "" to clear

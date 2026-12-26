@@ -434,13 +434,13 @@ export function AgentModal({ open, editing, onClose }: AgentModalProps) {
                   </div>
                   <div>
                     <label className="mb-1 block text-xs text-zinc-400">
-                      Custom prompt template
+                      Custom Agent Instructions
                     </label>
                     <textarea
-                      rows={2}
+                      rows={3}
                       value={prompt}
                       onChange={(e) => setPrompt(e.target.value)}
-                      placeholder="Optional custom trigger prompt"
+                      placeholder="Optional instructions added to team norms and agent-instructions.md"
                       className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
                     />
                   </div>
