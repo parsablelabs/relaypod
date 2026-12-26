@@ -24,6 +24,7 @@ import { ThreadNavigator } from "./ThreadNavigator.js";
 import { WorktreeDiffModal } from "./WorktreeDiffModal.js";
 
 const EMPTY_REPLIES = [] as const;
+const JUMP_SCROLL_IDLE_MS = 150;
 
 interface ThreadDrawerProps {
   readonly widthPct: number;
@@ -58,6 +59,7 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const jumpScrollTimerRef = useRef<number | undefined>(undefined);
   const handledFocusSeqRef = useRef<number | null>(null);
   const lastTriggerByThreadRef = useRef<Record<string, string>>({});
   const lastAutoPrefillByThreadRef = useRef<Record<string, string>>({});
@@ -171,6 +173,14 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     .join("|");
 
   useEffect(() => {
+    stickToBottomRef.current = true;
+    return () => {
+      window.clearTimeout(jumpScrollTimerRef.current);
+      jumpScrollTimerRef.current = undefined;
+    };
+  }, [activeThreadId]);
+
+  useEffect(() => {
     const el = scrollRef.current;
     if (
       el &&
@@ -185,6 +195,20 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     }
   }, [activeThreadId, replies.length, streamSignature, focusedMessage]);
 
+  const waitForJumpToSettle = useCallback(() => {
+    // Smooth scrolling emits intermediate events near the starting edge.
+    // Wait for scrolling to settle, including jumps that don't move the viewport.
+    window.clearTimeout(jumpScrollTimerRef.current);
+    jumpScrollTimerRef.current = window.setTimeout(() => {
+      jumpScrollTimerRef.current = undefined;
+      const el = scrollRef.current;
+      // A jump to the bottom can resume following. A jump near it stays put.
+      if (el && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
+        stickToBottomRef.current = true;
+      }
+    }, JUMP_SCROLL_IDLE_MS);
+  }, []);
+
   const jumpToMessage = useCallback((messageId: string) => {
     const target = scrollRef.current?.querySelector<HTMLElement>(
       `[data-message-id="${CSS.escape(messageId)}"]`,
@@ -192,11 +216,12 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
     if (!target) return false;
 
     stickToBottomRef.current = false;
+    waitForJumpToSettle();
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     target.scrollIntoView({ block: "center", behavior: reduceMotion ? "instant" : "smooth" });
     setHighlightedMessageId(messageId);
     return true;
-  }, []);
+  }, [waitForJumpToSettle]);
 
   // Scroll to the target message when jumping into this thread from Unread Queue
   useEffect(() => {
@@ -226,6 +251,10 @@ export function ThreadDrawer({ widthPct }: ThreadDrawerProps) {
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    if (jumpScrollTimerRef.current !== undefined) {
+      waitForJumpToSettle();
+      return;
+    }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 120;
   };

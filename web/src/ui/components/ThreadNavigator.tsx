@@ -6,6 +6,7 @@ import {
   type RefObject,
 } from "react";
 import type { Message } from "../../api/index.js";
+import { activeMessageIndex, railScrollOffset } from "./threadNavigatorPosition.js";
 
 interface ThreadNavigatorProps {
   readonly messages: readonly Message[];
@@ -34,21 +35,17 @@ export function ThreadNavigator({
     const targets = content.querySelectorAll<HTMLElement>("[data-message-id]");
 
     const updatePosition = () => {
-      const midpoint = viewport.getBoundingClientRect().top + viewport.clientHeight / 2;
-      let first = 0;
-      let last = targets.length - 1;
-
-      // Message bottoms are ordered vertically. Find the first one below the midpoint.
-      while (first < last) {
-        const middle = Math.floor((first + last) / 2);
-        if (targets.item(middle).getBoundingClientRect().bottom <= midpoint) {
-          first = middle + 1;
-        } else {
-          last = middle;
-        }
-      }
-
-      setCurrentMessageId(targets[first]?.dataset.messageId ?? null);
+      const index = activeMessageIndex(
+        targets.length,
+        (i) => targets.item(i).getBoundingClientRect().bottom,
+        {
+          top: viewport.getBoundingClientRect().top,
+          clientHeight: viewport.clientHeight,
+          scrollHeight: viewport.scrollHeight,
+          scrollTop: viewport.scrollTop,
+        },
+      );
+      setCurrentMessageId(targets[index]?.dataset.messageId ?? null);
     };
 
     updatePosition();
@@ -66,15 +63,16 @@ export function ThreadNavigator({
     const rail = railRef.current;
     const marker = currentMarkerRef.current;
     if (!rail || !marker) return;
-    const railBounds = rail.getBoundingClientRect();
-    const markerBounds = marker.getBoundingClientRect();
+    const revealMarker = () => {
+      const offset = railScrollOffset(rail.getBoundingClientRect(), marker.getBoundingClientRect());
+      if (offset !== 0) rail.scrollTop += offset;
+    };
 
-    if (markerBounds.top < railBounds.top) {
-      rail.scrollTop += markerBounds.top - railBounds.top;
-    } else if (markerBounds.bottom > railBounds.bottom) {
-      rail.scrollTop += markerBounds.bottom - railBounds.bottom;
-    }
-  }, [currentMessageId]);
+    revealMarker();
+    const observer = new ResizeObserver(revealMarker);
+    observer.observe(rail);
+    return () => observer.disconnect();
+  }, [currentMessageId, messages]);
 
   return (
     <div className="flex min-h-0 flex-1">
