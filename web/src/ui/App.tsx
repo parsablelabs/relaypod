@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Archive,
@@ -62,6 +62,8 @@ function RelayPodShell() {
     stopRuntimeAgent,
   } = useRelayPod();
 
+  const sidebarId = useId();
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [showUnread, setShowUnread] = useState(false);
   const [isAcknowledgingAll, setIsAcknowledgingAll] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -267,12 +269,17 @@ function RelayPodShell() {
   return (
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
       <WorkspaceRail
+        sidebarId={sidebarId}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((open) => !open)}
         onOpenAddWorkspace={() => setShowWorkspaceModal(true)}
         settingsOpen={showSettings}
         onToggleSettings={() => setShowSettings((v) => !v)}
       />
 
       <Sidebar
+        id={sidebarId}
+        open={sidebarOpen}
         onOpenCreateChannel={() => setShowCreateChannel(true)}
         onOpenChannelSettings={(ch) => setEditingChannelSettings(ch)}
         onOpenCreateAgent={() => {
