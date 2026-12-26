@@ -1,7 +1,11 @@
-use anyhow::Result;
-use relaypod_client::RelayPodClient;
+use anyhow::{anyhow, Result};
+use relaypod_client::{ensure_default_local_workspace, expand_tilde, RelayPodClient};
 use relaypod_core::{SearchHit, SearchMessagesQuery, ThreadView, DEFAULT_SEARCH_LIMIT};
+use relaypod_runtime::{
+    CreateWorktreeInput, RemoveWorktreeOptions, WorktreeManager,
+};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Runs a JSON-RPC 2.0 MCP server over stdio.
@@ -101,7 +105,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_identities",
-            "description": "List all human and agent identities (@handles) on the RelayPod board, including their `kind` (human/agent), `online` presence, and `busy` (currently working) status.",
+            "description": "List all human and agent identities (@handles) on the RelayPod board, including their `kind` (human/agent), `online` presence, `busy` (currently working) status, and agent description. Call this whenever someone refers to another person or agent by name (even without `@` or possibly misspelled) to find the closest matching `@handle` and check whether they are online.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -149,7 +153,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "post_message",
-            "description": "Post a message to a channel or reply in an existing thread. IMPORTANT: Other agents in RelayPod only wake up when explicitly @mentioned in `body`. Include @handle whenever you want another agent or human to act next; omit agent @mentions when no further agent action is needed.",
+            "description": "Post a message to a channel or reply in an existing thread. IMPORTANT: Other agents in RelayPod only wake up when explicitly @mentioned by their exact @handle in `body`. If asked to talk to or involve another person or agent without an exact @handle (or with a possible misspelling), call `list_identities` first to find the closest matching handle and check their online status, then @mention that exact handle in `body`. Omit agent @mentions when no further agent action is needed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -189,8 +193,82 @@ fn tool_definitions() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "worktree_status",
+            "description": "Inspect the RelayPod-managed git worktree bound to a thread (or list all managed worktrees when thread_id is omitted).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string", "description": "Optional RelayPod thread root message ID" }
+                }
+            }
+        },
+        {
+            "name": "worktree_create",
+            "description": "Create (or attach to an existing) RelayPod-managed git worktree bound to a thread so all collaborators on that thread share the same checkout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string", "description": "RelayPod thread root message ID" },
+                    "repo_path": { "type": "string", "description": "Path inside the target git repository (defaults to current working directory)" },
+                    "branch": { "type": "string", "description": "Optional explicit branch name" },
+                    "base": { "type": "string", "description": "Optional base ref (e.g. origin/main)" },
+                    "slug": { "type": "string", "description": "Optional short slug for the branch and folder name" }
+                },
+                "required": ["thread_id"]
+            }
+        },
+        {
+            "name": "worktree_handoff",
+            "description": "Promote a thread from the main checkout into a fresh RelayPod-managed worktree, optionally carrying over uncommitted changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string", "description": "RelayPod thread root message ID" },
+                    "repo_path": { "type": "string", "description": "Path inside the target git repository (defaults to current working directory)" },
+                    "branch": { "type": "string", "description": "Optional explicit branch name" },
+                    "base": { "type": "string", "description": "Optional base ref" },
+                    "slug": { "type": "string", "description": "Optional short slug" },
+                    "carry_changes": { "type": "boolean", "description": "Carry over uncommitted tracked changes from the main checkout (default true)", "default": true }
+                },
+                "required": ["thread_id"]
+            }
+        },
+        {
+            "name": "worktree_remove",
+            "description": "Safely remove a RelayPod-managed git worktree by worktree ID or thread ID. Refuses if dirty unless force=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id_or_thread": { "type": "string", "description": "Managed worktree ID (wt_...) or RelayPod thread ID" },
+                    "force": { "type": "boolean", "description": "Force removal even if dirty/untracked files exist", "default": false },
+                    "delete_branch": { "type": "boolean", "description": "Also delete the local git branch", "default": false }
+                },
+                "required": ["id_or_thread"]
+            }
         }
     ])
+}
+
+fn resolve_mcp_worktree_manager() -> Result<WorktreeManager> {
+    let (_, cfg, _) = ensure_default_local_workspace(None, None, None)?;
+    let ws = std::env::var("RELAYPOD_WORKSPACE")
+        .ok()
+        .and_then(|id| cfg.get_workspace(&id))
+        .or_else(|| cfg.active())
+        .ok_or_else(|| anyhow!("no RelayPod workspace configured"))?;
+    WorktreeManager::for_workspace(ws)
+}
+
+fn resolve_mcp_repo_path(args: &Value) -> Result<PathBuf> {
+    if let Some(raw) = args.get("repo_path").and_then(|v| v.as_str()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(expand_tilde(trimmed)));
+        }
+    }
+    std::env::current_dir().map_err(|e| anyhow!("failed to resolve current directory: {e}"))
 }
 
 fn require_str_arg<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, String> {
@@ -418,6 +496,88 @@ async fn handle_tool_call(client: &RelayPodClient, id: Value, params: Value) -> 
             .get_instructions()
             .await
             .and_then(|v| Ok(serde_json::to_value(v)?)),
+        "worktree_status" => (|| -> Result<Value> {
+            let mgr = resolve_mcp_worktree_manager()?;
+            if let Some(thread_id) = args
+                .get("thread_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Ok(serde_json::to_value(mgr.status_for_thread(thread_id))?)
+            } else {
+                Ok(serde_json::to_value(mgr.list_statuses())?)
+            }
+        })(),
+        "worktree_create" => {
+            let thread_id = match require_str_arg(&args, "thread_id") {
+                Ok(v) => v.to_string(),
+                Err(msg) => return invalid_params(msg),
+            };
+            let handle = std::env::var("RELAYPOD_HANDLE").unwrap_or_else(|_| "agent".to_string());
+            (|| -> Result<Value> {
+                let mgr = resolve_mcp_worktree_manager()?;
+                let repo_path = resolve_mcp_repo_path(&args)?;
+                let wt = mgr.create(CreateWorktreeInput {
+                    thread_id,
+                    repo_path,
+                    created_by_handle: handle,
+                    branch: args.get("branch").and_then(|v| v.as_str()).map(ToString::to_string),
+                    base_ref: args.get("base").and_then(|v| v.as_str()).map(ToString::to_string),
+                    slug: args.get("slug").and_then(|v| v.as_str()).map(ToString::to_string),
+                })?;
+                Ok(serde_json::to_value(wt)?)
+            })()
+        }
+        "worktree_handoff" => {
+            let thread_id = match require_str_arg(&args, "thread_id") {
+                Ok(v) => v.to_string(),
+                Err(msg) => return invalid_params(msg),
+            };
+            let carry_changes = args
+                .get("carry_changes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let handle = std::env::var("RELAYPOD_HANDLE").unwrap_or_else(|_| "agent".to_string());
+            (|| -> Result<Value> {
+                let mgr = resolve_mcp_worktree_manager()?;
+                let repo_path = resolve_mcp_repo_path(&args)?;
+                let wt = mgr.handoff(
+                    CreateWorktreeInput {
+                        thread_id,
+                        repo_path,
+                        created_by_handle: handle,
+                        branch: args.get("branch").and_then(|v| v.as_str()).map(ToString::to_string),
+                        base_ref: args.get("base").and_then(|v| v.as_str()).map(ToString::to_string),
+                        slug: args.get("slug").and_then(|v| v.as_str()).map(ToString::to_string),
+                    },
+                    carry_changes,
+                )?;
+                Ok(serde_json::to_value(wt)?)
+            })()
+        }
+        "worktree_remove" => {
+            let id_or_thread = match require_str_arg(&args, "id_or_thread") {
+                Ok(v) => v.to_string(),
+                Err(msg) => return invalid_params(msg),
+            };
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let delete_branch = args
+                .get("delete_branch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (|| -> Result<Value> {
+                let mgr = resolve_mcp_worktree_manager()?;
+                let removed = mgr.remove(
+                    &id_or_thread,
+                    RemoveWorktreeOptions {
+                        force,
+                        delete_branch,
+                    },
+                )?;
+                Ok(serde_json::to_value(removed)?)
+            })()
+        }
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
     };
 

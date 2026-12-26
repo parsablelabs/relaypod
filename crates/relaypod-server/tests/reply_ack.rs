@@ -225,6 +225,11 @@ async fn unack_message_endpoint_reopens_and_emits_unread_created() {
         WsEvent::UnreadCreated(item) if item.id == reply_unread_id && item.identity_id == human.identity.id
     ));
 
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        WsEvent::PendingUnreadCounts { counts } if counts[&human.identity.id] > 0
+    ));
+
     // Second UnAck while already pending succeeds without emitting a duplicate event.
     let same: UnreadItem = read_body(
         request(&app, &human.token, "POST", &unack_path, json!(null)).await,
@@ -266,7 +271,7 @@ async fn unack_message_endpoint_reopens_and_emits_unread_created() {
 }
 
 #[tokio::test]
-async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
+async fn human_thread_reply_auto_acknowledges_all_prior_unread_in_thread() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let human = store.bootstrap("admin").unwrap().unwrap();
     let other_human = store
@@ -306,7 +311,7 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
             Some(root.message.id.clone()),
         )
         .unwrap();
-    // Separate root-only thread also mentioning @admin.
+    // Separate root-only thread also mentioning @admin; must remain un-acked.
     let other_thread = store
         .post_message("general", &agent.identity, "@admin separate topic", None)
         .unwrap();
@@ -342,8 +347,7 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
     assert_eq!(store.list_unread(&human.identity.id).unwrap().len(), 4);
     while events.try_recv().is_ok() {}
 
-    // Human replies in the thread (passing the thread root ID, as the UI composer does):
-    // ONLY the immediate previous message (update2) is auto-acknowledged; earlier messages stay un-acked.
+    // Human replies in the thread: ALL prior unread items in that thread are auto-acknowledged.
     let reply: Message = read_body(
         request(
             &app,
@@ -381,25 +385,19 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
         }
     }
     assert!(posted);
-    assert_eq!(acked_events, vec![update2_unread_id]);
+    acked_events.sort();
+    let mut expected_acked = vec![root_unread_id, update1_unread_id, update2_unread_id];
+    expected_acked.sort();
+    assert_eq!(acked_events, expected_acked);
 
-    let remaining_ids = || {
-        let mut ids: Vec<String> = store
-            .list_unread(&human.identity.id)
-            .unwrap()
-            .into_iter()
-            .map(|u| u.id)
-            .collect();
-        ids.sort();
-        ids
-    };
-    let mut expected_remaining = vec![
-        root_unread_id.clone(),
-        update1_unread_id.clone(),
-        other_thread_unread_id.clone(),
-    ];
-    expected_remaining.sort();
-    assert_eq!(remaining_ids(), expected_remaining);
+    // Only the other thread's unread remains for admin.
+    let remaining_ids: Vec<String> = store
+        .list_unread(&human.identity.id)
+        .unwrap()
+        .into_iter()
+        .map(|u| u.id)
+        .collect();
+    assert_eq!(remaining_ids, vec![other_thread_unread_id.clone()]);
 
     // Other human's unread item in the same thread was NOT touched.
     assert!(!store
@@ -407,8 +405,7 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
         .unwrap()
         .is_empty());
 
-    // A second human follow-up in the same thread sees the human's own previous reply as the
-    // immediate message, so it does NOT retroactively ack older unread messages.
+    // A second human follow-up in the same thread emits no extra UnreadAcked events.
     let followup = request(
         &app,
         &human.token,
@@ -424,28 +421,6 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, WsEvent::UnreadAcked { .. }));
     }
-    assert_eq!(remaining_ids(), expected_remaining);
-
-    // Replying explicitly to a specific reply ID auto-acks that targeted message only.
-    let targeted = request(
-        &app,
-        &human.token,
-        "POST",
-        path,
-        json!({
-            "body": "Addressing the earlier log check",
-            "parent_id": update1.message.id,
-        }),
-    )
-    .await;
-    assert_eq!(targeted.status(), StatusCode::CREATED);
-    let mut targeted_acks = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if let WsEvent::UnreadAcked { unread_id, .. } = event {
-            targeted_acks.push(unread_id);
-        }
-    }
-    assert_eq!(targeted_acks, vec![update1_unread_id]);
 
     // Replying to a root-only thread auto-acks the root message's unread item.
     let root_reply = request(
@@ -467,5 +442,5 @@ async fn human_thread_reply_auto_acknowledges_only_immediate_target_message() {
         }
     }
     assert_eq!(root_acks, vec![other_thread_unread_id]);
-    assert_eq!(remaining_ids(), vec![root_unread_id]);
+    assert!(store.list_unread(&human.identity.id).unwrap().is_empty());
 }

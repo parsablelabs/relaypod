@@ -239,6 +239,7 @@ impl Store {
                     owner_id: req.owner_id,
                     created_at,
                     unread_count: 0,
+                    pending_unread_count: None,
                     online: false,
                     busy: false,
                     is_admin: false,
@@ -537,11 +538,19 @@ impl Store {
         Ok(channel)
     }
 
-    /// Permanently removes a channel and its messages and unread items in one transaction.
+    /// Deletes a channel:
+    /// - Hard-deletes the channel row if it has no messages.
+    /// - Archives the channel (sets `archived_at` and clears its unread items) if it has messages,
+    ///   hiding it from active listings while preserving message history in the database.
     pub fn delete_channel(&self, id_or_name: &str) -> CoreResult<DeletedChannel> {
         let mut conn = self.conn.lock().expect("store lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let channel = require_channel(&tx, id_or_name)?;
+        let has_messages: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE channel_id = ?1)",
+            [&channel.id],
+            |row| row.get(0),
+        )?;
         let unread_removed = {
             let mut stmt = tx.prepare(
                 "SELECT u.identity_id, COUNT(*) FROM unread_items u
@@ -551,16 +560,24 @@ impl Store {
             let rows = stmt.query_map([&channel.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect::<Result<HashMap<_, _>, _>>()?
         };
-        tx.execute(
-            "DELETE FROM unread_items WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?1)",
-            [&channel.id],
-        )?;
-        tx.execute("DELETE FROM messages WHERE channel_id = ?1", [&channel.id])?;
-        tx.execute("DELETE FROM channels WHERE id = ?1", [&channel.id])?;
+        if has_messages {
+            tx.execute(
+                "DELETE FROM unread_items WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?1)",
+                [&channel.id],
+            )?;
+            let archived_at = channel.archived_at.unwrap_or_else(now_ms);
+            tx.execute(
+                "UPDATE channels SET archived_at = ?2 WHERE id = ?1",
+                params![&channel.id, archived_at],
+            )?;
+        } else {
+            tx.execute("DELETE FROM channels WHERE id = ?1", [&channel.id])?;
+        }
         tx.commit()?;
         Ok(DeletedChannel {
             channel_id: channel.id,
             unread_removed,
+            archived: has_messages,
         })
     }
 
@@ -601,7 +618,7 @@ impl Store {
         ensure_channel_writable(&channel)?;
 
         // Validate parent message if replying in a thread
-        let (reply_target_id, resolved_parent_id) = if let Some(pid) = parent_id {
+        let resolved_parent_id = if let Some(pid) = parent_id {
             let parent_row: Option<(String, Option<String>)> = tx
                 .query_row(
                     "SELECT channel_id, parent_id FROM messages WHERE id = ?1",
@@ -617,15 +634,15 @@ impl Store {
                 ));
             }
             // Flatten nested replies onto the thread root
-            let root_id = grandparent_id.unwrap_or_else(|| pid.clone());
-            (Some(pid), Some(root_id))
+            let root_id = grandparent_id.unwrap_or(pid);
+            Some(root_id)
         } else {
-            (None, None)
+            None
         };
 
         let msg_id = new_id();
         let created_at = now_ms();
-        let mut acked_unread_id = None;
+        let mut acked_unread_ids = Vec::new();
         if let Some(unread_id) = ack_unread_id {
             let root_id = resolved_parent_id.as_deref().ok_or_else(|| {
                 CoreError::InvalidInput("ack_unread_id requires a thread reply".into())
@@ -651,41 +668,27 @@ impl Store {
                     "UPDATE unread_items SET acked_at = ?1 WHERE id = ?2",
                     params![created_at, unread_id],
                 )?;
-                acked_unread_id = Some(unread_id.to_owned());
+                acked_unread_ids.push(unread_id.to_owned());
             }
         } else if author.kind == IdentityKind::Human {
             if let Some(root_id) = resolved_parent_id.as_deref() {
-                let target_message_id = match reply_target_id.as_deref() {
-                    Some(pid) if pid != root_id => Some(pid.to_owned()),
-                    _ => tx
-                        .query_row(
-                            "SELECT id FROM messages
-                             WHERE channel_id = ?1 AND (id = ?2 OR parent_id = ?2)
-                             ORDER BY created_at DESC, rowid DESC
-                             LIMIT 1",
-                            params![channel.id, root_id],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?,
-                };
-                if let Some(target_msg_id) = target_message_id {
-                    acked_unread_id = tx
-                        .query_row(
-                            "UPDATE unread_items
-                             SET acked_at = ?1
-                             WHERE id = (
-                                 SELECT id FROM unread_items
-                                 WHERE identity_id = ?2
-                                   AND message_id = ?3
-                                   AND acked_at IS NULL
-                                 ORDER BY created_at DESC, rowid DESC
-                                 LIMIT 1
-                             )
-                             RETURNING id",
-                            params![created_at, author.id, target_msg_id],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?;
+                let mut stmt = tx.prepare(
+                    "UPDATE unread_items
+                     SET acked_at = ?1
+                     WHERE identity_id = ?2
+                       AND acked_at IS NULL
+                       AND message_id IN (
+                           SELECT id FROM messages
+                           WHERE channel_id = ?3 AND (id = ?4 OR parent_id = ?4)
+                       )
+                     RETURNING id",
+                )?;
+                let rows = stmt.query_map(
+                    params![created_at, author.id, channel.id, root_id],
+                    |row| row.get::<_, String>(0),
+                )?;
+                for row in rows {
+                    acked_unread_ids.push(row?);
                 }
             }
         }
@@ -808,7 +811,7 @@ impl Store {
         Ok(PostMessageResult {
             message,
             created_unread,
-            acked_unread_id,
+            acked_unread_ids,
         })
     }
 
@@ -882,6 +885,37 @@ impl Store {
         }
 
         Ok(ThreadView { parent, replies })
+    }
+
+    /// Counts unacknowledged items for each identity, excluding active
+    /// (identity ID, unread ID) pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the counts cannot be read.
+    pub fn pending_unread_counts(
+        &self,
+        active_dispatches: &[(&str, &str)],
+    ) -> CoreResult<HashMap<String, i64>> {
+        let dispatches = serde_json::json!(active_dispatches).to_string();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare_cached(
+            "WITH active AS (
+                SELECT u.identity_id, COUNT(DISTINCT u.id) AS count
+                FROM json_each(?1) d
+                JOIN unread_items u ON u.id = d.value ->> 1 AND u.identity_id = d.value ->> 0
+                WHERE u.acked_at IS NULL
+                GROUP BY u.identity_id
+             )
+             SELECT i.id, (
+                 SELECT COUNT(*) FROM unread_items u
+                 WHERE u.identity_id = i.id AND u.acked_at IS NULL
+             ) - COALESCE(active.count, 0)
+             FROM identities i LEFT JOIN active ON active.identity_id = i.id
+             WHERE i.deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map([dispatches], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn list_unread(&self, identity_id: &str) -> CoreResult<Vec<UnreadItem>> {
@@ -1293,11 +1327,10 @@ fn normalize_agent_config(raw: Option<AgentConfig>) -> CoreResult<Option<AgentCo
         Some(r) => {
             let lower = r.to_lowercase();
             match lower.as_str() {
-                "herdr" | "exec" => Some(lower),
-                "direct" => Some("exec".to_string()),
+                "exec" | "direct" => Some("exec".to_string()),
                 _ => {
                     return Err(CoreError::InvalidInput(format!(
-                        "invalid agent runner '{r}' (expected 'herdr' or 'exec')"
+                        "invalid agent runner '{r}' (expected 'exec')"
                     )));
                 }
             }
@@ -1329,6 +1362,7 @@ fn normalize_agent_config(raw: Option<AgentConfig>) -> CoreResult<Option<AgentCo
             MAX_AGENT_DESCRIPTION_LEN,
             "agent description",
         )?,
+        allow_remote_terminal: cfg.allow_remote_terminal,
     };
     if normalized.is_empty() {
         Ok(None)
@@ -1407,6 +1441,7 @@ fn row_to_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Identity> {
         owner_id: row.get(3)?,
         created_at: row.get(4)?,
         unread_count: row.get(5)?,
+        pending_unread_count: None,
         online: false,
         busy: false,
         is_admin: false,
@@ -1646,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn deletes_channel_threads_and_all_unread_items() {
+    fn delete_channel_archives_when_messages_exist_and_hard_deletes_when_empty() {
         let store = Store::open_in_memory().unwrap();
         let admin = store.bootstrap("admin").unwrap().unwrap();
         let bot = store
@@ -1657,6 +1692,30 @@ mod tests {
                 agent_config: None,
             })
             .unwrap();
+
+        // Empty channel is hard-deleted from the database.
+        let empty = store
+            .create_channel(
+                CreateChannelRequest {
+                    name: "empty-room".into(),
+                    description: String::new(),
+                },
+                Some(admin.identity.id.clone()),
+            )
+            .unwrap();
+        let deleted_empty = store.delete_channel(&empty.id).unwrap();
+        assert_eq!(deleted_empty.channel_id, empty.id);
+        assert!(!deleted_empty.archived);
+        assert!(deleted_empty.unread_removed.is_empty());
+        assert!(store.get_channel(&empty.id).unwrap().is_none());
+        assert!(store
+            .list_channels(true)
+            .unwrap()
+            .iter()
+            .all(|c| c.id != empty.id));
+
+        // Channel with messages is archived instead of hard-deleted, preserving messages
+        // while clearing unread items and hiding it from active listings.
         let channel = store.get_channel("general").unwrap().unwrap();
         let root = store
             .post_message(&channel.id, &admin.identity, "@bot check CI", None)
@@ -1665,30 +1724,35 @@ mod tests {
             .ack_unread(&bot.identity.id, &root.created_unread[0].id)
             .unwrap();
         store
-            .post_message(&channel.id, &bot.identity, "Passed", Some(root.message.id))
-            .unwrap();
-        store
-            .update_channel(
+            .post_message(
                 &channel.id,
-                UpdateChannelRequest {
-                    archived: Some(true),
-                    ..Default::default()
-                },
+                &bot.identity,
+                "Passed",
+                Some(root.message.id.clone()),
             )
             .unwrap();
 
         let deleted = store.delete_channel(&channel.id).unwrap();
         assert_eq!(deleted.channel_id, channel.id);
+        assert!(deleted.archived);
         assert_eq!(deleted.unread_removed, [(admin.identity.id, 1)].into());
+
+        // Hidden from active UI channel listing, still in DB as archived with messages intact.
+        assert!(store.list_channels(false).unwrap().is_empty());
+        let archived_ch = store.get_channel(&channel.id).unwrap().unwrap();
+        assert!(archived_ch.archived);
+        assert!(archived_ch.archived_at.is_some());
+        assert_eq!(store.get_thread(&root.message.id).unwrap().replies.len(), 1);
+
         let conn = store.conn.lock().unwrap();
-        for table in ["channels", "messages", "unread_items"] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
-        }
+        let unread_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM unread_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(unread_count, 0, "unread_items must be cleared");
+        let msg_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(msg_count, 2, "messages must be preserved");
     }
 
     #[test]
@@ -1794,7 +1858,7 @@ mod tests {
         assert!(store.list_unread(&agent.identity.id).unwrap().is_empty());
 
         // Human follow-up WITHOUT @mention should NOT enqueue the agent again,
-        // and auto-acknowledges the immediate message it is responding to.
+        // and auto-acknowledges all prior unread items in the thread.
         let human_followup = store
             .post_message(
                 "general",
@@ -1805,8 +1869,8 @@ mod tests {
             .unwrap();
         assert!(human_followup.created_unread.is_empty());
         assert_eq!(
-            human_followup.acked_unread_id.as_deref(),
-            Some(reply.created_unread[0].id.as_str())
+            human_followup.acked_unread_ids,
+            vec![reply.created_unread[0].id.clone()]
         );
         assert!(store.list_unread(&admin.identity.id).unwrap().is_empty());
         assert!(store.list_unread(&agent.identity.id).unwrap().is_empty());
@@ -1934,7 +1998,7 @@ mod tests {
                 kind: IdentityKind::Agent,
                 owner_id: Some(admin.identity.id.clone()),
                 agent_config: Some(AgentConfig {
-                    runner: Some("herdr".into()),
+                    runner: Some("exec".into()),
                     harness: Some("Codex".into()),
                     args: Some("-m o3 -c model_reasoning_effort=high".into()),
                     cooldown_secs: Some(5),
@@ -2220,12 +2284,21 @@ mod tests {
         assert_eq!(after_msg_delete.len(), 1);
         assert_eq!(after_msg_delete[0].message_id, archived_msg.message.id);
 
-        // Deleting a channel removes its messages from FTS.
-        store.delete_channel(&arch.id).unwrap();
+        // Deleting a channel with messages archives it, preserving its FTS entries for archived search.
+        let deleted = store.delete_channel(&arch.id).unwrap();
+        assert!(deleted.archived);
         let after_ch_delete = store
             .search_messages(SearchMessagesQuery::new("FTS5"))
             .unwrap();
-        assert!(after_ch_delete.is_empty());
+        assert_eq!(after_ch_delete.len(), 1);
+        assert!(after_ch_delete[0].channel_archived);
+        let active_after_ch_delete = store
+            .search_messages(SearchMessagesQuery {
+                include_archived: false,
+                ..SearchMessagesQuery::new("FTS5")
+            })
+            .unwrap();
+        assert!(active_after_ch_delete.is_empty());
     }
 
     #[test]

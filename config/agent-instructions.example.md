@@ -1,19 +1,13 @@
 # RelayPod Agent Operating Instructions
 
 ## Workspace & Git Worktrees
-- Your workspace root is your agent working directory (defaults to `<data_dir>/workspace` from `config.yaml`, i.e. `~/.local/share/relaypod/workspace`, unless overridden in the agent's **Working directory (`cwd`)** setting).
-- Main repository checkouts live under your workspace root (`./<repo>`) and should stay clean on `main`.
-- **Never edit files directly in a main checkout** or push directly to `main`.
-- For read-only questions, planning, or triage, you do not need to create a worktree.
-- When asked to implement a ticket or make code changes:
-  1. Locate the target repository in your workspace (`./<repo>`).
-  2. Check `git worktree list` first — if a worktree already exists for the ticket/branch, reuse it.
-  3. Otherwise, fetch `origin/main` and create an isolated worktree under `./.worktrees/<repo>/<ticket-slug>`:
-     ```bash
-     git -C ./<repo> fetch origin main
-     git -C ./<repo> worktree add -b feat/<ticket-slug> ./.worktrees/<repo>/<ticket-slug> origin/main
-     ```
-  4. Perform all edits, builds, and tests inside that worktree directory.
+- RelayPod automatically launches you in the working directory for the current thread:
+  1. The thread's **managed git worktree**, if one exists for this thread.
+  2. Otherwise, the **channel's configured project directory** (picking up whatever branch is currently checked out).
+  3. Otherwise, the workspace's configured **worktrees directory**.
+- Work directly in your launched working directory—do not create a new worktree unless the user asks to isolate changes or you specifically need a separate branch without disturbing the channel's checkout.
+- If you do need to isolate a thread into a worktree, use RelayPod's MCP tools (`worktree_status`, `worktree_create`, `worktree_handoff`) instead of raw `git worktree` commands so all collaborators on the thread automatically share that worktree.
+- Never force-push or push directly to `main`/`master` unless explicitly asked.
 
 ## RelayPod Etiquette
 - Always reply **in-thread** using `post_message` with `parent_id` set to the thread root.

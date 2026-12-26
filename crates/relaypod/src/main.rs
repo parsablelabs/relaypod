@@ -2,10 +2,19 @@ mod mcp;
 
 use anyhow::{anyhow, Result};
 use clap::{Args, Parser, Subcommand};
-use relaypod_client::{mcp_config_snippet, watch, RelayPodClient};
+use relaypod_client::{
+    add_remote_workspace, create_local_workspace, default_db_path, ensure_default_local_workspace,
+    ensure_default_server_config, expand_tilde, load_optional_config, load_optional_server_config,
+    mcp_config_snippet, remove_workspace, set_active_workspace, upsert_runtime_agent_token,
+    AgentType, RelayPodClient, RunnerKind, ServerConfig, WorkspaceKind, DEFAULT_SERVER_URL,
+};
 use relaypod_core::{
     AgentConfig, CreateChannelRequest, CreateIdentityRequest, IdentityKind, SearchMessagesQuery,
     Store, UpdateChannelRequest, UpdateIdentityRequest, DEFAULT_SEARCH_LIMIT,
+};
+use relaypod_runtime::{
+    run_runtime, CreateWorktreeInput, PruneWorktreesOptions, RemoveWorktreeOptions,
+    RuntimeOptions, WorktreeManager,
 };
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -19,11 +28,15 @@ use std::sync::Arc;
     about = "Shared message board for humans and AI agents"
 )]
 struct Cli {
-    /// RelayPod server URL (overrides ~/.config/relaypod/config.yaml `url`)
+    /// Target workspace ID from ~/.config/relaypod/config.yaml (defaults to active_workspace)
+    #[arg(long, short = 'w', env = "RELAYPOD_WORKSPACE")]
+    workspace: Option<String>,
+
+    /// RelayPod server URL (overrides workspace URL in ~/.config/relaypod/config.yaml)
     #[arg(long, env = "RELAYPOD_URL")]
     url: Option<String>,
 
-    /// Bearer token for authenticating with RelayPod (overrides ~/.config/relaypod/config.yaml `token`)
+    /// Bearer token for authenticating with RelayPod (overrides workspace token in ~/.config/relaypod/config.yaml)
     #[arg(long, env = "RELAYPOD_TOKEN")]
     token: Option<String>,
 
@@ -50,15 +63,21 @@ enum Commands {
         /// Path to server YAML config file (defaults to ~/.config/relaypod/server.yaml)
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Also run the Agent Runtime concurrently in this process (using ~/.config/relaypod/config.yaml)
+        #[arg(long)]
+        with_runtime: bool,
     },
     /// Run as a stdio MCP server for agent harnesses (Claude, Codex, Antigravity, etc.)
     Mcp,
-    /// Watch for unread mentions/replies over WebSocket and execute configured commands
-    Watch {
+    /// Run the Agent Runtime to execute and supervise local AI agent harnesses
+    Runtime {
         /// Path to YAML config file (defaults to ~/.config/relaypod/config.yaml)
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Only watch a specific handle from the config file
+        /// Run Agent Runtime across all enabled workspaces in config.yaml
+        #[arg(long)]
+        all: bool,
+        /// Only run a specific handle from the workspace's runtime.agent_tokens
         #[arg(long)]
         handle: Option<String>,
         /// Shell command to execute on each unread event (overrides config `exec` or runs standalone without a config file)
@@ -73,6 +92,16 @@ enum Commands {
         /// Do not drain existing unacked items on startup (only react to new events)
         #[arg(long)]
         no_drain: bool,
+    },
+    /// Manage local and remote workspaces in ~/.config/relaypod/config.yaml
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+    /// Manage per-thread git worktrees for the active workspace
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
     },
     /// Show the currently authenticated identity
     Me,
@@ -142,6 +171,54 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum WorktreeAction {
+    /// List all RelayPod-managed worktrees and their git status
+    List,
+    /// Create (or attach to) a managed worktree for a thread
+    Create {
+        /// RelayPod thread root message ID
+        thread_id: String,
+        /// Path inside the target git repository (defaults to current directory)
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Optional explicit branch name
+        #[arg(long)]
+        branch: Option<String>,
+        /// Optional base git ref (e.g. origin/main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Optional short slug for branch/directory naming
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Show status for a thread's managed worktree
+    Status {
+        /// RelayPod thread root message ID
+        thread_id: String,
+    },
+    /// Remove a managed worktree by worktree ID or thread ID
+    Remove {
+        /// Worktree ID (wt_...) or thread ID
+        id_or_thread: String,
+        /// Force removal even if uncommitted/untracked changes exist
+        #[arg(long)]
+        force: bool,
+        /// Also delete the local git branch
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    /// Prune orphaned and merged clean worktrees
+    Prune {
+        /// Prune clean worktrees even if not yet merged into base
+        #[arg(long)]
+        all_clean: bool,
+        /// Only prune worktrees idle for at least N days
+        #[arg(long, default_value_t = 0)]
+        older_than_days: u32,
+    },
+}
+
 #[derive(Args)]
 struct IdentityCreateArgs {
     /// Handle for the new identity (without leading '@')
@@ -155,10 +232,10 @@ struct IdentityCreateArgs {
     /// Path to YAML config file to update (defaults to ~/.config/relaypod/config.yaml)
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Watcher runner for the agent: 'herdr' or 'exec'
-    #[arg(long, default_value = "herdr")]
+    /// Watcher runner for the agent: 'exec'
+    #[arg(long, default_value = "exec")]
     runner: String,
-    /// Agent harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'opencode', 'cursor', 'pi', or 'custom')
+    /// Agent harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'pi', or 'custom')
     #[arg(long, alias = "harness")]
     agent_type: Option<String>,
     /// Short agent role/capability description (stored in DB for routing/display)
@@ -200,7 +277,7 @@ struct IdentityUpdateArgs {
     /// New handle for the agent
     #[arg(long)]
     handle: Option<String>,
-    /// Runner: 'herdr' or 'exec'; pass "" to clear
+    /// Runner: 'exec'; pass "" to clear
     #[arg(long)]
     runner: Option<String>,
     /// Harness type (e.g. 'claude', 'codex', 'gemini', 'agy', 'pi'); pass "" to clear
@@ -329,24 +406,85 @@ enum ChannelAction {
     },
 }
 
+#[derive(Subcommand)]
+enum WorkspaceAction {
+    /// List configured local and remote workspaces
+    List,
+    /// Create a new isolated local workspace
+    CreateLocal {
+        /// Display name for the local workspace
+        name: String,
+        /// Optional explicit workspace ID slug
+        #[arg(long)]
+        id: Option<String>,
+        /// Initial admin handle for the local workspace
+        #[arg(long)]
+        admin: Option<String>,
+        /// Optional fixed loopback port (defaults to ephemeral port)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Add a remote workspace pointing to a remote relaypod-server
+    AddRemote {
+        /// Display name for the remote workspace
+        name: String,
+        /// Remote server URL (e.g. https://relaypod.example.com)
+        #[arg(long)]
+        url: String,
+        /// Human bearer token for the remote workspace
+        #[arg(long)]
+        token: String,
+        /// Optional explicit workspace ID slug
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Set the active workspace in ~/.config/relaypod/config.yaml
+    Use {
+        /// Workspace ID to activate
+        id: String,
+    },
+    /// Remove a workspace from ~/.config/relaypod/config.yaml
+    Remove {
+        /// Workspace ID to remove
+        id: String,
+        /// Also delete local SQLite DB and workspace files on disk
+        #[arg(long)]
+        delete_data: bool,
+    },
+}
+
 fn resolve_client_url(cli: &Cli) -> String {
     if let Some(ref url) = cli.url {
         return url.clone();
     }
-    if let Ok(Some((_, cfg))) = watch::load_optional_config(None) {
-        if let Some(url) = cfg.url {
+    if let Ok(Some((_, cfg))) = load_optional_config(None) {
+        let ws = cli
+            .workspace
+            .as_deref()
+            .and_then(|id| cfg.get_workspace(id))
+            .or_else(|| cfg.active());
+        if let Some(url) = ws.and_then(|w| w.resolved_url()) {
             return url;
         }
     }
-    watch::DEFAULT_SERVER_URL.to_string()
+    DEFAULT_SERVER_URL.to_string()
 }
 
 fn require_client(cli: &Cli) -> Result<RelayPodClient> {
     let url = resolve_client_url(cli);
+    let ws_override = cli.workspace.clone();
     let token = resolve_cli_token(
         cli.token.clone(),
         std::env::var("RELAYPOD_HANDLE").ok(),
-        || Ok(watch::load_optional_config(None)?.and_then(|(_, cfg)| cfg.token)),
+        || {
+            Ok(load_optional_config(None)?.and_then(|(_, cfg)| {
+                let ws = ws_override
+                    .as_deref()
+                    .and_then(|id| cfg.get_workspace(id))
+                    .or_else(|| cfg.active());
+                ws.and_then(|w| w.resolved_token())
+            }))
+        },
     )?;
     Ok(RelayPodClient::new(url, token))
 }
@@ -420,16 +558,18 @@ async fn main() -> Result<()> {
             db,
             admin,
             config,
+            with_runtime,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "relaypod_server=info,relaypod=info".into()),
+                    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                        "relaypod_server=info,relaypod_runtime=info,relaypod=info".into()
+                    }),
                 )
                 .init();
 
             if config.is_none() {
-                if let Ok((path, true)) = watch::ensure_default_server_config(Some(admin)) {
+                if let Ok((path, true)) = ensure_default_server_config(Some(admin)) {
                     tracing::info!(
                         path = %path.display(),
                         admin = %admin,
@@ -438,7 +578,7 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let server_cfg = match watch::load_optional_server_config(config.as_deref())? {
+            let server_cfg = match load_optional_server_config(config.as_deref())? {
                 Some((path, cfg)) => {
                     tracing::info!(
                         path = %path.display(),
@@ -450,7 +590,7 @@ async fn main() -> Result<()> {
                     );
                     cfg
                 }
-                None => watch::ServerConfig::default(),
+                None => ServerConfig::default(),
             };
 
             let effective_bind: SocketAddr = match bind {
@@ -470,10 +610,8 @@ async fn main() -> Result<()> {
             let effective_db: PathBuf = match db {
                 Some(path) => path.clone(),
                 None => match server_cfg.db.as_deref() {
-                    Some(cfg_db) => PathBuf::from(watch::expand_tilde(cfg_db)),
-                    None => {
-                        watch::default_db_path().unwrap_or_else(|_| PathBuf::from("relaypod.db"))
-                    }
+                    Some(cfg_db) => PathBuf::from(expand_tilde(cfg_db)),
+                    None => default_db_path().unwrap_or_else(|_| PathBuf::from("relaypod.db")),
                 },
             };
             if let Some(parent) = effective_db.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -490,7 +628,7 @@ async fn main() -> Result<()> {
             let effective_instructions_file = server_cfg
                 .instructions_file
                 .as_deref()
-                .map(|p| PathBuf::from(watch::expand_tilde(p)));
+                .map(|p| PathBuf::from(expand_tilde(p)));
             if let Some(ref path) = effective_instructions_file {
                 if !path.exists() {
                     tracing::warn!(
@@ -512,20 +650,48 @@ async fn main() -> Result<()> {
                 println!("============================================================");
             }
 
-            relaypod_server::serve(
-                effective_bind,
-                store,
-                admin_handles,
-                effective_instructions_file,
-            )
-            .await?;
+            if *with_runtime {
+                let server = relaypod_server::serve_embedded(
+                    effective_bind,
+                    store,
+                    admin_handles,
+                    effective_instructions_file,
+                )
+                .await?;
+                let server_url = server.url.clone();
+                let rt_opts = RuntimeOptions {
+                    default_url: Some(server_url),
+                    default_token: cli.token.clone(),
+                    config_path: None,
+                    workspace_id: cli.workspace.clone(),
+                    all_workspaces: cli.workspace.is_none(),
+                    handle_filter: None,
+                    exec_override: None,
+                    cwd_override: None,
+                    auto_ack_override: None,
+                    no_drain: false,
+                };
+                tokio::select! {
+                    res = server.wait() => res?,
+                    res = run_runtime(rt_opts) => res?,
+                }
+            } else {
+                relaypod_server::serve(
+                    effective_bind,
+                    store,
+                    admin_handles,
+                    effective_instructions_file,
+                )
+                .await?;
+            }
         }
         Commands::Mcp => {
             let client = require_mcp_client(&cli)?;
             mcp::run_mcp_stdio(client).await?;
         }
-        Commands::Watch {
+        Commands::Runtime {
             config,
+            all,
             handle,
             exec,
             cwd,
@@ -535,14 +701,16 @@ async fn main() -> Result<()> {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "relaypod_client=info,relaypod=info".into()),
+                        .unwrap_or_else(|_| "relaypod_runtime=info,relaypod=info".into()),
                 )
                 .init();
 
-            watch::run_watch(watch::WatchOptions {
-                default_url: resolve_client_url(&cli),
+            run_runtime(RuntimeOptions {
+                default_url: cli.url.clone(),
                 default_token: cli.token.clone(),
                 config_path: config.clone(),
+                workspace_id: cli.workspace.clone(),
+                all_workspaces: *all,
                 handle_filter: handle.clone(),
                 exec_override: exec.clone(),
                 cwd_override: cwd.clone(),
@@ -551,6 +719,73 @@ async fn main() -> Result<()> {
             })
             .await?;
         }
+        Commands::Workspace { action } => match action {
+            WorkspaceAction::List => {
+                let (_, cfg, _) = ensure_default_local_workspace(None, None, None)?;
+                for ws in &cfg.workspaces {
+                    let active = if ws.id == cfg.active_workspace {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let kind = match ws.kind {
+                        WorkspaceKind::Local => "local",
+                        WorkspaceKind::Remote => "remote",
+                    };
+                    let url_str = ws.resolved_url().unwrap_or_else(|| "(stopped)".to_string());
+                    let rt_str = if ws.runtime.enabled {
+                        format!("runtime=on ({} agents)", ws.runtime.agent_tokens.len())
+                    } else {
+                        "runtime=off".to_string()
+                    };
+                    println!(
+                        "{active} {} [{}] \"{}\" — {} ({})",
+                        ws.id, kind, ws.name, url_str, rt_str
+                    );
+                }
+            }
+            WorkspaceAction::CreateLocal {
+                name,
+                id,
+                admin,
+                port,
+            } => {
+                let (ws, _) = create_local_workspace(
+                    None,
+                    None,
+                    name,
+                    id.as_deref(),
+                    admin.as_deref(),
+                    *port,
+                )?;
+                println!("Created local workspace '{}' ({})", ws.name, ws.id);
+                if let Ok(dir) = ws.resolved_data_dir() {
+                    println!("Data dir: {}", dir.display());
+                }
+            }
+            WorkspaceAction::AddRemote {
+                name,
+                url,
+                token,
+                id,
+            } => {
+                let (ws, _) = add_remote_workspace(None, name, url, token, id.as_deref())?;
+                println!(
+                    "Added remote workspace '{}' ({}) -> {}",
+                    ws.name,
+                    ws.id,
+                    ws.url.as_deref().unwrap_or("")
+                );
+            }
+            WorkspaceAction::Use { id } => {
+                set_active_workspace(None, id)?;
+                println!("Active workspace set to '{id}'");
+            }
+            WorkspaceAction::Remove { id, delete_data } => {
+                remove_workspace(None, id, *delete_data)?;
+                println!("Removed workspace '{id}'");
+            }
+        },
         Commands::Me => {
             let client = require_client(&cli)?;
             let me = client.me().await?;
@@ -616,9 +851,9 @@ async fn main() -> Result<()> {
 
                     // Validate/prompt watcher config inputs before creating the remote identity so
                     // we never leave an orphaned agent if flags are missing/invalid.
-                    let watcher_plan = if parsed_kind == IdentityKind::Agent && !*omit_config {
-                        let parsed_runner = watch::RunnerKind::parse(runner).ok_or_else(|| {
-                            anyhow!("invalid --runner '{runner}' (expected 'herdr' or 'exec')")
+                    let runtime_plan = if parsed_kind == IdentityKind::Agent && !*omit_config {
+                        let parsed_runner = RunnerKind::parse(runner).ok_or_else(|| {
+                            anyhow!("invalid --runner '{runner}' (expected 'exec')")
                         })?;
 
                         let mut raw_harness = agent_type.clone();
@@ -631,7 +866,7 @@ async fn main() -> Result<()> {
                             && io::stdin().is_terminal()
                         {
                             let input = prompt_line(
-                                "Harness type (claude, codex, gemini, agy, opencode, cursor, pi, custom): ",
+                                "Harness type (claude, codex, gemini, agy, pi, custom): ",
                             )?;
                             if !input.is_empty() {
                                 raw_harness = Some(input);
@@ -644,11 +879,6 @@ async fn main() -> Result<()> {
                             .as_deref()
                         {
                             Some("custom") => {
-                                if parsed_runner == watch::RunnerKind::Herdr {
-                                    return Err(anyhow!(
-                                        "'custom' harness requires --runner exec (and --exec <cmd>)"
-                                    ));
-                                }
                                 if resolved_exec.is_none() && io::stdin().is_terminal() {
                                     let cmd = prompt_line("Exec command: ")?;
                                     if !cmd.is_empty() {
@@ -663,69 +893,52 @@ async fn main() -> Result<()> {
                                 (None, resolved_exec)
                             }
                             Some(h) => {
-                                let at = watch::AgentType::parse(h)
+                                let at = AgentType::parse(h)
                                     .ok_or_else(|| anyhow!("invalid --agent-type '{h}'"))?;
-                                match parsed_runner {
-                                    watch::RunnerKind::Herdr => (Some(at), resolved_exec),
-                                    watch::RunnerKind::Exec => match at {
-                                        // ExecAdapter natively manages codex, claude, gemini, agy, and pi.
-                                        watch::AgentType::Codex | watch::AgentType::Claude => {
-                                            (Some(at), resolved_exec)
-                                        }
-                                        watch::AgentType::Other(ref other)
-                                            if matches!(
-                                                other.as_str(),
-                                                "gemini" | "agy" | "pi"
-                                            ) =>
-                                        {
-                                            (Some(at), resolved_exec)
-                                        }
-                                        // Other harnesses run via custom shell `exec:` with a sensible default.
-                                        watch::AgentType::Other(ref other) => {
-                                            let default_cmd = default_exec_for_harness(other);
-                                            if resolved_exec.is_none() {
-                                                if io::stdin().is_terminal() {
-                                                    let input = prompt_line(&format!(
-                                                        "Exec command [{default_cmd}]: "
-                                                    ))?;
-                                                    resolved_exec = Some(if input.is_empty() {
-                                                        default_cmd
-                                                    } else {
-                                                        input
-                                                    });
+                                match at {
+                                    // ExecAdapter natively manages codex, claude, gemini, agy, and pi.
+                                    AgentType::Codex | AgentType::Claude => {
+                                        (Some(at), resolved_exec)
+                                    }
+                                    AgentType::Other(ref other)
+                                        if matches!(other.as_str(), "gemini" | "agy" | "pi") =>
+                                    {
+                                        (Some(at), resolved_exec)
+                                    }
+                                    // Other harnesses run via custom shell `exec:` with a sensible default.
+                                    AgentType::Other(ref other) => {
+                                        let default_cmd = default_exec_for_harness(other);
+                                        if resolved_exec.is_none() {
+                                            if io::stdin().is_terminal() {
+                                                let input = prompt_line(&format!(
+                                                    "Exec command [{default_cmd}]: "
+                                                ))?;
+                                                resolved_exec = Some(if input.is_empty() {
+                                                    default_cmd
                                                 } else {
-                                                    resolved_exec = Some(default_cmd);
-                                                }
+                                                    input
+                                                });
+                                            } else {
+                                                resolved_exec = Some(default_cmd);
                                             }
-                                            (None, resolved_exec)
                                         }
-                                    },
+                                        (None, resolved_exec)
+                                    }
                                 }
                             }
-                            None => match parsed_runner {
-                                watch::RunnerKind::Herdr => {
+                            None => {
+                                if resolved_exec.is_none() {
                                     return Err(anyhow!(
-                                        "--agent-type (or --harness) is required for --runner herdr (e.g. claude, codex, gemini, agy), or pass --omit-config"
+                                        "--agent-type (claude|codex|...) or --exec is required, or pass --omit-config"
                                     ));
                                 }
-                                watch::RunnerKind::Exec => {
-                                    if resolved_exec.is_none() {
-                                        return Err(anyhow!(
-                                            "--agent-type (claude|codex|...) or --exec is required for --runner exec, or pass --omit-config"
-                                        ));
-                                    }
-                                    (None, resolved_exec)
-                                }
-                            },
+                                (None, resolved_exec)
+                            }
                         };
 
                         let resolved_cwd = cwd.clone();
-                        let cfg_path = match config {
-                            Some(p) => p.clone(),
-                            None => watch::default_config_path()?,
-                        };
                         Some((
-                            cfg_path,
+                            config.clone(),
                             parsed_runner,
                             parsed_agent_type,
                             final_exec,
@@ -741,15 +954,14 @@ async fn main() -> Result<()> {
                         ref parsed_at,
                         ref final_exec,
                         ref resolved_cwd,
-                    )) = watcher_plan
+                    )) = runtime_plan
                     {
                         let r = match parsed_runner {
-                            watch::RunnerKind::Herdr => "herdr",
-                            watch::RunnerKind::Exec => "exec",
+                            RunnerKind::Exec => "exec",
                         };
                         (
                             Some(r.to_string()),
-                            parsed_at.as_ref().map(|t| t.as_herdr_kind().to_string()),
+                            parsed_at.as_ref().map(|t| t.as_str().to_string()),
                             final_exec.clone(),
                             resolved_cwd.clone(),
                         )
@@ -778,6 +990,7 @@ async fn main() -> Result<()> {
                             drain_on_start: Some(!*no_drain),
                             cooldown_secs: *cooldown_secs,
                             description: description.clone(),
+                            allow_remote_terminal: None,
                         };
                         if cfg.is_empty() {
                             None
@@ -808,17 +1021,17 @@ async fn main() -> Result<()> {
                     }
 
                     let effective_url = resolve_client_url(&cli);
-                    if let Some((cfg_path, _, _, _, _)) = watcher_plan {
-                        watch::append_watcher_token_to_config(
-                            &cfg_path,
-                            &effective_url,
+                    if let Some((cfg_override, _, _, _, _)) = runtime_plan {
+                        let saved_path = upsert_runtime_agent_token(
+                            cfg_override.as_deref(),
+                            cli.workspace.as_deref(),
                             &created.identity.handle,
                             &created.token,
                         )?;
                         println!(
-                            "Added token '{}' to watcher.agent_tokens in {}",
+                            "Added token '{}' to runtime.agent_tokens in {}",
                             created.identity.handle,
-                            cfg_path.display()
+                            saved_path.display()
                         );
                     }
 
@@ -922,6 +1135,7 @@ async fn main() -> Result<()> {
                             drain_on_start: drain_on_start.or(existing.drain_on_start),
                             cooldown_secs: cooldown_secs.or(existing.cooldown_secs),
                             description: description.clone().or(existing.description),
+                            allow_remote_terminal: existing.allow_remote_terminal,
                         })
                     } else {
                         None
@@ -959,23 +1173,17 @@ async fn main() -> Result<()> {
                     println!("Previous token is now invalid.");
 
                     if regenerated.identity.kind == IdentityKind::Agent && !*omit_config {
-                        let cfg_path = match config {
-                            Some(p) => Some(p.clone()),
-                            None => watch::default_config_path().ok(),
-                        };
-                        if let Some(cfg_path) = cfg_path {
-                            if watch::update_watcher_token_in_config(
-                                &cfg_path,
-                                &regenerated.identity.handle,
-                                &regenerated.token,
-                            )? {
-                                println!(
-                                    "Updated token '{}' in {} (restart 'relaypod watch' to pick it up)",
-                                    regenerated.identity.handle,
-                                    cfg_path.display()
-                                );
-                            }
-                        }
+                        let saved_path = upsert_runtime_agent_token(
+                            config.as_deref(),
+                            cli.workspace.as_deref(),
+                            &regenerated.identity.handle,
+                            &regenerated.token,
+                        )?;
+                        println!(
+                            "Updated token '{}' in {} (restart 'relaypod runtime' to pick it up)",
+                            regenerated.identity.handle,
+                            saved_path.display()
+                        );
                     }
 
                     if regenerated.identity.kind == IdentityKind::Agent {
@@ -1124,6 +1332,138 @@ async fn main() -> Result<()> {
             let client = require_client(&cli)?;
             client.delete_message(message_id).await?;
             println!("Deleted message {message_id}");
+        }
+        Commands::Worktree { action } => {
+            let (_, cfg, _) = ensure_default_local_workspace(None, None, None)?;
+            let ws = cli
+                .workspace
+                .as_deref()
+                .and_then(|id| cfg.get_workspace(id))
+                .or_else(|| cfg.active())
+                .ok_or_else(|| anyhow!("no RelayPod workspace configured"))?;
+            let mgr = WorktreeManager::for_workspace(ws)?;
+            match action {
+                WorktreeAction::List => {
+                    let items = mgr.list_statuses();
+                    if items.is_empty() {
+                        println!(
+                            "No managed worktrees (root: {}).",
+                            mgr.worktrees_root().display()
+                        );
+                    } else {
+                        for st in items {
+                            let state = if !st.exists_on_disk {
+                                "missing".to_string()
+                            } else if st.dirty_files > 0 || st.untracked_files > 0 {
+                                format!(
+                                    "{} dirty, {} untracked",
+                                    st.dirty_files, st.untracked_files
+                                )
+                            } else if st.merged {
+                                "clean (merged)".to_string()
+                            } else {
+                                "clean".to_string()
+                            };
+                            println!(
+                                "{}  thread:{}  branch:{}  [{} | +{} -{}]  {}",
+                                st.worktree.id,
+                                st.worktree.thread_id,
+                                st.worktree.branch,
+                                state,
+                                st.ahead,
+                                st.behind,
+                                st.worktree.worktree_path.display()
+                            );
+                        }
+                    }
+                }
+                WorktreeAction::Create {
+                    thread_id,
+                    repo,
+                    branch,
+                    base,
+                    slug,
+                } => {
+                    let repo_path = match repo {
+                        Some(p) => PathBuf::from(expand_tilde(&p.to_string_lossy())),
+                        None => std::env::current_dir()?,
+                    };
+                    let wt = mgr.create(CreateWorktreeInput {
+                        thread_id: thread_id.clone(),
+                        repo_path,
+                        created_by_handle: ws
+                            .admin_handle
+                            .clone()
+                            .unwrap_or_else(|| "cli".to_string()),
+                        branch: branch.clone(),
+                        base_ref: base.clone(),
+                        slug: slug.clone(),
+                    })?;
+                    println!(
+                        "Worktree {} ready\n  thread: {}\n  branch: {}\n  path:   {}",
+                        wt.id,
+                        wt.thread_id,
+                        wt.branch,
+                        wt.worktree_path.display()
+                    );
+                }
+                WorktreeAction::Status { thread_id } => {
+                    match mgr.status_for_thread(thread_id) {
+                        Some(st) => {
+                            println!(
+                                "id:        {}\nthread:    {}\nrepo:      {}\nbranch:    {}\nbase:      {}\npath:      {}\nexists:    {}\ndirty:     {} modified, {} untracked\ndiverged:  +{} ahead, -{} behind\nmerged:    {}",
+                                st.worktree.id,
+                                st.worktree.thread_id,
+                                st.worktree.repo_root.display(),
+                                st.worktree.branch,
+                                st.worktree.base_ref,
+                                st.worktree.worktree_path.display(),
+                                st.exists_on_disk,
+                                st.dirty_files,
+                                st.untracked_files,
+                                st.ahead,
+                                st.behind,
+                                st.merged
+                            );
+                        }
+                        None => println!("No managed worktree bound to thread '{thread_id}'."),
+                    }
+                }
+                WorktreeAction::Remove {
+                    id_or_thread,
+                    force,
+                    delete_branch,
+                } => {
+                    let removed = mgr.remove(
+                        id_or_thread,
+                        RemoveWorktreeOptions {
+                            force: *force,
+                            delete_branch: *delete_branch,
+                        },
+                    )?;
+                    println!(
+                        "Removed worktree {} (branch {}, path {})",
+                        removed.id,
+                        removed.branch,
+                        removed.worktree_path.display()
+                    );
+                }
+                WorktreeAction::Prune {
+                    all_clean,
+                    older_than_days,
+                } => {
+                    let res = mgr.prune(PruneWorktreesOptions {
+                        merged_only: !*all_clean,
+                        older_than_days: *older_than_days,
+                    })?;
+                    println!(
+                        "Pruned {} worktree(s), {} orphan(s), skipped {} dirty worktree(s).",
+                        res.removed_ids.len(),
+                        res.pruned_orphans,
+                        res.skipped_dirty_ids.len()
+                    );
+                }
+            }
         }
         Commands::Unread { ack, ack_all } => {
             let client = require_client(&cli)?;
