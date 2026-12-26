@@ -563,7 +563,7 @@ function RelayPodShell() {
                     </button>
                   )}
                   {terminalSessions
-                    .filter((t) => t.thread_id === msg.id)
+                    .filter((t) => t.thread_id === msg.id && t.harness !== "shell")
                     .map((t) => (
                       <button
                         key={t.terminal_id}
@@ -715,7 +715,9 @@ function RelayPodShell() {
                 key={t.terminal_id}
                 type="button"
                 title={
-                  t.alive
+                  t.harness === "shell"
+                    ? "Open worktree terminal"
+                    : t.alive
                     ? `Open @${t.handle} terminal`
                     : `Re-open @${t.handle} terminal session`
                 }
@@ -724,7 +726,7 @@ function RelayPodShell() {
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <Terminal className="h-3 w-3" />
-                <span>@{t.handle}</span>
+                <span>{t.harness === "shell" ? t.handle : `@${t.handle}`}</span>
               </button>
             ))}
           </div>
