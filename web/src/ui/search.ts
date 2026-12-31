@@ -79,9 +79,20 @@ function extractPlainSnippetFromBody(snippet: string, body: string): string {
   const matchIdx = strippedBody.indexOf(strippedSnippet);
   if (matchIdx === -1) return body;
 
-  const startInBody = originalIndices[matchIdx];
-  const endInBody = originalIndices[matchIdx + strippedSnippet.length - 1];
+  let startInBody = originalIndices[matchIdx];
+  let endInBody = originalIndices[matchIdx + strippedSnippet.length - 1];
   if (startInBody === undefined || endInBody === undefined) return body;
+
+  // Preserve literal `**` directly touching the excerpt's edges.
+  while (startInBody >= 2 && body.slice(startInBody - 2, startInBody) === "**") {
+    startInBody -= 2;
+  }
+  while (
+    endInBody + 2 < body.length &&
+    body.slice(endInBody + 1, endInBody + 3) === "**"
+  ) {
+    endInBody += 2;
+  }
 
   const slice = body.slice(startInBody, endInBody + 1);
   return `${hasLeadingEllipsis ? "..." : ""}${slice}${hasTrailingEllipsis ? "..." : ""}`;

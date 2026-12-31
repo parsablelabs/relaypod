@@ -115,6 +115,27 @@ describe("parseSearchSnippet", () => {
     ]);
   });
 
+  it("preserves literal ** at the leading and trailing edges of a plain-text excerpt", () => {
+    expect(
+      parseSearchSnippet("****keyword**** tail", "**keyword** tail"),
+    ).toEqual([{ text: "**keyword** tail", highlighted: false }]);
+
+    expect(
+      parseSearchSnippet("head ****keyword****", "head **keyword**"),
+    ).toEqual([{ text: "head **keyword**", highlighted: false }]);
+
+    expect(parseSearchSnippet("****keyword****", "**keyword**")).toEqual([
+      { text: "**keyword**", highlighted: false },
+    ]);
+
+    expect(
+      parseSearchSnippet(
+        "...****keyword**** tail",
+        "prefix **other** **keyword** tail",
+      ),
+    ).toEqual([{ text: "...**keyword** tail", highlighted: false }]);
+  });
+
   it("falls back to plain snippet when **** appears without body", () => {
     expect(parseSearchSnippet("Check ****keyword**** here")).toEqual([
       { text: "Check ****keyword**** here", highlighted: false },

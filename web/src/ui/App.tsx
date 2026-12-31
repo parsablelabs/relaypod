@@ -285,7 +285,6 @@ function RelayPodShell() {
 
   const handleSelectSearchHit = (hit: SearchHit) => {
     const target = searchHitToJumpTarget(hit);
-    search.close();
     setShowUnread(false);
     void jumpToMessage(target.channelId, target.messageId, target.parentId);
   };
@@ -566,6 +565,7 @@ function RelayPodShell() {
             hits={search.hits}
             isLoading={search.isLoading}
             error={search.error}
+            selectedMessageId={focusedMessage?.messageId ?? null}
             onSelectHit={handleSelectSearchHit}
             onRetry={search.submitNow}
           />

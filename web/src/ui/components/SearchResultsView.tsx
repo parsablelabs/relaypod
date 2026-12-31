@@ -13,6 +13,7 @@ interface SearchResultsViewProps {
   readonly hits: ReadonlyArray<SearchHit>;
   readonly isLoading: boolean;
   readonly error: string | null;
+  readonly selectedMessageId?: string | null;
   readonly onSelectHit: (hit: SearchHit) => void;
   readonly onRetry: () => void;
 }
@@ -23,6 +24,7 @@ export function SearchResultsView({
   hits,
   isLoading,
   error,
+  selectedMessageId = null,
   onSelectHit,
   onRetry,
 }: SearchResultsViewProps) {
@@ -98,12 +100,14 @@ export function SearchResultsView({
         const target = searchHitToJumpTarget(hit);
         const segments = parseSearchSnippet(hit.snippet || hit.body, hit.body);
         const timestamp = formatSearchTimestamp(hit.created_at);
+        const isSelected = selectedMessageId === hit.message_id;
 
         return (
           <div
             key={hit.message_id}
             role="button"
             tabIndex={0}
+            aria-current={isSelected ? "true" : undefined}
             onClick={(e) => {
               if (e.detail !== 0 && hasTextSelection(e.currentTarget)) return;
               onSelectHit(hit);
@@ -115,7 +119,11 @@ export function SearchResultsView({
                 onSelectHit(hit);
               }
             }}
-            className="cursor-pointer rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2 transition-colors hover:border-zinc-700 hover:bg-zinc-900 focus:border-blue-500 focus:outline-none"
+            className={`cursor-pointer rounded-xl border p-3.5 space-y-2 transition-colors focus:border-blue-500 focus:outline-none ${
+              isSelected
+                ? "border-blue-500/60 bg-blue-500/10 hover:border-blue-500/70 hover:bg-blue-500/15"
+                : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700 hover:bg-zinc-900"
+            }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex min-w-0 items-center gap-2">
